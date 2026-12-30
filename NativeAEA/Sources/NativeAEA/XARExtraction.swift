@@ -1,15 +1,23 @@
 import Bytes
+public import BytesAsync
 import BytesCrypto
 public import Disk
 
 /// Settings for ``XARArchive/extract(into:options:)``.
 public struct XARExtractionOptions: Sendable {
-    /// Creates options with the defaults below.
-    public init() {}
+    /// Creates options with the defaults below, for a machine with `resources` (this one, unless said).
+    public init(resources: SystemResources = .current) {
+        self.resources = resources
+        disk = ExtractionSettings(resources: resources)
+    }
 
+    /// The machine that large members are shared out on: one that would leave cores idle is decoded by several tasks.
+    public var resources: SystemResources
+    /// The most tasks decoding one large member, or `nil` for as many as ``resources`` has cores to spare.
+    public var decoders: Int?
     /// Disk's settings: the writers (each decodes its files' data), the file-system width, stopping at the first failure
     /// (on by default) or recording failures and going on, duplicates, progress, and timings.
-    public var disk = ExtractionSettings()
+    public var disk: ExtractionSettings
     /// What to do when an item already exists at an entry's path (fail, replace, skip).
     public var existingItems = ExistingItemPolicy.fail
     /// Restore owners and groups (as root).
@@ -25,6 +33,8 @@ public struct XARExtractionOptions: Sendable {
     /// original of a selected hard link: written under a hidden name (its data, resource fork, and extended attributes)
     /// for the link, and gone afterwards. Folders above a selected member are made with default metadata.
     public var subset: EntrySubset?
+    /// Called with the size of a member's data when several tasks are about to decode it (for tests).
+    package var onSplit: (@Sendable (Int) -> Void)?
 }
 
 /// What an extraction did: every failure, in the TOC's order, and Disk's report.
@@ -88,9 +98,12 @@ struct XARContentSource: ContentSource {
 
     let archive: XARArchive
     let readers: WriterLocal<XARMemberReader>
+    /// What's left to decode, if there's a large member.
+    let lanes: XARLanes?
 
-    init(archive: XARArchive, writers: Int, readsWhole: Bool) {
+    init(archive: XARArchive, writers: Int, readsWhole: Bool, lanes: XARLanes?) {
         self.archive = archive
+        self.lanes = lanes
         readers = WriterLocal(writers: writers) { XARMemberReader(readsWhole: readsWhole) }
     }
 
@@ -115,18 +128,21 @@ struct XARContentSource: ContentSource {
     nonisolated(nonsending) func decode(
         _ data: XARDataRef, with reader: inout XARMemberReader, to output: inout FileOutput, resourceFork: Bool
     ) async throws(XARError) {
+        if let lanes, try await lanes.decode(data, in: archive, with: &reader, into: .oneFile, { bytes throws(XARError) in
+            try await Self.write(bytes, to: &output, resourceFork: resourceFork)
+        }) { return }
         // Writing is async and decoding isn't: decoded a step at a time, each piece written before the next step.
         var stepper = XARStepper(data: data)
         // Unsafe: a piece in the reader's buffer or the mapping. Safe: read below, before the next step reuses the buffer.
         while let piece = try unsafe stepper.next(with: &reader, in: archive) {
-            try await rethrowingAsync(as: { XARError.disk($0) }) { () async throws(DiskError) in
-                // Unsafe: the piece's bytes, in the reader's buffer or the mapping, valid until the next step.
-                if resourceFork {
-                    try await output.writeResourceFork(unsafe RawSpan(_unsafeBytes: piece))
-                } else {
-                    try await output.write(unsafe RawSpan(_unsafeBytes: piece))
-                }
-            }
+            // Unsafe: the piece's bytes, in the reader's buffer or the mapping, valid until the next step.
+            try await Self.write(unsafe RawSpan(_unsafeBytes: piece), to: &output, resourceFork: resourceFork)
+        }
+    }
+
+    private nonisolated(nonsending) static func write(_ bytes: RawSpan, to output: inout FileOutput, resourceFork: Bool) async throws(XARError) {
+        try await rethrowingAsync(as: { XARError.disk($0) }) { () async throws(DiskError) in
+            if resourceFork { try await output.writeResourceFork(bytes) } else { try await output.write(bytes) }
         }
     }
 
@@ -148,6 +164,15 @@ struct XARStepper {
         self.data = data
     }
 
+    /// Checks the checksum of data's stored bytes, `range` of the archive, if it has one.
+    static func checkStored(_ data: XARDataRef, _ range: Range<Int>, in archive: XARArchive, readsWhole: Bool) throws(XARError) {
+        guard let kind = data.archived.kind else { return }
+        let catalog = archive.catalog
+        var digest = HashAlgorithm.Hasher(kind)
+        archive.file.forEachPiece(in: range, readsWhole: readsWhole) { digest.update($0) }
+        guard digest.finalize(matching: catalog.text(data.archived.digest)) else { throw .checksumMismatch("", .archived) }
+    }
+
     /// The next piece (in the reader's buffer, or the mapping), or `nil` once the data ends and checks out.
     mutating func next(with reader: inout XARMemberReader, in archive: XARArchive) throws(XARError) -> UnsafeRawBufferPointer? {
         let catalog = archive.catalog
@@ -157,11 +182,7 @@ struct XARStepper {
         let start = archive.heapStart + data.offset, end = start + data.length
         if !started {
             started = true
-            if let kind = data.archived.kind {
-                var digest = HashAlgorithm.Hasher(kind)
-                archive.file.forEachPiece(in: start..<end, readsWhole: reader.readAhead.readsWhole) { digest.update($0) }
-                guard digest.finalize(matching: catalog.text(data.archived.digest)) else { throw .checksumMismatch("", .archived) }
-            }
+            try Self.checkStored(data, start..<end, in: archive, readsWhole: reader.readAhead.readsWhole)
             extracted = data.extracted.kind.map { HashAlgorithm.Hasher($0) }
             if let (format, skip) = try XARMemberReader.format(data, input, in: catalog) {
                 compressed = true
@@ -231,7 +252,7 @@ enum XARExtractor {
         // (a 2-byte member claiming 2^60 bytes would stall progress).
         // Sockets and types this doesn't know aren't made, nor what's beneath them (no folder is made up for them:
         // review 2026-12-12); a parent comes before its members.
-        var expected = ExpectedWork()
+        var expected = ExpectedWork(), work = XARLanes.Work()
         var skipped = [Bool](repeating: false, count: records.count)
         var skippedCount = 0
         for (index, record) in records.enumerated() {
@@ -252,9 +273,13 @@ enum XARExtractor {
             case .file:
                 // Its data and its resource fork (both written, both in progress's bytes).
                 var bytes = record.data.map(XARCatalog.plausibleSize) ?? 0
+                if let data = record.data { work.add(data) }
                 for attribute in record.attributes {
                     let stored = catalog.attributes[Int(attribute)]
-                    if catalog.text(stored.name).bytesEqual(Self.resourceForkName.bytes) { bytes += XARCatalog.plausibleSize(stored.data) }
+                    if catalog.text(stored.name).bytesEqual(Self.resourceForkName.bytes) {
+                        bytes += XARCatalog.plausibleSize(stored.data)
+                        work.add(stored.data)
+                    }
                 }
                 expected.addEntry(fileBytes: UInt64(bytes))
             default: expected.addEntry(fileBytes: nil)
@@ -262,7 +287,10 @@ enum XARExtractor {
         }
         let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
-        let source = XARContentSource(archive: archive, writers: settings.writers, readsWhole: options.subset == nil)
+        let source = XARContentSource(
+            archive: archive, writers: settings.writers, readsWhole: options.subset == nil,
+            lanes: XARLanes(work, on: options.resources, atMost: options.decoders, onSplit: options.onSplit)
+        )
         var failures = XARFailureList(budget: archive.maximumByteCount)
         var report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: XARError.init) {
             (planner: inout Planner<XARContentSource>) async throws(XARError) in

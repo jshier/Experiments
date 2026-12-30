@@ -371,6 +371,7 @@ struct NUnzip: AsyncParsableCommand {
                     archiveIndex[zip.path] = index
 
                     var options = ZipExtractionOptions()
+                    options.decoders = jobs
                     options.junkPaths = junkPaths
                     options.restoresTimestamps = noTimestamps < 2
                     options.restoresDirectoryTimestamps = noTimestamps < 1

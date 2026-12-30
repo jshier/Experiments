@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # summary.pl DIR... — the headline figures of one or more `Tools/probe all` result sets, side by side: what a core
 # starts per cycle, what it keeps in flight, what a mispredict costs, what each memory level takes to answer, and the
-# bandwidth one core and all cores read. Every figure is read or derived from the set's own tables (the rules are in
+# bandwidth one core and all cores read, and what macOS' system calls cost. Every figure is read or derived from the set's own tables (the rules are in
 # Tools/probes/README.md, "`summary`"), so sets from different machines compare figure by figure. A figure a set
 # lacks (an older set has no core tables) prints "-".
 #
@@ -145,6 +145,30 @@ for my $dir (@ARGV) {
         my $best = (sort { $b->{r} <=> $a->{r} } @threads)[0];
         put($column, 'all cores read, memory', 'GB/s', fmt($best->{r}, 0) . " ($best->{t} threads)");
     }
+
+    # The system: what a call costs, and what goes over loopback.
+    put($column, 'macOS', 'version', $m->{macos} // '-');
+    my $calls = table($dir, 'sys-calls');
+    my $ns = sub { my $sum = 0; for (@_) { my $r = row($calls, 'call', $_); my $v = $r ? num($r->{ns}) : undef; return undef unless defined $v; $sum += $v; } return $sum; };
+    my $us = sub { my $v = $ns->(@_); return fmt(defined $v ? $v / 1000 : undef, 1); };
+    put($column, 'enter the kernel (getppid)', 'ns', fmt($ns->('getppid'), 0));
+    put($column, 'open + close a file', 'µs', $us->('open + close'));
+    put($column, 'read 4 KB, cached', 'ns', fmt($ns->('pread 4 KB, cached'), 0));
+    put($column, 'create, close, and unlink a file', 'µs', $us->('create a file + close', 'unlink'));
+    put($column, 'first write to a page', 'ns', fmt($ns->('first write to a page'), 0));
+    put($column, 'a UDP socket: make, connect, close', 'µs', $us->('udp: socket', 'udp: connect', 'udp: close, connected'));
+    put($column, 'send 1,200 B by UDP', 'ns', fmt($ns->('udp: send 1,200 B, connected'), 0));
+    put($column, 'the same, each of 32 at once', 'ns', fmt($ns->('udp: sendmsg_x, each of 32 × 1,200 B'), 0));
+    put($column, 'TCP connect + accept, loopback', 'µs', $us->('tcp: connect + accept'));
+    put($column, 'wake a thread and be woken', 'µs', $us->('thread: wake another, be woken'));
+    put($column, 'start a process and wait', 'µs', fmt(defined $ns->('process: posix_spawn + wait') ? $ns->('process: posix_spawn + wait') / 1000 : undef, 0));
+    my $loopback = table($dir, 'sys-loopback');
+    for (['UDP trips, connected', 'udp, connected'], ['UDP trips, unconnected', 'udp, unconnected'], ['TCP trips', 'tcp']) {
+        my $r = row($loopback, 'kind', $_->[1]);
+        put($column, "$_->[0], loopback", 'per s', $r ? $r->{trips_per_s} : '-');
+    }
+    my $tcp = row($loopback, 'kind', 'tcp');
+    put($column, 'one TCP connection, loopback', 'GB/s', $tcp ? fmt(num($tcp->{GB_per_s}), 1) : '-');
     $column++;
 }
 

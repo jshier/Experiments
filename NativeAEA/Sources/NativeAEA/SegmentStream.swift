@@ -177,9 +177,35 @@ public struct ArchiveFileStage: BlockReadingStage {
     public typealias Failure = AEAError
 
     let file: InputFile
+    /// The same file, for a stream that has to be in memory as a whole to be decoded by several tasks.
+    private let mapping: MappedFile?
+
+    init(file: InputFile) {
+        self.file = file
+        mapping = nil
+    }
+
+    /// The stage for a compressed stream of `count` bytes: one whose format is decoded by several tasks only where it's mapped (DEFLATE) maps the file, unless that
+    /// could fault (an external disk that's unplugged ends a program that reads a mapping of it).
+    init(file: InputFile, for format: DecompressionFormat, count: Int, decoders: Int) {
+        self.file = file
+        mapping = if case .deflate = format, decoders >= 3, count >= 512 << 10, !file.mappingCanFault { try? MappedFile(readingAheadIn: file) } else { nil }
+    }
 
     @unsafe
     public func read(at offset: Int, into destination: UnsafeMutableRawBufferPointer) throws(AEAError) {
         try unsafe AEAArchive.readFully(file, at: offset, into: destination)
+    }
+
+    @unsafe
+    public func storedBytes(of job: BlockJob) -> UnsafeRawBufferPointer? {
+        guard let mapping, job.fileOffset >= 0, job.storedSize >= 0, job.fileOffset <= mapping.count - job.storedSize else { return nil }
+        // Unsafe: an address in the mapping. Safe: within it, and the engine keeps this stage, which keeps the mapping, while it reads.
+        return unsafe mapping.buffer(job.fileOffset..<(job.fileOffset + job.storedSize))
+    }
+
+    public func willRead(from offset: Int, to end: Int) -> Int {
+        guard let mapping, offset < end, end <= mapping.count else { return end }
+        return mapping.readAhead(at: offset, within: offset..<end)
     }
 }

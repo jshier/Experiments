@@ -14,15 +14,26 @@ final class ArchiveJob: Sendable {
     let prefix: String
     /// ``ZipExtractionOptions/beforeWrite``.
     let beforeWrite: (@Sendable (Int) async -> Void)?
+    /// ``ZipExtractionOptions/onSplit``.
+    let onSplit: (@Sendable (UInt64) -> Void)?
     /// Every entry of the archive is selected: its writers read all of the file between them.
     let readsWhole: Bool
+    /// ``ZipExtractionOptions/resources`` and ``ZipExtractionOptions/decoders``.
+    let resources: SystemResources
+    let decoders: Int?
 
-    init(archive: ZipArchive, entries: [ZipEntry], password: String?, prefix: String, beforeWrite: (@Sendable (Int) async -> Void)? = nil) {
+    init(
+        archive: ZipArchive, entries: [ZipEntry], password: String?, prefix: String, resources: SystemResources, decoders: Int?,
+        beforeWrite: (@Sendable (Int) async -> Void)? = nil, onSplit: (@Sendable (UInt64) -> Void)? = nil
+    ) {
         self.archive = archive
         self.entries = entries
         self.password = password.map(SecretBytes.init(utf8Of:))
         self.prefix = prefix
         self.beforeWrite = beforeWrite
+        self.onSplit = onSplit
+        self.resources = resources
+        self.decoders = decoders
         readsWhole = entries.count >= archive.entries.count
     }
 }
@@ -36,6 +47,7 @@ final class ArchiveJob: Sendable {
 /// - Others are decoded a chunk (up to 1 MB) at a time into the writer's decoder and each chunk written before the next
 ///   is decoded; from 4 MB, decoding runs in a child task while the writer writes the previous chunk (two buffers
 ///   alternate).
+/// - A large one that has more of the machine to itself than others need is decoded by several child tasks (``DecodingShares``, ``ZipArchive/laneSource(for:_:in:lanes:on:into:readsWhole:)``).
 /// - The size and CRC-32 are checked after the file's last bytes are written: Disk finishes a file only once `write`
 ///   returns, so a damaged entry's file is removed when this throws.
 ///
@@ -57,6 +69,8 @@ struct ZipContentSource: ContentSource {
 
     /// A decoder per writer, made on its first compressed or encrypted entry.
     let decoders: WriterLocal<ZipDecoder>
+    /// What's left to decode of every archive added.
+    let shares = DecodingShares()
 
     init(writers: Int) {
         decoders = WriterLocal(writers: writers) { ZipDecoder() }
@@ -66,7 +80,7 @@ struct ZipContentSource: ContentSource {
         let job = contents.job
         let entry = job.entries[Int(contents.entry)]
         if let beforeWrite = job.beforeWrite { await beforeWrite(Int(contents.entry)) }
-        try await Self.write(entry, of: job, to: &output, decoders: decoders)
+        try await Self.write(entry, of: job, to: &output, decoders: decoders, shares: shares)
     }
 
     /// Nothing to give back: a job holds its archive, released with it. (Entries that are one item are Disk's to
@@ -76,16 +90,26 @@ struct ZipContentSource: ContentSource {
     // MARK: Writing an entry
 
     private nonisolated(nonsending) static func write(
-        _ entry: ZipEntry, of job: ArchiveJob, to output: inout FileOutput, decoders: WriterLocal<ZipDecoder>
+        _ entry: ZipEntry, of job: ArchiveJob, to output: inout FileOutput, decoders: WriterLocal<ZipDecoder>, shares: DecodingShares
     ) async throws(EntryError<ZipError>) {
         let archive = job.archive
+        // The writer's own decoder (`WriterLocal`: no other writer touches its slot).
+        let decoder = decoders.slot(for: output)
+        // (Before anything can fail: what isn't decoded is taken off too.)
+        let work = entry.decodingWork
+        var part: DecodingShares.Part?
+        if work >= DecodingShares.leastByteCount {
+            part = shares.begin(work, on: job.resources, atMost: job.decoders)
+        } else {
+            shares.begin(work, batched: &decoder.value.begunWork)
+        }
         // The entry's payload: in the archive's mapping, or one of a split archive's.
         let payload: Range<Int>
-        var part: MappedFile?
+        var file: MappedFile?
         var cut: CutPayload?
         if let volumes = archive.volumes {
             let place = try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in try archive.locatePayload(of: entry) }
-            if place.isCut { cut = CutPayload(volumes.parts, place.range) } else { part = place.file }
+            if place.isCut { cut = CutPayload(volumes.parts, place.range) } else { file = place.file }
             payload = place.range
         } else {
             payload = try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
@@ -97,11 +121,18 @@ struct ZipContentSource: ContentSource {
         }
         if entry.method == ZipArchive.Method.stored, !entry.isEncrypted {
             if let cut { return try await writeStored(entry, cut: cut, size: size, readsWhole: job.readsWhole, to: &output) }
-            try await writeStored(entry, payload: payload, in: part ?? archive.file, size: size, readsWhole: job.readsWhole, to: &output)
+            try await writeStored(entry, payload: payload, in: file ?? archive.file, size: size, readsWhole: job.readsWhole, to: &output)
             return
         }
-        // The writer's own decoder (`WriterLocal`: no other writer touches its slot).
-        let decoder = decoders.slot(for: output)
+        if let lanes = part?.lanes, lanes > 1, cut == nil, let source = ZipArchive.laneSource(
+            for: entry, payload, in: file ?? archive.file, lanes: lanes, on: job.resources, into: .oneFile, readsWhole: job.readsWhole
+        ) {
+            job.onSplit?(entry.uncompressedSize)
+            var part = part.take()!
+            return try await ZipArchive.read(entry, from: source, &part, failure: { .source($0) }) { bytes throws(EntryError<ZipError>) in
+                try await writeBytes(bytes, to: &output)
+            }
+        }
         decoder.value.readsWhole = job.readsWhole
         if entry.isEncrypted { decoder.value.keptPassword = job.password }
         try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
@@ -110,14 +141,14 @@ struct ZipContentSource: ContentSource {
             } else {
                 // The mapping outlives the entry: `job.archive` keeps it for the extraction (the job outlives the write: the
                 // queue holds it until `release`).
-                try decoder.value.beginEntry(of: part ?? archive.file, payload, entry: entry, password: nil)
+                try decoder.value.beginEntry(of: file ?? archive.file, payload, entry: entry, password: nil)
             }
         }
         defer { decoder.value.endEntry() }
         if entry.method != ZipArchive.Method.stored, entry.uncompressedSize >= overlapThreshold {
-            try await writeOverlapped(entry, decoder: decoder, size: size, to: &output)
+            try await writeOverlapped(entry, decoder: decoder, size: size, &part, to: &output)
         } else {
-            try await writeInline(entry, decoder: decoder, size: size, to: &output)
+            try await writeInline(entry, decoder: decoder, size: size, &part, to: &output)
         }
     }
 
@@ -185,7 +216,7 @@ struct ZipContentSource: ContentSource {
 
     /// Decodes a chunk, writes it, then decodes the next, on the writer's task.
     private nonisolated(nonsending) static func writeInline(
-        _ entry: ZipEntry, decoder: WriterLocal<ZipDecoder>.Slot, size: Int, to output: inout FileOutput
+        _ entry: ZipEntry, decoder: WriterLocal<ZipDecoder>.Slot, size: Int, _ part: inout DecodingShares.Part?, to output: inout FileOutput
     ) async throws(EntryError<ZipError>) {
         // Unsafe (the chunks below): chunks point into the writer's decoder's buffers, which nothing else writes until
         // the next `nextChunk` into the same buffer.
@@ -198,6 +229,7 @@ struct ZipContentSource: ContentSource {
             let count = unsafe next.chunk.bytes.count
             if count > 0 {
                 written += count
+                part?.add(count)
                 // More than the entry's size: its own error, before Disk's.
                 if written > size { try check(entry, written: written, crc: crc) }
                 crc = unsafe ZipDecoder.crc32(crc, RawSpan(_unsafeBytes: next.chunk.bytes))
@@ -215,7 +247,7 @@ struct ZipContentSource: ContentSource {
     /// The writer's decoder is lent to the child task, which alone uses it while the writer waits for its chunks (the
     /// group ends before `write` ends the entry).
     private nonisolated(nonsending) static func writeOverlapped(
-        _ entry: ZipEntry, decoder: WriterLocal<ZipDecoder>.Slot, size: Int, to output: inout FileOutput
+        _ entry: ZipEntry, decoder: WriterLocal<ZipDecoder>.Slot, size: Int, _ part: inout DecodingShares.Part?, to output: inout FileOutput
     ) async throws(EntryError<ZipError>) {
         // Unsafe (here and at `close` and `fail` below): a handoff of `Chunk`s, which are pointers into the decoder's
         // buffers. Safe: these calls move no chunk; `send` and `receive` say why theirs stay valid.
@@ -252,6 +284,7 @@ struct ZipContentSource: ContentSource {
                 while let chunk = await unsafe handoff.receive() {
                     let bytes = unsafe RawSpan(_unsafeBytes: chunk.bytes)
                     written += bytes.byteCount
+                    part?.add(bytes.byteCount)
                     guard written <= size else {
                         throw .source(.sizeMismatch(entry.path, expected: entry.uncompressedSize, actual: UInt64(written)))
                     }

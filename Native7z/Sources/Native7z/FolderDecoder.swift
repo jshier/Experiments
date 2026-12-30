@@ -231,7 +231,7 @@ final class FolderDecoder {
     }
 
     /// Wires folder `index`'s coders and returns the stream of its data. `feed` stands for one of them, and those before it.
-    func start(_ index: Int, feed: (coder: Int, stream: RunFeed)? = nil) throws(SevenZipError) -> FolderStream {
+    func start(_ index: Int, feed: (coder: Int, stream: any CoderFeed)? = nil) throws(SevenZipError) -> FolderStream {
         let database = archive.database
         let folder = database.folders[index]
         try Self.check(folder, in: database, hasPassword: archive.password != nil)
@@ -285,7 +285,9 @@ final class FolderDecoder {
                 }
             }
         }
-        return FolderStream(stream: coders[folder.mainCoder].stream, residue: residue)
+        // (The one that's fed may be the last: nothing reads it but the caller.)
+        let main: any ByteStream = if let feed, feed.coder == folder.mainCoder { feed.stream } else { coders[folder.mainCoder].stream }
+        return FolderStream(stream: main, residue: residue)
     }
 
     private func aesStream() -> AESStream {

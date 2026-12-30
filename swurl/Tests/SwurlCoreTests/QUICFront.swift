@@ -129,6 +129,14 @@ private final class Relay: Sendable {
         return (packet[6..<end], packet[end + 1..<end + 1 + Int(packet[end])])
     }
 
+    /// Whose a client's packet is: with a short header, the server's name comes right after the first byte. (What names nobody is the last one's.)
+    private func flow(of datagram: [UInt8], from client: UInt16, in flows: [Flow]) -> Flow? {
+        let destination = Self.names(datagram)?.destination
+        return flows.last { flow in
+            flow.client == client && flow.names.contains { name in destination.map { $0 == name } ?? (!name.isEmpty && datagram.dropFirst().starts(with: name)) }
+        } ?? flows.last { $0.client == client }
+    }
+
     private func run() {
         var flows: [Flow] = [], buffer = [UInt8](repeating: 0, count: 65536)
         defer {
@@ -164,7 +172,7 @@ private final class Relay: Sendable {
                 flows.append(Flow(client: client, socket: socket, isIgnored: options.ignoresUsedPorts && flows.contains { $0.client == client }, names: [destination]))
                 state.withLock { $0.clientPorts.append(client) }
             }
-            if let flow = flows.last(where: { $0.client == client }), !flow.isIgnored { _ = Darwin.send(flow.socket, datagram, datagram.count, 0) }
+            if let flow = flow(of: datagram, from: client, in: flows), !flow.isIgnored { _ = Darwin.send(flow.socket, datagram, datagram.count, 0) }
         }
     }
 }

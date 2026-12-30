@@ -42,6 +42,13 @@ extension HTTP3State {
 }
 
 extension Client {
+    /// How long a handshake with early data may take once the server has been heard, or eight round trips: twice what it takes to send again what was lost, and that again.
+    ///
+    /// One that takes longer may never end, though the server goes on acknowledging. If the packet with the rest of nginx's (1.31.11) ServerHello is lost, that halves its window, and what's
+    /// in flight, the certificate and the answer to the early data, is more than the window then, and can't be acknowledged without the ServerHello, which nginx doesn't send again before
+    /// there's room.
+    private static var shortestHandshakePatience: UInt64 { 1_000_000_000 }
+
     /// A connection whose handshake waits for the request, if there's a ticket that allows it from one of `addresses`.
     func connectEarlyHTTP3(to addresses: [SocketAddress], for route: Route, _ options: TransferOptions, deadline: Deadline) throws(TransferError) -> Connection? {
         guard options.tls.resumesSessions, let origin = context.earlyOrigin(for: route), addresses.contains(where: { $0.isSame(as: origin.address) }) else { return nil }
@@ -80,7 +87,7 @@ extension Client {
                 if isComplete { break }
                 let time = now()
                 if time >= limit.time { throw .timedOut }
-                let patience = session.firstHeard == nil ? connection.earlyPatience : .max
+                let patience = session.firstHeard.map { $0 &+ max(Self.shortestHandshakePatience, 8 &* session.roundTrip) } ?? connection.earlyPatience
                 if time >= patience { throw .system(ETIMEDOUT) }
                 guard session.isQuiet else { continue }
                 do { _ = try session.step(until: limit.earlier(Deadline(time: patience))) } catch {
@@ -92,7 +99,7 @@ extension Client {
             info.earlyDataByteCount = -session.quic.earlyByteCount
             switch error {
             case .timedOut: throw .socket(.timedOut)
-            // Nobody there, or not any more: the usual way finds out what to say.
+            // Nobody there, or not any more, or somebody who can't go on: the usual way finds out what to say.
             case let .system(code): throw .unprocessed(TransferError(.couldNotConnect, "QUIC: \(String(systemError: code))", systemError: code))
             case let .untrusted(reason): throw .transfer(reason)
             // As over TCP: a server that says that it can't go on hasn't answered, and may do without early data.
@@ -107,7 +114,7 @@ extension Client {
         let isTaken = session.quic.isEarlyDataAccepted, count = session.quic.earlyByteCount
         if !isTaken { state.connection.forgetSettings() }
         info.secured = now()
-        if connection.isResumed { info.resumedSessionCount &+= 1 }
+        if connection.isResumed { info.didResumeSession() }
         handler.didSecure(connection.tlsSummary)
         handler.didSecure(isTaken ? "Server accepted \(count) bytes of TLS early data." : "Server rejected TLS early data.")
         info.earlyDataByteCount = isTaken ? count : -count

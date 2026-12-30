@@ -137,7 +137,7 @@ public final class InputFile: Sendable {
     /// Maps the bytes in `range` read-only (an archive's part that's read in place: a `.xip`'s content): the mapping's
     /// ``MappedFile/bytes`` start at `range.lowerBound`. It stays valid after this object closes the file.
     ///
-    /// - Throws: ``DiskError/endOfFile(_:)`` if `range` isn't within ``count``, or ``DiskError/system(_:path:_:)`` with
+    /// - Throws: ``DiskError/endOfFile(_:)`` if `range` isn't within ``count`` (or the file has shrunk), or ``DiskError/system(_:path:_:)`` with
     ///   `mmap`'s error, `ENOTSUP` for a split file (``isSplit``).
     /// - Precondition: `range` doesn't start below 0.
     public func map(range: Range<Int>, access: MappedFile.Access = .random) throws(DiskError) -> MappedFile {
@@ -145,11 +145,14 @@ public final class InputFile: Sendable {
         // Pages past the file's end would fault (`SIGBUS`) when read: refuse them here.
         guard range.upperBound <= count else { throw .endOfFile(path.string) }
         guard parts == nil else { throw .system("mmap", path: path.string, .notSupported) }
+        let mapping: MappedFile
         do throws(Errno) {
-            return try MappedFile(FileDescriptor(rawValue: descriptor), range: range, access: access)
+            mapping = try MappedFile(FileDescriptor(rawValue: descriptor), range: range, access: access)
         } catch {
             throw .system("mmap", path: path.string, error)
         }
+        try MappedFile.checkLength(of: self, atLeast: range.upperBound)
+        return mapping
     }
 
     /// The descriptor, for ``MappedFile/init(path:access:)``, which maps the file before this object closes it.

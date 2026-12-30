@@ -6,8 +6,12 @@ internal import HTTPPayload
 public struct StreamingResponse: Sendable {
     public let status: HTTPStatus
     public let version: HTTPVersion
+    /// Where it comes from: the last redirect's target, if there were any. Without a user name and password.
+    public let url: HTTPURL
     /// The head's fields in order, their names as they came.
     public let fields: HTTPFieldStore
+    /// How it went until the head was there. (``ResponseBody/metrics`` has the rest.)
+    public let metrics: TransferMetrics
     public let body: ResponseBody
 }
 
@@ -26,6 +30,9 @@ public struct ResponseBody: AsyncSequence, Sendable {
     private let reader: BodyReader
 
     init(_ request: AsyncRequest, of client: AsyncClient) { reader = BodyReader(request, client) }
+
+    /// How all of it went, once it's over: the body has come to its end, though maybe not to its reader yet, or the request has failed or was cancelled. `nil` before.
+    public var metrics: TransferMetrics? { reader.metrics }
 
     /// The next piece, in exchange for `buffer`: what's in that is dropped, and its memory is used for what comes next.
     ///
@@ -55,6 +62,7 @@ private final class BodyReader: @unchecked Sendable {
     private var spare = ByteBuffer(capacity: 0)
 
     init(_ request: AsyncRequest, _ client: AsyncClient) { (self.request, self.client) = (request, client) }
+    var metrics: TransferMetrics? { request.metrics }
     // (Before the client goes, if it's only here any more.)
     deinit { request.abandon(client.mailbox) }
 

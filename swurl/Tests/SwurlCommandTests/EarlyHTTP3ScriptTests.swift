@@ -1,10 +1,11 @@
 import BytesQUICTestSupport
+import BytesTesting
 import BytesTestSupport
 import Testing
 
 /// `--tls-earlydata` over HTTP/3 against servers that take it, or don't, or say other things than before: two requests, the second with the first's ticket.
 @Suite struct EarlyHTTP3ScriptTests {
-    private typealias Step = ScriptedQUICServer.Step
+    fileprivate typealias Step = ScriptedQUICServer.Step
 
     private static let head: [UInt8] = [1, 6, 0, 0, 0xD9, 0x54, 1, 0x32], answer = head + [0, 2, 0x6F, 0x6B]
     /// The control stream, with a limit for a request's fields.
@@ -12,7 +13,7 @@ import Testing
     /// An answer that ends the connection with it.
     private static let last = Step.frames([0x0B, 0, UInt8(answer.count)] + answer + [0x1D, 0x41, 0, 0])
 
-    private func run(
+    fileprivate func run(
         _ options: ScriptedQUICServer.Options, limits: [UInt8] = [8, 8], answersLast: Bool = true, arguments: String = ""
     ) throws -> (exitCode: Int32, output: [String], seen: [ScriptedQUICServer.Connection]) {
         var scripts = limits.map { [Self.settings($0), .giveTicket, .waitForRequestEnd, .waitForDelivery, Self.last] }
@@ -59,5 +60,18 @@ import Testing
     @Test func body() throws {
         let (exitCode, output, seen) = try run(ScriptedQUICServer.Options(), arguments: "-d a=b")
         #expect(exitCode == 0 && output == ["ok", "0", "ok", "0"] && seen.allSatisfy { $0.earlyPacketCount == 0 })
+    }
+}
+
+/// In real time: a second.
+@Suite(.bulk) struct EndlessHandshakeBulkTests {
+    /// The handshake with the early data never ends, though the server acknowledges all of it: the request is made again on another connection, without.
+    @Test(arguments: ["", "-Z --parallel-max 1"]) func isLeft(_ arguments: String) throws {
+        var options = ScriptedQUICServer.Options()
+        options.endlessHandshake = 1
+        let (exitCode, output, seen) = try EarlyHTTP3ScriptTests().run(options, limits: [8, 8, 8], arguments: arguments)
+        #expect(exitCode == 0 && output.count == 4 && output[2] == "ok")
+        #expect(seen.map { $0.earlyPacketCount > 0 } == [false, true, false])
+        #expect(seen.last?.request == seen.first?.request)
     }
 }

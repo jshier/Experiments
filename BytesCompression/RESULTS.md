@@ -8,6 +8,54 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-29: large DEFLATE and bzip2 streams on several cores, in every format (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5 to 20)
+
+One stream without marks (gzip, zlib, or raw DEFLATE), or bzip2's blocks, decoded by several tasks for archives: `ParallelInflateSource` over `InflateWork`, `ParallelInflater`'s engine, chosen by `ParallelStreamSource.make` and, for a member of a
+container, `makeShare`. How many tasks: BytesAsync's `DecodingShares`, by what the other members leave idle. Whole programs (`Tools/compare-runs`, the least of 7 runs), the 212 MB of the Silesia corpus as one file:
+
+| `unwrap test` | One core | Now | CPU | Peak memory |
+|---|--:|--:|--:|--:|
+| `.gz` | 0.237 s | **0.109 s** | | 17.0 → 15.4 MiB |
+| `.tar.gz` | 0.237 s | **0.108 s** | | 14.9 → 14.4 MiB |
+| `.deb` | 0.230 s | **0.087 s** | | |
+| ZIP, DEFLATE | 0.230 s | **0.110 s** | 0.21 → 0.34 s | 3.7 → 14.5 MiB |
+| ZIP, bzip2 | 0.955 s | **0.157 s** | 0.93 → 1.22 s | 9.8 → 82.5 MiB |
+| 7z, DEFLATE | 0.226 s | **0.101 s** | 0.21 → 0.32 s | 3.6 → 16.7 MiB |
+| 7z, bzip2 | 0.987 s | **0.178 s** | 0.96 → 1.17 s | 9.8 → 85.0 MiB |
+| XAR, zlib | 0.338 s | **0.139 s** | 0.32 → 0.41 s | 3.5 → 14.4 MiB |
+
+| `unwrap extract` | One core | Now |
+|---|--:|--:|
+| ZIP, DEFLATE | 0.257 s | **0.140 s** |
+| ZIP, bzip2 | 0.974 s | **0.195 s** |
+| 7z, DEFLATE | 0.242 s | **0.123 s** |
+| 7z, bzip2 | 0.974 s | **0.202 s** |
+| XAR, zlib | 0.384 s | **0.184 s** |
+
+DEFLATE gets 4 to 5 tasks here, whatever the Mac has: finding the starts and putting pieces right is in order, and more wouldn't end sooner. bzip2's blocks are independent and take every core; its memory is a workspace of 3.6 MB and a block for each. XAR's two SHA-1 sums stay in order.
+
+Not in the cache (`test` on a fresh clone of the archive each time, least and median of 7): ZIP 0.232, 0.233 → 0.099, 0.123 s; ZIP with bzip2 1.004, 1.025 → 0.236, 0.258; ZIP with xz (7-Zip's, a few blocks) 1.572, 1.615 → 0.946, 0.960; 7z 0.230, 0.231 → 0.103, 0.104; 7z with bzip2 1.019, 1.027 → 0.212, 0.283;
+XAR 0.370, 0.407 → 0.211, 0.237; `.tar.gz` 0.241, 0.244 → 0.110, 0.140.
+
+One core as before: an entry read by itself (`cat`, previews, an archive in an archive): these calls are synchronous and hand bytes to a pipe or a parser, and 212 MB would save 0.12 s. Deflate64, which the engine doesn't have. A read, not mapped, file (external disks, network volumes), where the disk is mostly the limit.
+
+## 2026-12-29: `ParallelInflater` (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+One raw DEFLATE stream without flushes on several threads, for images: speeds in `../BytesImage/RESULTS.md`, "Several threads"; no rows of its own here. The usual symbol loops' machine code is as it was but for one branch's direction; the 121 rows with thresholds are unchanged. Three gates: the loop that
+notes matches, `MatchNotes.replay`, and `BlockSearch.candidate` are vectors or words without calls.
+
+## 2026-12-29: DEFLATE in steps keeps the table of pairs (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+Found by BytesImage, which decodes PNGs in steps. A step's end left little room, `MessageTables.isWorthPairs` saw a small rest and built the table without pairs, and the whole block after it was decoded with that: with the 32,767-literal blocks of
+photo files up to 80% was lost (steps of 96 KB over the suite's photos: 445 → 493 million pixels a second, 502 in one call). Now little room counts only if the stream's end is known to be near, or there's little input.
+
+| `Counts:Inflate_literals_in_steps_of_…` (zlib's level 6: blocks of 16,383) | Cycles before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| 64 KB | 22.35 M | 21.61 M (−3.3%) | 51.25 M | 50.27 M (−1.9%) |
+| 192 KB | 21.76 M | 21.50 M (−1.2%) | 50.04 M | 49.71 M (−0.7%) |
+
+No other row's threshold moved (119 of 119 passed). Both rows have thresholds.
+
 ## 2026-12-28: DEFLATE tables whose entries stand for two symbols, for both decoders (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 14–39, other agents building: cycles, instructions and allocations are the firm numbers)
 
 An entry of the literal table can now be two literals, or a literal and the length after it (libdeflate 1.27's design): most of the mispredicted branches were on which

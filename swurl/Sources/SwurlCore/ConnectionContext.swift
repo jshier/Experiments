@@ -14,11 +14,8 @@ internal import FileBytes
 /// has the same ``TLSOptions``, all of them: whether the certificate is checked, by which roots, who the client says it is. It's used once, and before that the
 /// certificates it was given with are judged again, by the roots, lists, and pinned key there are now. A file that was replaced is read again.
 ///
-/// A socket goes to the next connection over QUIC that leads the same way to the same address of the same server, by the same options, within five seconds: both come from one port
-/// then, by which not only the server but whoever sees the network can tell that they're one client's. There are four at most. One that isn't used is closed when the next secure
-/// connection is made after that, with ``removeAll()``, when the process has no descriptor left for a connection, or with the context. A connection that failed or was cancelled
-/// leaves none, nor does one that proves who the client is, goes through a proxy, has a chosen end (``ConnectionOptions/localEnd``), or keeps no sessions
-/// (``TLSOptions/keepsSessions``). Early data (``TransferOptions/sendsEarlyData``) goes from a new one always, and the connections that ``AsyncClient`` has leave none.
+/// Sockets are kept only for connections that hand theirs on (``DatagramSocketUse/handedOn``) or share one, four of each without a connection at most. One that isn't used within five seconds is closed when the next secure
+/// connection is made after that, with ``removeAll()``, when the process has no descriptor left for a connection, or with the context.
 public final class ConnectionContext: @unchecked Sendable {
     /// The process's: what connections have that weren't given another.
     ///
@@ -35,7 +32,9 @@ public final class ConnectionContext: @unchecked Sendable {
     // (`@unchecked`: what changes is only used with the lock.)
     private let lock = ThreadLock()
     // (Each is made when it's first needed: most clients speak without TLS, or to one server.)
-    private var madeSessions: SessionStore?, madeTrust: SharedTrust?, madeIdentities: IdentityTable?, madeSockets: SocketStore?
+    private var madeSessions: SessionStore?, madeTrust: SharedTrust?, madeIdentities: IdentityTable?, madeSockets: SocketStore?, madeSharedSockets: SharedSocketStore?
+    /// Where QUIC gets no answer.
+    let blockedDatagrams: BlockedDatagrams
     /// Whether it may have what proves who the client is, to a server or a proxy.
     let keepsSecrets: Bool
     /// The time as certificates have it, when a session's are judged again, and as sessions do.
@@ -56,17 +55,20 @@ public final class ConnectionContext: @unchecked Sendable {
     ) {
         self.keptSocketPatience = keptSocketPatience
         self.sessionTime = sessionTime
+        blockedDatagrams = BlockedDatagrams(time: sessionTime)
         self.keepsSecrets = keepsSecrets
         self.unixTime = unixTime
     }
 
     /// Forgets everything: secrets are cleared, and sockets closed. (Connections that are open may still leave new sessions, and their sockets.)
     public func removeAll() {
-        let (sessions, trust, identities, sockets) = withLock { ($0.madeSessions, $0.madeTrust, $0.madeIdentities, $0.madeSockets) }
+        let (sessions, trust, identities, sockets, sharedSockets) = withLock { ($0.madeSessions, $0.madeTrust, $0.madeIdentities, $0.madeSockets, $0.madeSharedSockets) }
         sessions?.removeAll()
         trust?.removeAll()
         identities?.removeAll()
         sockets?.closeAll()
+        sharedSockets?.closeAll()
+        blockedDatagrams.removeAll()
     }
 
     private func withLock<Value>(_ body: (ConnectionContext) -> Value) -> Value {
@@ -93,11 +95,25 @@ public final class ConnectionContext: @unchecked Sendable {
         }
     }
 
+    /// The sockets that connections have in common.
+    var sharedSockets: SharedSocketStore {
+        withLock {
+            let sockets = $0.madeSharedSockets ?? SharedSocketStore(time: $0.sessionTime)
+            $0.madeSharedSockets = sockets
+            return sockets
+        }
+    }
+
     /// Closes the sockets that are kept, if that's what a new one needs.
     ///
     /// - Parameter error: Why there was none.
     /// - Returns: Whether it's worth another try.
-    package func makesRoom(after error: Int32) -> Bool { error == EMFILE || error == ENFILE ? withLock(\.madeSockets)?.closeAll() ?? false : false }
+    package func makesRoom(after error: Int32) -> Bool {
+        guard error == EMFILE || error == ENFILE else { return false }
+        let (kept, shared) = withLock { ($0.madeSockets, $0.madeSharedSockets) }
+        let hasClosedKept = kept?.closeAll() ?? false, hasClosedShared = shared?.closeAll(isIdle: true) ?? false
+        return hasClosedKept || hasClosedShared
+    }
 
     /// The roots, and the lists.
     package var trust: SharedTrust {
@@ -123,8 +139,12 @@ public final class ConnectionContext: @unchecked Sendable {
     /// How many sessions there are, for tests.
     package var sessionCount: Int { withLock(\.madeSessions)?.count ?? 0 }
 
+    /// How many servers QUIC gets no answer from, for tests.
+    package var blockedCount: Int { blockedDatagrams.count }
+
     /// How many sockets there are, for tests.
     package var socketCount: Int { withLock(\.madeSockets)?.count ?? 0 }
+    package var sharedSocketCount: Int { withLock(\.madeSharedSockets)?.count ?? 0 }
 
     /// How many client certificates there are, with their keys, for tests.
     package var identityCount: Int { withLock(\.madeIdentities)?.count ?? 0 }
@@ -132,6 +152,7 @@ public final class ConnectionContext: @unchecked Sendable {
     /// Where a connection for `route` puts what its server gives; `nil` if that isn't to be kept.
     func keeper(for route: Route) -> SessionKeeper? {
         withLock(\.madeSockets)?.closeOld()
+        withLock(\.madeSharedSockets)?.closeOld()
         return keepsSecrets || !route.hasSecrets ? SessionKeeper(store: sessions, route: route) : nil
     }
 

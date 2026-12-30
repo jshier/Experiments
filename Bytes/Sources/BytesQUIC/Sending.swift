@@ -27,7 +27,7 @@ public extension QUICClientConnection {
         // A probe for lost acknowledgements has to arrive: it isn't larger than any path carries.
         let isProbing = spaces[2].probeCount > 0
         let limit = min(buffer.byteCount, isProbing ? PathSize.base : pathSize.current)
-        bufferByteCount = buffer.byteCount
+        bufferByteCount = UInt32(clamping: buffer.byteCount)
         if !outgoingDatagrams.isEmpty { dropDatagrams(limit: isProbing ? min(buffer.byteCount, pathSize.current) : limit, now: now) }
         var written = 0, hasInitial = false
         // (Asked once, for all of them: a packet may take the window another counted on, and the last one still has the datagram to fill.)
@@ -101,7 +101,7 @@ extension QUICClientConnection {
     private func startPacket(_ level: Int, in output: inout MutableRawSpan) -> Draft? {
         let number = spaces[level].nextNumber
         let numberByteCount = QUICPacket.numberByteCount(number, unacknowledged: spaces[level].largestAcknowledged.map { $0 &+ 1 } ?? 0)
-        // At its longest: a long header of 1 + 4 + 21 + 1 bytes, a token's length and the token, 2 and 4.
+        // At its longest: a long header of 1 + 4 + 21 + 9 bytes, a token's length and the token, 2 and 4.
         guard output.byteCount >= 40 &+ (level == 0 ? token.count &+ 2 : 0) &+ 48 else { return nil }
         var position = 1, lengthOffset: Int?
         var first = UInt8(truncatingIfNeeded: numberByteCount &- 1)
@@ -115,8 +115,13 @@ extension QUICClientConnection {
             output.storeBytes(of: UInt8(destination.count), toByteOffset: 5, as: UInt8.self)
             output.copyBytes(from: destination.bytes, toByteOffset: 6)
             position = 6 &+ destination.count
-            output.storeBytes(of: 0 as UInt8, toByteOffset: position, as: UInt8.self) // The client's ID: empty.
+            let connectionID = configuration.connectionID
+            output.storeBytes(of: connectionID == nil ? 0 : 8, toByteOffset: position, as: UInt8.self)
             position &+= 1
+            if let connectionID {
+                output.storeBytes(of: connectionID.littleEndian, toByteOffset: position, as: UInt64.self)
+                position &+= 8
+            }
             if level == 0 {
                 output.put(UInt64(token.count), &position)
                 output.copyBytes(from: token.span.bytes, toByteOffset: position)

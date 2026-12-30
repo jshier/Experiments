@@ -4,7 +4,8 @@ use std::sync::Arc;
 use wt_rivals::scenarios::{self, Client, Receiving, Sending, Session};
 use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, VarInt, endpoint::endpoint_side};
 
-struct Wtransport { endpoint: Endpoint<endpoint_side::Client>, url: String }
+/// An endpoint, and so a socket, for all, or a new one for each session.
+struct Wtransport { shared: Option<Endpoint<endpoint_side::Client>>, make: Box<dyn Fn() -> Endpoint<endpoint_side::Client> + Send + Sync>, url: String }
 
 /// The session's prefix of a datagram, and the connection.
 #[derive(Clone)]
@@ -16,8 +17,9 @@ struct Reader(RecvStream);
 
 impl Client for Wtransport {
     type Session = Shared;
-    async fn connect(&self, path: &str) -> Result<Shared, String> {
-        let c = self.endpoint.connect(format!("{}{path}", self.url)).await.map_err(|e| format!("{e:?}"))?;
+    async fn connect(&self, server: u16, path: &str) -> Result<Shared, String> {
+        let own = if self.shared.is_none() { Some((self.make)()) } else { None };
+        let c = self.shared.as_ref().or(own.as_ref()).unwrap().connect(scenarios::at(&self.url, server, path)).await.map_err(|e| format!("{e:?}"))?;
         // A quarter of the session's stream number; it's the connection's first stream, so a byte.
         let quarter = c.session_id().into_u64() / 4;
         assert!(quarter < 64);
@@ -56,7 +58,7 @@ fn main() {
     #[allow(deprecated)]
     scenarios::main("wtransport", |o| {
         let tls = wt_rivals::tls(Arc::new(rustls::crypto::ring::default_provider()), o.hash.clone(), o.resumes());
-        let config = ClientConfig::builder().with_bind_socket(wt_rivals::socket("0.0.0.0:0".parse().unwrap())).with_custom_tls_and_transport(tls, wt_rivals::transport()).build();
-        Wtransport { endpoint: Endpoint::client(config).unwrap(), url: o.url.clone() }
+        let make = move || Endpoint::client(ClientConfig::builder().with_bind_socket(wt_rivals::socket("0.0.0.0:0".parse().unwrap())).with_custom_tls_and_transport(tls.clone(), wt_rivals::transport()).build()).unwrap();
+        Wtransport { shared: (!o.own_sockets).then(&make), make: Box::new(make), url: o.url.clone() }
     })
 }

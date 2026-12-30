@@ -27,6 +27,9 @@ public struct ConnectionOptions: Sendable {
     public var keepaliveCount: Int32 = 0
     /// `--ip-tos`: what each packet asks of the network, IPv4's type of service or IPv6's traffic class; 0 for nothing.
     public var trafficClass: Int32 = 0
+    /// Where connections over QUIC have their UDP sockets from. For a client of one server, or a few, that's best left alone: all requests share one connection, whose socket is made once,
+    /// and ``DatagramSocketUse/own`` takes the least CPU for each of them. The others are for many connections, in turn or at once.
+    public var datagramSockets = DatagramSocketUse.own
     /// `--haproxy-protocol`: who's asking, said in a line before everything else.
     public var announcement: ClientAnnouncement?
     /// `--doh-url`: who's asked for names in place of the system.

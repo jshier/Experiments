@@ -52,6 +52,8 @@ public struct ZipDecoder: ~Copyable {
     /// The password of entries read without one given: what an extraction or a check keeps for all of its entries, cleared when the last
     /// who has it goes. (A `String` can't be.)
     var keptPassword: SecretBytes?
+    /// The decoded bytes of entries begun with this that ``DecodingShares`` hasn't been told of.
+    var begunWork: UInt64 = 0
     /// Whether it holds an entry's keys: only between an entry's start and its end (for tests).
     package var holdsKeys: Bool { decryptor != nil }
 

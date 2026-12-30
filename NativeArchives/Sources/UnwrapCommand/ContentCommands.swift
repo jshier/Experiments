@@ -285,13 +285,16 @@ extension Unwrap.List {
             // Gathered into 64 KiB writes, flushed however the listing ends.
             let lines = Console.Lines()
             defer { lines.flush() }
+            var line = JSONTextWriter()
             for item in catalog where item.path.count > 0 {
                 if let selection {
                     guard let selector = selection.matchMatchingSelector(item.path) else { continue }
                     matched[selector] = true
                 }
                 if command.json {
-                    lines.append(Self.jsonLine(item, archive: command.archives.count > 1 ? name : nil).span.bytes)
+                    line.removeAll()
+                    Self.writeJSON(item, archive: command.archives.count > 1 ? name : nil, to: &line)
+                    lines.append(line.bytes)
                 } else if command.long {
                     lines.append(Self.longLine(item, zone: zone))
                 } else {
@@ -329,11 +332,11 @@ extension Unwrap.List {
     /// `-j`'s line: one JSON object per entry (jq reads the stream). A name that isn't UTF-8 is given as text with
     /// U+FFFD for the bytes that aren't, and whole in `pathBase64`, which `cat --paths-from` takes back as
     /// `base64:…`.
-    static func jsonLine(_ item: ArchiveItem, archive: String?) -> [UInt8] {
-        var line = JSONObject()
-        if let archive { line.append("archive", .string(archive)) }
-        line.append("path", .string(item.path.description))
-        if item.path.validatedString == nil { line.append("pathBase64", .string(Base64.encodedString(item.path.bytes))) }
+    static func writeJSON(_ item: ArchiveItem, archive: String?, to line: inout JSONTextWriter) {
+        line.beginObject()
+        if let archive { line.write(archive, as: "archive") }
+        line.writeName("path")
+        if !write(item.path, to: &line) { line.write(Base64.encodedString(item.path.bytes), as: "pathBase64") }
         let kind = switch item.kind {
         case .file: "file"
         case .directory: "directory"
@@ -341,17 +344,31 @@ extension Unwrap.List {
         case .hardLink: "hardLink"
         case .other: "other"
         }
-        line.append("kind", .string(kind))
-        if let size = item.size { line.append("size", size) }
-        if let stored = item.storedSize { line.append("storedSize", stored) }
+        line.write(kind, as: "kind")
+        line.write(item.size, as: "size")
+        line.write(item.storedSize, as: "storedSize")
         if let time = item.modificationTime {
-            let date = Date(timeIntervalSince1970: Double(time.seconds) + Double(time.nanoseconds) / 1e9)
-            line.append("modified", .string(date.formatted(.iso8601)))
+            line.writeName("modified")
+            ListingTime.withUTCText(of: time) { line.write($0) }
         }
-        if let mode = item.mode { line.append("mode", .string("0\(String(mode, radix: 8))")) }
-        if let target = item.linkTarget { line.append("target", .string(target.description)) }
-        if item.isEncrypted { line.append("encrypted", true) }
-        return JSONValue.object(line).json()
+        if let mode = item.mode { line.write("0\(String(mode, radix: 8))", as: "mode") }
+        if let target = item.linkTarget {
+            line.writeName("target")
+            write(target, to: &line)
+        }
+        if item.isEncrypted { line.write(true, as: "encrypted") }
+        line.endObject()
+    }
+
+    /// Writes a name as text, and says whether that's all of it: U+FFFD stands for bytes that aren't UTF-8.
+    @discardableResult
+    private static func write(_ name: ArchivePath, to line: inout JSONTextWriter) -> Bool {
+        guard let text = UTF8Span(validating: name.bytes) else {
+            line.write(name.description)
+            return false
+        }
+        line.write(text)
+        return true
     }
 }
 

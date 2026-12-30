@@ -37,7 +37,7 @@ extension Client {
         }
         guard let state = connection.http3 else { throw .cut }
         // (Whoever calls ends it, once the session is open.)
-        guard abort?.begin(connection.descriptor, of: connection) ?? true else { throw .cancelled }
+        guard abort?.begin(connection) ?? true else { throw .cancelled }
         do throws(SocketFailure) {
             try state.waitForSettings(until: deadline.earlier(Self.setupDeadline(.limit(transfer.connection.connectTimeout, from: now()))))
         } catch {

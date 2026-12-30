@@ -42,6 +42,17 @@ struct ProtocolRaceTests {
         #expect(run.steps(120) == [.useTCP])
     }
 
+    /// Nobody heard from QUIC lately: TCP waits for nothing, but for a server that answers after all.
+    @Test func quicWasBlocked() {
+        var race = ProtocolRace(addressCount: 1, hasTCP: true, happyEyeballsDelay: 200_000_000, isQUICDoubtful: true, at: 0, deadline: .max)
+        var steps = [race.next(at: 0), race.next(at: 0)]
+        #expect(steps == [.startQUIC, .startTCP])
+        race.didHear(at: 1_000_000)
+        race.didConnectTCP()
+        steps = [race.next(at: 2_000_000)]
+        #expect(steps != [.useTCP])
+    }
+
     @Test func tcpStartsAtOnceOnARefusal() {
         var run = Run()
         #expect(run.steps(0) == [.startQUIC])

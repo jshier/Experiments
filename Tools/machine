@@ -108,6 +108,11 @@ facts() {
     row state power "$( (pmset -g ps 2>/dev/null || true) | perl -ne "print \$1 if /drawing from '(.*?)'/")"
     row state 'Low Power Mode' "$( (pmset -g 2>/dev/null || true) | perl -ne '$on = $1 if /lowpowermode\s+(\d)/; END { print defined $on ? ($on ? "on" : "off") : "unknown" }')"
     row state thermal "$( (pmset -g therm 2>/dev/null || true) | perl -ne 'push @w, $_ unless /^Note: No |^\s*$/; END { chomp @w; print @w ? join("; ", @w) : "no warnings" }')"
+    # Records of closed sockets go within seconds. Tens of thousands stayed once after a week, and everything over UDP took several times as long until a restart.
+    local records sockets
+    records="$(fact net.inet.udp.pcbcount)"
+    sockets="$( (netstat -an -p udp 2>/dev/null || true) | grep -c '^udp' || true)"
+    row state 'UDP records' "$records for $sockets sockets$([[ "$records" =~ ^[0-9]+$ ]] && ((records > 5000 && records > 10 * sockets)) && echo ': UDP is slow; if they are still there in a minute (refused IPv6 sockets are never freed: LESSONS.md, 2026-12-28), restart before measuring it' || true)"
     # Names only: a command's arguments and path can hold private things.
     row state busiest "$( (ps -Aceo pcpu=,comm= -r 2>/dev/null || true) | perl -ne 'if (/^\s*(\S+)\s+(.*?)\s*$/ && $1 >= 20 && @p < 5) { push @p, "$2 $1%" } END { print @p ? join(", ", @p) : "nothing over 20% of a core" }')"
 }

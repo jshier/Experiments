@@ -81,7 +81,7 @@ printf '\0\0\201\200\0\1\0\1\0\0\0\0\6nobody\7example\0\0\1\0\1\300\14\0\1\0\1\0
 port=$2
 servers=$(for name in none *.der; do
     name=${name%.der}
-    echo "server { listen 127.0.0.1:$port ssl; listen 127.0.0.1:$port quic; http2 on; server_name $name.stapled.test $name.stapled.localhost; ssl_certificate $PWD/chain.pem; ssl_certificate_key $PWD/server.key;
+    echo "server { listen 127.0.0.1:$port ssl; listen [::1]:$port ssl; listen 127.0.0.1:$port quic; listen [::1]:$port quic; http2 on; server_name $name.stapled.test $name.stapled.localhost; ssl_certificate $PWD/chain.pem; ssl_certificate_key $PWD/server.key;
         $([ "$name" = none ] || echo "ssl_stapling on; ssl_stapling_file $PWD/$name.der;") location = /dns { root $PWD; error_page 405 =200 /dns; default_type application/dns-message; } location / { return 200 \"$name \$server_protocol \$ssl_session_reused \$connection_requests\\n\"; } }"
 done)
 cat > nginx.conf <<CONF

@@ -8,7 +8,8 @@ another stage, with a bounded pool of buffers.
 A ``ParallelBlockDecoder`` decodes the independent blocks of a format that has them (Apple Encrypted Archive segments,
 `pbz` blocks, plain slices) and hands them to a consumer in order. ``ParallelStreamSource`` finds the independent units of
 a stream that wasn't made in blocks (xz's blocks from its index, Zstandard's frames, bzip2's blocks) and decodes them the
-same way, falling back to one decoder in order when a stream has only one unit. Buffers come from a
+same way, falling back to one decoder in order when a stream has only one unit. A DEFLATE stream (gzip, zlib, or raw) has no such units; a
+large one is decoded by several tasks all the same, by ``ParallelInflateSource``. Buffers come from a
 ``BlockBufferPool`` sized by ``BlockPoolSizing``: the work never holds more memory than the budget it was given.
 
 ## Topics
@@ -17,6 +18,7 @@ same way, falling back to one decoder in order when a stream has only one unit. 
 
 - ``ParallelBlockDecoder``
 - ``ParallelStreamSource``
+- ``ParallelInflateSource``
 - ``StreamBlockSource``
 - ``UpstreamBlocks``
 
@@ -37,6 +39,7 @@ same way, falling back to one decoder in order when a stream has only one unit. 
 - ``BlockStage``
 - ``IndexedBlockStage``
 - ``BlockReadingStage``
+- ``MappedBlockStage``
 
 ### Errors
 

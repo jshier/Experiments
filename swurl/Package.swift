@@ -27,6 +27,8 @@ let package = Package(
         .executable(name: "swurl", targets: ["swurl"]),
         // The engine, for the benchmarks (a package of their own).
         .library(name: "SwurlCore", targets: ["SwurlCore"]),
+        // JSON in its responses and requests, which the command has no use for.
+        .library(name: "SwurlJSON", targets: ["SwurlJSON"]),
     ],
     dependencies: [
         // The fork's local `combined` branch, through a mirror: upstream's main and the improvements proposed to it, with
@@ -58,6 +60,16 @@ let package = Package(
                 .product(name: "WebTransport", package: "HTTPBytes"),
                 // Files read and replaced whole.
                 .product(name: "FileBytes", package: "Bytes"),
+            ],
+            swiftSettings: strictSettings
+        ),
+        .target(
+            name: "SwurlJSON",
+            dependencies: [
+                "SwurlCore",
+                .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesJSON", package: "Bytes"),
+                .product(name: "HTTPBytes", package: "HTTPBytes"),
             ],
             swiftSettings: strictSettings
         ),
@@ -107,12 +119,13 @@ let package = Package(
         .testTarget(
             name: "SwurlCommandTests",
             dependencies: [
-                "SwurlCommand", "SwurlCore",
+                "SwurlCommand", "SwurlCore", "SwurlJSON",
                 // The program itself, run beside curl (`Parity`).
                 "swurl",
                 .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesJSON", package: "Bytes"),
                 .product(name: "BytesQUICTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
                 .product(name: "HTTPBytes", package: "HTTPBytes"),

@@ -1,27 +1,12 @@
 import Benchmark
 import BytesAsync
+import BytesBenchmarkCores
 import BytesBenchmarking
 import BytesTestSupport
 import CabinetTestArchives
 import Disk
 import Foundation
 import NativeCab
-
-/// The machine rows are measured for: this one, or a described one, whose workers and writers (and so its counts) are the same
-/// everywhere.
-enum CountedCores: CaseIterable {
-    case current, eightAndTwo
-
-    var suffix: String { self == .current ? "" : "-8P2E" }
-    var resources: SystemResources {
-        self == .current ? .current : SystemResources(
-            coreLevels: [.init(.performance, count: 8, clusterCores: 4), .init(.efficiency, count: 2)], memory: 16 << 30
-        )
-    }
-
-    /// The fixed rows are for their counts, not their times.
-    func iterations(_ current: Int) -> Int { self == .current ? current : 3 }
-}
 
 /// Cabinets written by the tests' encoders into a temporary directory, each made when a benchmark first needs it, and one of
 /// Microsoft's (`Tools/test-data fetch cabinet-packages cabinet-samples`).
@@ -91,14 +76,14 @@ let benchmarks: @Sendable () -> Void = {
     // Extraction, each iteration into its own directory. The two counts of small files: mallocs that grow with the files show as
     // a difference (Disk's own do, a little).
     for name in (Fixtures.hasSample ? ["sample"] : []) + ["small-1000", "small-10000", "folders"] {
-        for cores in CountedCores.allCases {
+        for cores in MeasuredCores.allCases {
             Benchmark(
                 "Extract-\(name)\(cores.suffix)",
                 configuration: .init(
                     metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                     warmupIterations: 1, maxDuration: .seconds(3), maxIterations: cores.iterations(10),
                     // Counts follow the workers and writers that start.
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: 12)])],
                     setup: { Fixtures.removeOutput() }, teardown: { Fixtures.removeOutput() }
                 )
             ) { benchmark in

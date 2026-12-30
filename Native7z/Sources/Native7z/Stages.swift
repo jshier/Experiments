@@ -108,7 +108,7 @@ struct Stages: Sendable {
 }
 
 /// A staged folder's runs as the coder after them reads them, in order: only what ``prepare(_:)`` waited for.
-final class RunFeed: ByteStream {
+final class RunFeed: CoderFeed {
     /// The most a folder's worker decodes between two ``prepare(_:)``s.
     static let slice = 1 << 20
     /// More than the coders take beyond what they put out: two buffers (``StreamInput``'s, ``FilterStream``'s).

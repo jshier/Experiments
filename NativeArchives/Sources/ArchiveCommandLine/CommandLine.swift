@@ -605,8 +605,24 @@ package enum ShortfallNotes {
 
 /// Times as Info-ZIP's listings show them, `MM-dd-yyyy HH:mm` in local time: the zone's offset (Disk's
 /// `TimeZoneRules.current`, read once a listing) and Bytes' civil dates, without Foundation. The text
-/// `Date.VerbatimFormatStyle` gave in a Gregorian calendar.
+/// `Date.VerbatimFormatStyle` gave in a Gregorian calendar. And as `unwrap list -j` has them, in UTC.
 package enum ListingTime {
+    /// Gives `body` a time as `2026-11-19T08:05:09Z`: the proleptic Gregorian calendar, a year past 9999 in full. The text
+    /// `Date.ISO8601FormatStyle` gave (from 1582-10-15 on: before it that has the Julian calendar's days).
+    package static func withUTCText(of time: Timestamp, _ body: (UTF8Span) -> Void) {
+        // The second a `Date` of the time is in, as this text has always been: it counts from 2001 in a `Double`, where
+        // the last tenth of a microsecond of a second may be the next one's.
+        let since2001 = (Double(time.seconds) + Double(time.nanoseconds) / 1e9 - 978_307_200).rounded(.down)
+        let seconds = Int64(exactly: since2001 + 978_307_200) ?? time.seconds
+        if let date = try? UTCDateTime(secondsSince1970: seconds) { return date.withText(body) }
+        // A year of five digits or more, a damaged time's: the same time of a year from 1970 to 2369 (the calendar repeats
+        // after 400, 146,097 days), with its own year.
+        let year = UTCDateTime.civilDate(daysSince1970: UTCDateTime.daysAndSecond(secondsSince1970: seconds).days).year
+        let cycle: Int64 = 146_097 * 86_400, inCycle = seconds % cycle
+        let date = try? UTCDateTime(secondsSince1970: inCycle < 0 ? inCycle + cycle : inCycle)
+        body("\(year)\(date?.description.dropFirst(4) ?? "")".utf8Span)
+    }
+
     /// `time` in `zone`, as `MM-dd-yyyy HH:mm` (the proleptic Gregorian calendar; a year past 9999 in full).
     ///
     /// - Parameters:

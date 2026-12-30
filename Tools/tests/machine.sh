@@ -19,6 +19,9 @@ if [[ "$(sysctl -n hw.optional.arm.FEAT_PMULL 2>/dev/null)" == 1 ]]; then
     check "a feature the CPU has" "$(value features has | perl -ne 'print "ok" if /\bPMULL\b/')" ok
 fi
 
+# (Other programs open and close some meanwhile.)
+check "the kernel's UDP records" "$(value state 'UDP records' | perl -ne 'print "ok" if /^\d+ for \d+ sockets(: UDP is slow; if they are still there in a minute, restart before measuring it)?$/')" ok
+
 line="$("$tool" --line)"
 heading="$(value machine chip) ($(value cores all | tr -d ' '), $(value memory installed)), macOS $(value software macOS), Swift "
 check "one line" "$(printf '%s\n' "$line" | wc -l | tr -d ' ')" 1

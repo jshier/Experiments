@@ -1,4 +1,4 @@
-// wt-server-go [--log] PORT CERTIFICATE: every path of README.md on 127.0.0.1:PORT, by webtransport-go. CERTIFICATE is written: a line with its SHA-256, then the PEM.
+// wt-server-go [--log] PORT CERTIFICATE [SERVERS]: every path of README.md on 127.0.0.1:PORT, and on as many ports after it as there are to be SERVERS (1), by webtransport-go. CERTIFICATE is written: a line with its SHA-256, then the PEM.
 // --log tells each client's SETTINGS and headers.
 package main
 
@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -56,14 +57,24 @@ func certificate(file string) tls.Certificate {
 func main() {
 	logs := flag.Bool("log", false, "tell each client's SETTINGS and headers")
 	flag.Parse()
-	if flag.NArg() != 2 {
-		fmt.Fprintln(os.Stderr, "wt-server-go [--log] PORT CERTIFICATE")
+	if flag.NArg() < 2 {
+		fmt.Fprintln(os.Stderr, "wt-server-go [--log] PORT CERTIFICATE [SERVERS]")
 		os.Exit(2)
 	}
 	if !*logs {
 		log.SetOutput(io.Discard)
 	}
-	socket := measure.Socket("127.0.0.1:" + flag.Arg(0))
+	port, err := strconv.Atoi(flag.Arg(0))
+	must(err)
+	servers := 1
+	if flag.NArg() > 2 {
+		servers, err = strconv.Atoi(flag.Arg(2))
+		must(err)
+	}
+	var sockets []*net.UDPConn
+	for i := range servers {
+		sockets = append(sockets, measure.Socket(fmt.Sprint("127.0.0.1:", port+i)))
+	}
 	mux := http.NewServeMux()
 	server := webtransport.Server{
 		H3: &http3.Server{
@@ -96,7 +107,10 @@ func main() {
 	}
 	// (/refuse, and whatever else there isn't, is a 404 by the mux.)
 	fmt.Println("ready")
-	must(server.Serve(socket))
+	for _, socket := range sockets[1:] {
+		go func() { must(server.Serve(socket)) }()
+	}
+	must(server.Serve(sockets[0]))
 }
 
 var none = context.Background()

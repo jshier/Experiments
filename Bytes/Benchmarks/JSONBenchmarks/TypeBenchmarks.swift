@@ -8,21 +8,21 @@ import BytesTestSupport
 // Types read from the text and written to it without anything in between, and all that's in a text visited.
 
 /// `Texts.posts()`, all of its members.
-@JSONRecord(names: .snakeCase) struct Post: Equatable {
+@JSONRecord(names: .snakeCase) struct Post: Equatable, Encodable {
     var createdAt: String, id: Int, text: String, truncated: Bool
     var inReplyToUserID: Int?
     var user: Author, entities: Entities, retweetCount: Int, favorited: Bool, lang: String
 }
 
-@JSONRecord(names: .snakeCase) struct Author: Equatable {
+@JSONRecord(names: .snakeCase) struct Author: Equatable, Encodable {
     var id: Int, name: String, screenName: String, followersCount: Int, friendsCount: Int, verified: Bool, profileImageURL: String
 }
 
-@JSONRecord struct Entities: Equatable {
+@JSONRecord struct Entities: Equatable, Encodable {
     var hashtags: [String], urls: [Link]
 }
 
-@JSONRecord struct Link: Equatable {
+@JSONRecord struct Link: Equatable, Encodable {
     var url: String, indices: [Int]
 }
 
@@ -100,6 +100,21 @@ func registerTypes(timed: Benchmark.Configuration, gates: Benchmark.Configuratio
     register([Post].self, 2, timed)
     register(Polygon.self, 3, timed)
 
+    // The same posts by way of `Encodable`, to a writer that's kept.
+    let posts = Lazy { try! [Post](json: fixtures[2].fixture.value.text) }
+    Benchmark("Write \(fixtures[2].label): JSONTextEncoder", configuration: timed, closure: { (benchmark: Benchmark) in
+        let posts = posts.value, encoder = JSONTextEncoder()
+        var writer = JSONTextWriter()
+        for _ in benchmark.scaledIterations {
+            writer.removeAll()
+            try! encoder.encode(posts, into: &writer)
+            blackHole(writer.byteCount)
+        }
+    }, setup: {
+        let text = try! JSONTextEncoder().encode(posts.value)
+        precondition(try! JSONValue(json: text.span.bytes).array?.count == posts.value.count)
+    })
+
     // The posts as lines, eight times: 9.5 MB.
     let lines = Lazy { () -> [UInt8] in
         var writer = JSONTextWriter()
@@ -136,7 +151,6 @@ func registerTypes(timed: Benchmark.Configuration, gates: Benchmark.Configuratio
             }
         }, setup: { writer.write(lazy.value.value) })
     }
-    let posts = Lazy { try! [Post](json: fixtures[2].fixture.value.text) }
     Benchmark("Allocations:JSON_write_record", configuration: gates, closure: { (benchmark: Benchmark) in
         let posts = posts.value
         for _ in benchmark.scaledIterations {
@@ -144,6 +158,19 @@ func registerTypes(timed: Benchmark.Configuration, gates: Benchmark.Configuratio
             writer.write(posts)
         }
     }, setup: { writer.write(posts.value) })
+    // A request's body, one post: what the encoder keeps, a box for each keyed container, and the text's copy.
+    Benchmark("Allocations:JSON_encode_post", configuration: gates, closure: { (benchmark: Benchmark) in
+        let post = posts.value[0], encoder = JSONTextEncoder()
+        for _ in benchmark.scaledIterations { blackHole(try! encoder.encode(post)) }
+    }, setup: { _ = posts.value })
+    // Many, to a writer that has the room: the boxes, and a few times more room for the records.
+    Benchmark("Allocations:JSON_encode_posts", configuration: gates, closure: { (benchmark: Benchmark) in
+        let posts = posts.value, encoder = JSONTextEncoder()
+        for _ in benchmark.scaledIterations {
+            writer.removeAll()
+            try! encoder.encode(posts, into: &writer)
+        }
+    }, setup: { try! JSONTextEncoder().encode(posts.value, into: &writer) })
     Benchmark("Allocations:JSON_read_record", configuration: gates, closure: { (benchmark: Benchmark) in
         let fixture = fixtures[0].fixture.value
         for _ in benchmark.scaledIterations { blackHole(try! Report(json: fixture.text.span.bytes)) }

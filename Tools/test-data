@@ -202,6 +202,12 @@
 #                         Tools/test-data-generators/rar-samples/make-samples.sh; about 50 s).
 #   code-pages            Microsoft's tables of code pages 932 and 1252, as Unicode publishes them (Unicode's terms): what
 #                         Bytes' CodePage932 table is generated from, and what its code page tests compare with.
+#   png-suite-download    PngSuite's archive, which png-suite unpacks.
+#   image-decoders        The C decoders ImageComparison compiles: Wuffs v0.4 (Apache-2.0/MIT, one file), lodepng (zlib licence),
+#                         and stb_image (public domain).
+#   image-suite           The images of QOI's benchmark: 2,848 PNGs in 13 kinds (photos, screenshots, icons, textures), which
+#                         ImageComparison decodes. 1.1 GB, and as much unpacked: fetched only by name. (Named .tar.gz for
+#                         the unpacking; it's a plain tar.)
 #   lha-samples           lhasa's repository at 75ed835 (ISC), unpacked: its 233 test archives (test/archives, 4 MB), written
 #                         by 22 LHA, LArc, and PMarc programs from CP/M to Windows, at every header level.
 #   lha-manifests         What lhasa's `lha` extracts from each lha-samples archive, one PATH.tsv each: NativeLha's corpus
@@ -249,6 +255,9 @@
 #   self-extractors       7-Zip's installer, and 7z and RAR archives after small ELF and Mach-O programs, with what 7zz
 #                         and unar extract (needs 7zip-installer and rar-samples-downloads;
 #                         Tools/test-data-generators/self-extractors/make-sfx.sh).
+#   png-suite             Willem van Schaik's PngSuite (every type, depth, filter, and interlacing, and broken files), with the
+#                         checksums of libpng's pixels (needs png-suite-download and Homebrew's libpng;
+#                         Tools/test-data-generators/png-suite/make-suite.sh). BytesImage's tests.
 #   tls-certificates      Certificate chains made with OpenSSL, about a hundred, one per rule of a TLS client's validation, with
 #                         OpenSSL's verdict on each, for BytesTLS's CertificateVerifier
 #                         (Tools/test-data-generators/tls-certificates/make-certificates.sh).
@@ -442,6 +451,12 @@ rar-corpora https://www.rarlab.com/rar/wrar290.exe 7c2e3ec5c5eccc01d38374f6ef317
 rar-corpora https://www.rarlab.com/rar/rar250.exe 3862e775d7b503463608962a96fe7b21b78b643c94f6b98341a2cbc5abad24d3 rarlab-sfx/rar250.exe
 code-pages https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP932.TXT c9bc0b0cd42e0fbcb82a09635bb5abed86afbdd4abc9e76fa5716638217cb59f CP932.TXT
 code-pages https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP1252.TXT f607ae328b4dff5e9bfef725f5fff0ae23f38797f8a5b95998a0d2735c0e8fad CP1252.TXT
+png-suite-download http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz 0294b244c95a8342c01b00010cf34abdcabc7c6a34fd0fe1bd963917537bfdc8 PngSuite-2017jul19.tgz
+image-decoders https://raw.githubusercontent.com/google/wuffs/d78e136370711c9a2938f4d044634ede9821bb5c/release/c/wuffs-v0.4.c 5b2475dcc2488cace29dc9e62d94b509c2176b8a5e0529387c8c4d369784ad6b wuffs.c
+image-decoders https://raw.githubusercontent.com/lvandeve/lodepng/d8622d2fe47477756018fff32434e4563323204e/lodepng.cpp 153c2160fb2725abd03bc3d34a4f1eba3ae16cf0293951567a5426af14008752 lodepng.cpp
+image-decoders https://raw.githubusercontent.com/lvandeve/lodepng/d8622d2fe47477756018fff32434e4563323204e/lodepng.h 5f556951498a1b4d4eb7c9ae0c43d5cff3743155369627c6ecaff8f87a607fcd lodepng.h
+image-decoders https://raw.githubusercontent.com/nothings/stb/1da9ade1e66195252114f5da497f244704a6c58d/stb_image.h dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020 stb_image.h
+image-suite https://qoiformat.org/benchmark/qoi_benchmark_suite.tar 00166f555ca760e23647025e46d9b046e03cd2e22869d4ecb496edc527cd0d7d qoi_benchmark_suite.unpack.tar.gz
 lha-samples https://github.com/fragglet/lhasa/archive/75ed83559f23e9538e0045c62f53f77ab03d03d6.tar.gz 0a960feecfe5a3ebdcf48636bc36fd564ea3455139f4b795925cbb0864ca0bba lhasa-75ed835.unpack.tar.gz
 lha-unix-source https://github.com/jca02266/lha/archive/a1df017f297c4092dfab1deaf76340d014b765c7.tar.gz 367f6c44bedf19e62d3a09788cc1750cffe7d5962783b5333fc12c8375123e92 lha-a1df017.unpack.tar.gz
 "
@@ -457,7 +472,7 @@ for list in $DOWNLOAD_LISTS; do
     DOWNLOADS="$DOWNLOADS$(perl -ne 'print unless /^\s*(#|$)/' "$EXPERIMENTS_DIR/$list")"$'\n'
 done
 # Sets a `fetch` naming no set leaves out (space-separated): large downloads, fetched only by name.
-ON_REQUEST="rar-corpora native7z-large native7z-speed lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large installer-packages-large bulk-trees tls-chains"
+ON_REQUEST="rar-corpora native7z-large native7z-speed lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large installer-packages-large bulk-trees tls-chains image-suite"
 GENERATED="
 swift-help-lz4 BinaryParsingComparison/TestDataGenerators/make-swift-help-lz4.sh - lz4
 nativezip-formats NativeZipArchive/Tests/NativeZipTests/Fixtures/formats/make-fixtures.sh - python3,xz,zstd,macos
@@ -494,6 +509,7 @@ tnef-samples Tools/test-data-generators/tnef-samples/make-tnef.sh,Tools/tree-man
 self-extractors Tools/test-data-generators/self-extractors/make-sfx.sh,Tools/tree-manifest 7zip-installer,rar-samples-downloads 7zz,unar,clang,perl,macos
 stuffit-manifests Tools/test-data-generators/stuffit-samples/make-manifests.sh stuffit-samples unar
 compactpro-archives Tools/test-data-generators/compactpro-samples/make-archives.sh compactpro-samples unar
+png-suite Tools/test-data-generators/png-suite/make-suite.sh png-suite-download clang,macos
 lha-manifests Tools/test-data-generators/lha-samples/make-manifests.sh lha-samples -
 lha-large Tools/test-data-generators/lha-samples/make-large.sh lha-unix-source -
 cabinet-samples Tools/test-data-generators/cabinet-samples/make-samples.sh cabinet-packages cabextract,7zz

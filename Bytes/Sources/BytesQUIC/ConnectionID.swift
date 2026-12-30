@@ -24,6 +24,12 @@ package struct QUICConnectionID: Equatable, Sendable {
         }
     }
 
+    /// The eight bytes of a client's own.
+    package init(_ value: UInt64) {
+        let bytes = bitCast(value.littleEndian, to: InlineArray<8, UInt8>.self)
+        self.init(bytes.span.bytes)
+    }
+
     package var bytes: RawSpan {
         @_lifetime(borrow self) get { storage.span.bytes.extracting(first: count) }
     }

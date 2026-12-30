@@ -224,19 +224,18 @@ public final class StreamArchive: Sendable {
     /// The archive's bytes as blocks (not yet running): the file's slices, or its stream decoded.
     func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> any ChunkSource {
         if let blocks { return blocks.source(file: file, range: range, options: options, heldBeyondDecoding: held) }
-        let stage = ArchiveFileStage(file: file)
         let walk = ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize)
         let carry = AppleArchive.headerCarryCapacity
         guard let compression else {
             return FileBlocks(
-                stage: stage, slices: blockSize, file: range, extraBuffers: options.resolvedExtraBuffers(held: held, decoders: 1),
+                stage: ArchiveFileStage(file: file), slices: blockSize, file: range, extraBuffers: options.resolvedExtraBuffers(held: held, decoders: 1),
                 heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
             )
         }
         // Independent units (xz blocks, bzip2 blocks, Zstandard frames) decode in parallel; one stream in order.
         let decoders = options.decoders(for: compression, into: held > 0 ? .files : .memory)
         return ParallelStreamSource.make(
-            stage: stage, format: compression, file: streamStart..<range.upperBound, blockSize: blockSize, decoders: decoders,
+            stage: ArchiveFileStage(file: file, for: compression, count: range.upperBound - streamStart, decoders: decoders), format: compression, file: streamStart..<range.upperBound, blockSize: blockSize, decoders: decoders,
             chosenFor: options.chosenResources, extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held,
             consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
         )

@@ -15,7 +15,7 @@ import NativeZip
 /// a file. (Moved from NativeAEA's `ArchiveKind`, 2026-11-27.)
 public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     /// `.zip` (NativeZip): a local file header, an empty archive's end record, or a spanned archive's marker (`PK` and
-    /// 3 4, 5 6, or 7 8).
+    /// 3 4, 5 6, or 7 8); one after a program or a script (`.exe`, `.pyz`, `.jar`), by its end record.
     case zip
     /// `.aea` (NativeAEA's `AEAArchive`, `AEA1`).
     case appleEncryptedArchive
@@ -180,6 +180,16 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         [[0x7F, 0x45, 0x4C, 0x46], [0xCF, 0xFA, 0xED, 0xFE], [0xCE, 0xFA, 0xED, 0xFE], [0xCA, 0xFE, 0xBA, 0xBE]].contains { head.starts(with: $0) }
     }
 
+    /// Whether the file's last bytes are a ZIP's end record: read, as this is asked of files of any kind and size, and mapping one copies it on a volume where a
+    /// mapping could fault (`MappedFile.Source.automatic`).
+    private static func mayEndWithAZIP(_ path: FilePath) -> Bool {
+        guard let file = try? InputFile(path) else { return false }
+        defer { file.close() }
+        let count = min(file.count, ZipArchive.maximumEndRecordByteCount)
+        guard let tail = try? file.read(at: file.count - count, count: count) else { return false }
+        return ZipArchive.isEndRecord(endOf: tail.span.bytes)
+    }
+
     /// The format of the file at `path`.
     ///
     /// - Returns: `nil` if neither its bytes nor its extension says.
@@ -203,13 +213,15 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         }
         let ext = path.extension?.lowercased()
         let isWindowsProgram = head.starts(with: [0x4D, 0x5A])
-        // A program for Linux or the Mac, or a file named `.sfx`, is an archive only as 7z's or RAR's self-extractor.
+        // A program for Linux or the Mac, or a file named `.sfx`, is an archive only as 7z's, RAR's, or ZIP's self-extractor.
         if Self.isUnixProgram(head) || (ext == "sfx" && !isWindowsProgram) {
             guard let file = try? MappedFile(path: path) else { return nil }
             if SevenZipArchive.isSelfExtractor(file.bytes) {
                 self = .sevenZip
             } else if RarArchive.isSelfExtractor(file.bytes) {
                 self = .rar
+            } else if ZipArchive.isAppended(to: file) {
+                self = .zip
             } else {
                 return nil
             }
@@ -246,6 +258,10 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             self = format
         } else if let name = path.lastComponent, ZipArchive.lastVolumeNames(ofFileNamed: name.string) != nil {
             // A split ZIP's middle files start anywhere in it (its first, and RAR's `NAME.z05`, have a signature).
+            self = .zip
+        } else if fileSize > 0, Self.mayEndWithAZIP(path), let file = try? MappedFile(path: path), ZipArchive.isAppended(to: file) {
+            // Whatever its name: a ZIP is found from its end, so a script or anything else may come before it.
+            // (Nothing without a size is opened again: a pipe's second opening waits for another writer.)
             self = .zip
         } else {
             return nil

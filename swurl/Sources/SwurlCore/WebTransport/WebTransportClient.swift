@@ -462,6 +462,8 @@ public struct WebTransportClient: ~Copyable {
 
     /// Whether its TLS session is an earlier connection's.
     public var isResumed: Bool { transport.isResumed }
+    /// Whether its socket is a new one, was handed on by an earlier connection, or is shared.
+    public var socketUse: DatagramSocketUse { transport.socketUse }
 
     /// The room there is in the connection's own buffer, which nothing uses: for tests.
     package var receivedCapacity: Int { transport.received.capacity }

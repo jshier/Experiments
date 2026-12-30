@@ -187,7 +187,12 @@ public final class Client {
     /// - Parameter info: What happened, up to date whether or not it throws.
     public func perform(
         _ url: HTTPURL, _ options: TransferOptions, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
-    ) throws(TransferError) {
+    ) throws(TransferError) { _ = try transfer(url, options, handler: &handler, info: &info) }
+
+    /// Does that, and gives the URL that was last requested.
+    func transfer(
+        _ url: HTTPURL, _ options: TransferOptions, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
+    ) throws(TransferError) -> HTTPURL {
         var course = TransferCourse(url, options)
         supplied = course.writer.supplied
         defer {
@@ -201,6 +206,7 @@ public final class Client {
             pacing = options.pacing.isActive ? Pacing(options.pacing, started: info.requestStarted) : nil
             try course.exchange(by: self, handler: &handler, info: &info)
         } while try course.follow(reader.location, consumedStream: consumedStream, handler: &handler, info: &info)
+        return course.current
     }
 
     // MARK: One request and its response
@@ -322,7 +328,8 @@ public final class Client {
         if expectations.learnsAlternatives { expectations.version = connection.http3 != nil ? .http3 : connection.http2 != nil ? .http2 : .http1 }
         expectations.dropsRefusedExpectation = framing.expectsContinue && writer.streamVersion == nil
         info.requestByteCount &+= head.count
-        info.uploaded = 0
+        // (Also for a request that's made again: what a refused one's answer had doesn't count.)
+        info.resetCounts()
         info.readyToSend = now()
         // (A copy of the reference: a span can't borrow the property.)
         let head = head
@@ -783,6 +790,7 @@ public final class Client {
             guard connection.isReadyForAnotherRequest else { continue }
             info.resolved = now()
             info.connected = info.resolved
+            info.isConnectionReused = true
             Self.describeEnds(of: connection, options, &info)
             handler.didConnect(info, isReused: true)
             return (connection, true)
@@ -831,7 +839,7 @@ public final class Client {
             guard options.tls.maximumVersion == .tls1_3 else { throw TransferError(.tlsConnectError, "QUIC needs at least TLS version 1.3") }
             var http3Route = route
             http3Route.isHTTP3 = true
-            let early = maySendEarly ? try connectEarlyHTTP3(to: addresses, for: http3Route, options, deadline: connectDeadline) : nil
+            let early = maySendEarly && (options.http3 == .only || !context.blockedDatagrams.contains(http3Route)) ? try connectEarlyHTTP3(to: addresses, for: http3Route, options, deadline: connectDeadline) : nil
             do {
                 if let early { made = early } else { made = try connectHTTP3(to: addresses, for: http3Route, orByTCP: options.http3 == .only ? nil : route, options, deadline: connectDeadline) }
             } catch {
@@ -842,7 +850,7 @@ public final class Client {
                 }
             }
             // (If TCP was faster, TLS' handshake is still to come.)
-            guard abort?.begin(made.descriptor, of: made) ?? true else { throw .cancelled }
+            guard abort?.begin(made) ?? true else { throw .cancelled }
         } else {
             made = try connect(to: addresses, url, route, options, deadline: connectDeadline, handler: &handler, info: &info)
         }
@@ -854,7 +862,7 @@ public final class Client {
             if made.isDeferred { return made }
             // (One handshake was both.)
             info.secured = info.connected
-            if made.isResumed { info.resumedSessionCount &+= 1 }
+            if made.isResumed { info.didResumeSession() }
             handler.didSecure(made.tlsSummary)
             return made
         }
@@ -875,7 +883,7 @@ public final class Client {
             // (A handshake that waits for the request says how it went then.)
             if !made.isDeferred {
                 info.secured = now()
-                if made.isResumed { info.resumedSessionCount &+= 1 }
+                if made.isResumed { info.didResumeSession() }
                 handler.didSecure(made.tlsSummary)
             }
         }
@@ -917,7 +925,7 @@ public final class Client {
             }
             didConnect(made, options, handler: &handler, info: &info)
             // (What comes now may take minutes: proxies' and TLS' handshakes.)
-            guard abort?.begin(made.descriptor, of: made) ?? true else { throw .cancelled }
+            guard abort?.begin(made) ?? true else { throw .cancelled }
             guard let socks = route.socks else {
                 try secureProxy(made, options, deadline: deadline)
                 return made
@@ -945,6 +953,7 @@ public final class Client {
         _ connection: Connection, _ options: TransferOptions, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) {
         info.connectionCount &+= 1
+        info.isConnectionReused = false
         connection.number = info.connectionNumber
         Self.describeEnds(of: connection, options, &info)
         handler.didConnect(info, isReused: false)
@@ -954,7 +963,7 @@ public final class Client {
         info.connectionNumber = connection.number
         info.usesProxy = options.proxy != nil || options.socks != nil
         guard options.wantsAddresses else { return }
-        (info.remoteAddress, info.remotePort) = SocketAddress.described(connection.descriptor, peer: true)
+        (info.remoteAddress, info.remotePort) = connection.line?.address?.described ?? SocketAddress.described(connection.descriptor, peer: true)
         (info.localAddress, info.localPort) = SocketAddress.described(connection.descriptor, peer: false)
     }
 

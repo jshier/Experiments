@@ -7,6 +7,12 @@ before working in it.
 
 Where to look:
 
+- A fall-back that hides a fast path that never runs, sharing cores by what's left, files that shrink after they're opened: "Archives' large streams on several cores (2026-12-29)"; windows, round trips, lossy paths and seeds: "Receive windows that follow the path (2026-12-29)".
+- Dead connections against slow servers, a relay that acknowledges what it swallows, a race's loser as a witness, a setting that turns on another's cost, work that nobody owns: "A client for one backend (2026-12-29)".
+- A stream without marks cut anyway, copying again instead of a second decoder, a search that nobody waits for any more, waking one, a copy of `self` at each call, tests that a serial engine passes, Dispatch without threads in a full test run: "One DEFLATE stream on several cores (2026-12-29)".
+- Tests on loopback that hang or fail now and then: a flood of datagrams loses everyone's, one "port unreachable" per 100 ms, a port that comes again; measuring against an nginx that was just reloaded, and asking a peer why it stopped: "Tests on loopback (2026-12-29)".
+- Dependencies between pixels taken across rows, captured state on the heap, masking inputs instead of choosing results, constants that LLVM splits into lanes, what truncated files lose, C names that clash between modules: "PNG in groups of rows (2026-12-29)".
+- Several threads that send on one socket, news that's told once, errors behind data, what a sanitizer says of values without a size, test servers that are the bug: "One socket for many connections (2026-12-28)".
 - Entries for two symbols, a shift's mask that a guard keeps, tests that must prove which path they took: "DEFLATE two symbols at a time (2026-12-28)"; what a socket costs, records that the kernel keeps, errors of five words, tests that find sockets by number: "A socket for the next connection (2026-12-28)".
 - Loops split so that their blocks overlap, state that has to stay in locals, writing before checking, errors after the end, a debugger for tests that die without a word: "JSON in passes (2026-12-28)".
 - Tests that hang now and then, runs side by side, yielding, stray datagrams, `SIGPIPE`: "When a test hangs now and then: ask what else runs (2026-12-28)".
@@ -4939,7 +4945,7 @@ What the review found, after every test had passed:
 - **The thread that sees an event should do the work**, if the lock is free: waking a task to do it costs a hop (22 → 17 µs a trip).
 - **An acknowledged packet is a bad reason to send one.** With a full congestion window each acknowledgement opened it by a packet or two, and with a pacer each packet had a timer: 39,561 system calls for 64 MB. Waiting for an eighth of the window (8 datagrams at most), and pacing by
   half a millisecond's worth, took uploads from 5.4 to 2.2 µs of CPU a KB, and on 100 streams from 10.9 to 5.7. The first of the two alone did nothing for the async client: count who sends the small packets, and why, before the second guess.
-- **macOS**: datagrams get to an unconnected loopback socket about ten times slower than to a connected one; `connect` of a UDP socket costs 32 µs back to back, and 345 µs when calls are far apart.
+- **macOS**: ~~datagrams get to an unconnected loopback socket about ten times slower than to a connected one; `connect` of a UDP socket costs 32 µs back to back, and 345 µs when calls are far apart~~ (a kernel full of stale UDP records: "A socket for the next connection", below. On a clean one 1.5 times slower, and 4 to 13 µs).
 - **A look before the lock has to be repeated with it.** `while isDue, !isDriving, lockIfFree()`: between the look and the lock the session's task had been called to take over, and the turn that came late took back the call. The session was deaf for good. No test
   met it; two pauses of up to 1 ms, put in at the two places, met it within minutes (three of four runs; with the second look none of four, 130 such meetings caught). To test a hand-over, put pauses where a thread may be taken off its core.
 - **What a call causes itself, no socket tells of.** A stream stopped, reset, or ended by one task while another waited on it; room that a reset gave back to the others; a violation that one reader found: nobody was woken, and a turn every 25 ms hid the last. One place asks after
@@ -5157,7 +5163,10 @@ Numbers: `BytesCompression/RESULTS.md`, 2026-12-28.
 
 Numbers: `WebTransportComparison/RESULTS.md` and `swurl/RESULTS.md`, 2026-12-28.
 
-- **Making, connecting, and closing a UDP socket can cost a short QUIC connection more than its handshake**: 5 to 7 of its 7 ms. Trace the system calls (`Tools/syscalls`) before tuning a protocol, and try the change as a hack first: it took an hour to know that it was worth building.
+- **Making, connecting, and closing a UDP socket can cost a short QUIC connection more than its handshake**: 5 to 7 of its 7 ms, in a kernel with 69,800 stale UDP records. After a restart it was 8 µs, and what had been built for it was worth 2 to 5% instead of three times. **When a system call takes milliseconds that should take microseconds, find out why before building around it.** Trace the system calls (`Tools/syscalls`) before tuning a protocol, and try the change as a hack first: it took an hour to know that it was worth building.
+- **Check what a call returns before believing its time.** `kevent64` seemed to answer in 0.2 µs what takes `kevent` 12: it failed, as the queue had been `kevent`'s. (With a queue of its own and `KEVENT_FLAG_IMMEDIATE` it does take 0.2.)
+- **Asking the kernel without waiting is dear when there's nothing**: 12 µs for `kevent` with a time of zero, 8 for `poll`, 0.2 to 0.3 for `kevent64` told not to wait and for a `recv` with `MSG_DONTWAIT` (`Tools/probe sys`).
+- **A measurement leaves its own traces in the kernel**: a thousand sockets closed in one round slowed the next round's `connect` down from 4 to 12 µs. What leaves much goes last.
 - **When everybody got slower, ask the system**: `sysctl net.inet.udp.pcbcount` said 69,800 where 50 sockets were open, and sockets that aren't connected took more than twice as long for a trip. Compare it with `netstat -an -p udp | wc -l` before comparing rates with those of another day.
 - **Have each client in a comparison prove what it did**: ours resumed TLS sessions, by a default of its own, where the README said that everybody shook hands in full. Its lead was reported as one over clients that had more to do. A count of full handshakes from every client shows it; run what's optional both ways.
 - **An error of more than four words is moved through memory by every function it may pass through**, whether it's thrown or not. `TransferError` got a fifth with a property of its own, and reading a response 1% more instructions. Order small members so that they share a word.
@@ -5168,3 +5177,121 @@ Numbers: `WebTransportComparison/RESULTS.md` and `swurl/RESULTS.md`, 2026-12-28.
 - **A test of what happens after a failure must first reach that failure**: one passed with its safeguard taken out, until it waited for a datagram.
 - **Sockets that stand still at 1% CPU may be waiting for the kernel's memory**: `netstat -m`, "requests for memory denied". Some thousand connections with a megabyte each on their way are enough: fewer at a time.
 - **Turn the order round every other time**, too: with a fixed one a row of memory looked 7% worse when nothing had changed.
+
+## One socket for many connections (2026-12-28)
+
+Design: `swurl/ARCHITECTURE.md`, "Sharing one at the same time"; numbers: `WebTransportComparison/RESULTS.md`.
+
+- **Only one thread at a time may be in `sendmsg_x` with a socket.** With 8 threads on one connected UDP socket macOS 27.3.1 said that it had sent 320,000 datagrams, and 49,664 arrived; no error, no count of drops. On one that isn't connected the same calls say `EAGAIN` for most, which sends the caller to wait for a socket that isn't full.
+  `send` and `sendto`, and `sendmsg_x` with a lock around it or without `MSG_DONTWAIT`, lose nothing that isn't counted (`netstat -s`: "DLIL burst limit exceeded", the loopback queue being full). The cause: `sosend_list` finds the socket's send lock taken, frees the packets, and returns `EWOULDBLOCK` without resetting the count, which `sendmsg_x` takes for a partial success. It looked like a slow handshake: a p99 of exactly 1, 2, or 3 seconds. **Times that are round numbers are somebody's timer**: look for what was lost before it.
+- **What's told once has to be told again if something is left.** An edge-triggered event, a wake-up that merges with an earlier one, `so_error`: each says "look", not "one thing". Whoever takes a part and leaves the rest has to say so to himself. A datagram with an error behind it lost the error in three places, and ten tests of whole
+  connections passed; they'd have shown it as a connection that hangs for 15 s now and then.
+- **An error found by sending overtakes what was received**: read the socket empty before telling anybody that it's gone.
+- **"Since when is it idle" is stamped by whoever makes it idle.** Stamped at the next look, a socket was five seconds old at most, however long nobody had looked.
+- **Test the layer that sorts and tells by itself, with a server of three lines.** Such tests take 20 ms, and each of the defects above is one `poll` that never returns.
+- **Thread Sanitizer takes the address of a value without a size for a variable's.** `inout SystemRandomNumberGenerator` got reported as races with functions of Foundation's and other people's heap blocks, 50 of them, and crashed the sanitizer once. Tell: the "location" has nothing to do with the code. Give the value a stored property in a copy,
+  so that the reports that are left mean something.
+- **A test server is a suspect, too.** Ours gave all connections one ID, and echoed bytes that hadn't arrived yet as zeros; both looked like the client's faults.
+- **nginx calls a request early only if it reads it before the handshake ends**; busy, it has both at once, and says 200 where 425 was expected (1 in 100 with 12 clients). A test of what a server saw has to allow for the server's day.
+- **macOS never frees a connected IPv6 UDP socket that was refused** (ICMPv6 port unreachable; 27.3.1): 100 of 100 stay in `net.inet.udp.pcbcount` after `close` and the program's end, until a restart, whatever is called before `close`; IPv4 has no such thing. The cause: `udp6_ctlinput` looks the socket up, which takes a reference, and never releases it (`udp_ctlinput` does); `nc -6 -u` and `NWConnection` leak too. Anything that tries HTTP/3 at `localhost` where only 127.0.0.1 is listened at leaves one each time, curl too.
+  Our own suite left 80 a run, and tens of thousands slow every UDP socket of the machine down 500 times. **Test servers listen at `::1` as well**, or tests ask for IPv4. Found by counting before and after each thing that had run, then 100 sockets of each kind. Reproducers of this and of `sendmsg_x`'s losses: `~/Scratch/macos-bugs.noindex`.
+
+## PNG in groups of rows (2026-12-29)
+
+`BytesImage/RESULTS.md`, `ImageComparison/RESULTS.md`.
+
+- **A chain of dependencies along a row is none across rows.** Paeth and Average need the pixel to the left: 13 and 4 cycles for each, whatever the registers' width. 16 rows at once, each a pixel behind the one above, keep the units busy: 1.3 and 0.6 cycles a pixel. Ask of
+  any recurrence whether several of them can run side by side.
+- **State captured by a nested function is on the heap**, each access checked (`swift_beginAccess`), even in a function that's inlined: twice the time. Locals in a struct passed `inout` to `@inline(always)` functions stay in registers. `Tools/calls PATTERN` with no callee filter shows it at once; now a gate (`none` with
+  `swift_allocObject|swift_beginAccess`).
+- **Mask inputs rather than choose among results**: Sub, Up, and None are Paeth's prediction with the other neighbours zero. Three ANDs, of which one is in the chain, instead of three selects one after the other in it.
+- **An OR with a constant that's mostly zeros LLVM does lane by lane in general registers**; the addition that does the same it doesn't. Bytes widened by a table lookup don't take that way either. (47 instructions to 19 for premultiplied alpha; the gate that asked for `umull` found it.)
+- **When is a batch worth it? Measure both sides** and compute it: the guess ("two slow rows") was wrong by a factor of four for Average.
+- **A step's end is a new table**: decoding DEFLATE in steps, the choice of a table by the room that's left chose the slow one for the rest of a 32 KB block (up to 80% lost on photos). A decoder that's fast in one call has to be measured in steps too.
+- **Damaged input: finish what's there before looking for more.** Asking for the next chunk first lost up to 192 KB of good rows when that chunk was cut off, and the test only compared the rows that the decoder said it had. Compute what the answer should be: here the bytes that the cut stream inflates to.
+- **Rows that a benchmark should tell apart and doesn't**: a transparent color cost exactly what none did, because the image had none. Equal numbers are a finding.
+- **C names are shared by all modules**: `static inline` functions of the same name in two C modules fail only where both are imported (`bytes_ext8` in CBytesNEON and CBytesCrypto), so a package's own tests can pass while its neighbours don't build.
+- `lodepng.cpp` compiles as C (`-x c`), `split -n` isn't macOS'.
+
+## One DEFLATE stream on several cores (2026-12-29)
+
+`BytesImage/RESULTS.md` ("Several threads"), `BytesImage/ARCHITECTURE.md`, `Writeups/BytesImage-Parallel-Plan-2026-12-29.md`.
+
+- **What was decoded wrong can be put right by doing the cheap part again.** Behind 32 KB of zeros literals are right and matches copy garbage. Noted, and copied again in order once the true bytes are there, they're right too: no second decoder with 16-bit output, and copying costs a tenth to a half of decoding.
+- **A guess is checked by whoever arrives at it**, not by whoever made it: a piece counts when the one before ends exactly at its start. Then a bad guess costs time and never a wrong byte.
+- **Whoever does work that others may make superfluous has to be told**, and look as often as its smallest expensive step: a search that looked every 1 KB went on for a thousand refused candidates while all waited (a hostile file: 280 times slower).
+- **Wake one, not all.** Who changes something looks for its own next job; who takes a job wakes one other if there's one more. All woken at every change: 240 system calls an image with eight threads; so, 55 to 110.
+- **A method that only reads can copy all of `self`**: called from a `mutating` method of a `~Copyable` struct of 840 bytes, a borrowing one got a `memcpy` of it each time (0.5 to 1.9% of a decoder's instructions). Marked `mutating`, none. Look for `memcpy` in `Tools/calls` after moving state into a struct.
+- **Tests of parallel code pass when nothing is parallel.** Count what only happens beside another thread, and force it: hold one back until the other has been there. And break the engine once to see it fail.
+- **`concurrentPerform` promises no second thread**: in a full test run every worker is taken, and the calling thread does all lanes. Right for the engine, which never waits for a job that nobody has begun; a test that needs two threads brings them (a serial `DispatchQueue` of its own has one).
+- **Leaving out copies that change nothing any more** (a check whether a piece had got clear of its unknown bytes) made everything slower: in images pieces hardly ever get clear.
+- **Checking decoders against each other: clear the memory first.** libpng leaves the bits after a row's last pixel as they were, so five 1-bit images "differed" from every other decoder's.
+- **`magick -define png:compression-filter=1` to `4` wrote the same file four times**: compare sizes before believing an option.
+
+## Tests on loopback (2026-12-29)
+
+- **Never send until a refusal comes.** The kernel answers one flow with at most one "port unreachable" per 100 ms, and a shared socket's reader may take the error before the sender sees it: a test sent up to 61,000 datagrams in one call. Meanwhile loopback lost other datagrams, other processes' too (in C, without our code: the last of a socket's lost in 95 of 300 rounds, in 0 of 2,000 without the flood).
+  One datagram, then two round trips on another socket: the refusal is there by then.
+- **A test server that knows its clients by port mixes two up when a port comes again.** Eighteen connections in turn from one process get the same random port twice about once in a hundred runs; the second's first packet went to the first's dead connection, and the client timed out (exit 56). A first packet from the port of a closed connection begins a new one. `--local-port` makes the rare case happen every time.
+- A rare failure under load is proven by making its cause certain, not by running it until it's gone.
+- **Reloading nginx before each run spoils QUIC measurements.** The old workers live on while they have connections, and keep getting some of the packets of new ones, which costs a second here and there. `swurl/servers` reloads only what changed, and waits until the old workers are gone.
+- **When a peer stops, have it say why.** nginx never sent the rest of a lost ServerHello again, though we acknowledged and probed as we should. Its source suggested the congestion window, and a second nginx with `error_log … debug` (brew's is built `--with-debug`) showed it in one run: window 2,400, in flight 2,838 and growing. A client can't rely on
+  a server's recovery: every wait that's for the server alone needs an end, a handshake that is still being acknowledged too.
+
+## A client for one backend (2026-12-29)
+
+`AsyncClient` for an app that asks one server: `swurl/RESULTS.md` and `Writeups/AsyncClient-One-Backend-Plan-2026-12-29.md`.
+
+- **The question was which socket, and the answer was which connection.** Four ways to come by a UDP socket differed in CPU (up to twice) and in nothing that anybody waits for; the protocol made 24 ms of 63, and a dead connection 20 s of none. Measure the case that was named (one server, one client, a network with a delay) before tuning what the question is about.
+- **Silence says nothing, a missing acknowledgement does.** A server that thinks and a path that's gone look the same to whoever waits for an answer. The system knows: `TCP_CONNECTION_INFO` has what's unacknowledged and how often it was sent again. (`tcpi_snd_sbbytes` counts what was never sent, too: alone it would doubt a slow upload.)
+- **A relay that swallows data isn't a dead network**: its own system acknowledges. For TCP on loopback the accepted socket is bound to an interface that's down (`IP_BOUND_IF`, `gif0`): its acknowledgements go nowhere.
+- **Clocks that stop while a Mac sleeps** (`CLOCK_UPTIME_RAW`, `poll`'s) are wrong for "idle since": `CLOCK_MONOTONIC_RAW` goes on.
+- **A race's loser is a witness.** "TCP won, and QUIC had said nothing" was taken for blocked UDP, and in an even race TCP mostly wins, so one false alarm kept QUIC out for five minutes. The loser's socket kept for as long as the winner's next step takes anyway tells slow from blocked, and costs no wait.
+- **One setting may turn on what another needs.** A limit for silence was built as a speed limit, and any speed limit had every transfer looked at in every turn: 60% more instructions at 100 at a time, from an option that reads like a constant. Ready-made options are measured against the bare ones, at load.
+- **Work that no request owns has nobody to cancel it.** Connections made ahead lived on in a handshake after the client was gone, for as long as the server kept quiet: only the test in which the server never answers TLS showed it. Whoever starts something for nobody ends it, too.
+- **An instruction gate that crept over its limit**: build the commit that set it, and compare the machine code function by function; the creep was one to three instructions in each of many. Then don't look for the culprit but for what's called most often: inlining the one function that runs for each field took off 7%, nine times what had crept in.
+- **A second way out of a state forgets what the first one cleans up.** Requests left their connection in one place for years; the new one, for moving them, forgot what was still to be sent, and the leftover came to the next connection. One function ends a request's sending now, and leaving asserts that it was called.
+- **"Handed over" isn't "arrived"**: the system takes a megabyte at once, so an upload's speed counted by `send` is infinite for a moment, and then nothing for minutes. Where slowness ends a request, count acknowledged bytes.
+- **`defer` judges failures too**: what's learned from a race's outcome belongs behind the success it's drawn from.
+- **`swift test --num-workers` needs `--parallel`**, and stops at once without it: read a job's exit code, not its duration.
+
+## Archives' large streams on several cores (2026-12-29)
+
+`BytesCompression/RESULTS.md`, `Writeups/Survey-Work-Plan-2026-12-29.md`.
+
+- **A fall-back hides that the fast path never runs.** 7z's folders fell back to one decoder at once, every time, with the right bytes and every test green: only wall time equal to CPU time said so. Whoever gives up tells a hook, and tests count both.
+- **Share the machine by what's left to decode, not by workers**: an item gets its part of the bytes that nobody has decoded. The last one, or the only one, gets every core, one of many alike one. Count bytes off as they're decoded, not as an item begins or ends: at its beginning the next ones think the machine idle,
+  at its end the last alike one gets a single core.
+- **Mapping a file that's shorter than it was when it was opened** succeeds, and reading past its end is `SIGBUS`, on APFS too. `fstat` after `mmap`, not before.
+- **Mapped input that several tasks read out of order needs read-ahead told by unit**: the kernel's own sees no sequence.
+- **`compare-runs`' third and fourth columns are the least and the greatest wall time**, not the median. The greatest of a parallel program is its first, cold run.
+- `Date` counts from 2001 in a `Double`: a time in the last ~0.1 µs of a second formats as the next one, and days before 1582-10-15 are Julian. What replaces Foundation's dates has to be compared at those too.
+- `cp -cR` makes files of hard links: `TestData/linux-packages/reference` in such a clone fails `rpmExtractsAsCpio`, whatever the code.
+- `dir/.` given to `tar` or `find | cpio` puts a `.` component in the middle of every name. (`tar -C dir .` only puts one first, which was handled.)
+- **Opening a named pipe a second time waits for ever** once its writer has gone: a check of a file's end asked only of files that have a size. It showed as a test that failed "under load" now and then: a test that fails there by anything but its time limit is looked into.
+- **A rare `await` in a function called per item costs every item**: what's in a suspending function's frame is allocated for every task. The rare way goes into an `@inline(never)` function of its own. And a property's initial value is made before `init?`'s `guard`: an object that's only for the large ones is made after it.
+- **A slot per lane in one allocation**: buffers, notes and tails of all of `ParallelInflater`'s in one `RawStorage` took a gzip stream from 53 mallocs more than one task's to 37.
+- `Tools/check` on 19 packages at once fails by time limits what each passes alone (NativeAEA 93 s alone, 391 s so): several calls of a few packages.
+
+## Allocation limits and the machine's width (2026-12-29)
+
+How the rows are read: `Tools/README.md`, Benchmarks. Numbers: `NativeAEA/RESULTS.md`, `NativeZipArchive/Benchmarks/RESULTS.md`.
+
+- **One limit for a parallel row says nothing on another Mac**: recorded on 32 cores it lets 200 more mallocs pass on 10, recorded on 10 it fails on 32. One core's count is the code's own and the same everywhere; several cores' is that and a slope per core, which describing 4, 16, 24 and 32 cores to the row shows.
+- **An option that a layer above doesn't pass on is silent**: `--decoders 1` did nothing for a XAR's large member. Describing one core to each format and counting what's allocated (or split) finds it.
+- **Fixtures made from this Mac's files carry its attributes**: `sdk-ditto.zip` had `com.apple.quarantine` in 6,642 companions here and not on the Mac that recorded the limit. What looked like the machine was a code path (two mallocs a file) that the other never ran.
+
+## Receive windows that follow the path (2026-12-29)
+
+Numbers: `swurl/RESULTS.md`, "windows that follow the path". The rule: `Bytes/Sources/Bytes/ReceiveWindow.swift`.
+
+- **A goal for long transfers needs a row for short ones.** Windows that began at 256 KB and grew met every goal (a small answer beside a download, 10 MB by themselves) and made bodies of 0.3 to 2 MB, an app's usual ones, take 2 to 4 times as long: what's learnt a round trip later comes too late for them. Now each begins with
+  all of its window, and is only told of less once there's something to know.
+- **Withholding credit is as good as a smaller window**, and simpler: nothing in the handshake changes, nothing is taken back, and no short body notices.
+- **A rate measured while the sender still looks for it says nothing.** Wait until it stands still: three samples without a quarter more, as BBR ends its startup.
+- **Credit at half of a window never lets it grow by what comes in a round trip**: whole packets overshoot the half, what's left is less than the other half, and only half a window comes per round trip. A quarter does.
+- **Measure the round trip before anything queues.** A PING that went with the first data took 108 to 254 ms on a path of 70. The SETTINGS' acknowledgement is free, and clean. The time `connect` takes is that to whoever accepts: 0 through a relay or a proxy.
+- **The largest of the last samples follows bursts behind lost packets up to any limit**; the lower median of four doesn't.
+- **A `private` type as a `HeapBlock`'s value in another module's type doesn't link in release builds**: `@usableFromInline`.
+- **One seed says little on a path that loses packets**: the same choice's runs differ by 3 times. Eight, and the median of their medians, repeat within 5 to 10%.
+- `wait PID` of a killed program returns 143, which ends a script (and its subshells, silently) under `set -e`.

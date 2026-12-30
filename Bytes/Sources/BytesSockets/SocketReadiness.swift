@@ -19,6 +19,8 @@ internal import Synchronization
 ///
 /// Sending is its owner's: what the system doesn't take goes when ``Call/ready`` says that there's room (``watchWriting()``), and tasks that wait for that are told by
 /// whoever sent it (``wakeSenders()``), which may be another of them.
+///
+/// For something that has no descriptor of its own, whoever knows that something came says so: ``init(onCall:)``, ``tell()``.
 public final class SocketReadiness: Sendable {
     /// How a wait ended.
     public enum Outcome: Sendable {
@@ -69,7 +71,10 @@ public final class SocketReadiness: Sendable {
         var readers: [Waiter] = [], senders: [Waiter] = []
     }
 
+    /// -1 for none.
     fileprivate let descriptor: Int32, identifier: UInt
+    /// Its place among all that the poller has.
+    fileprivate let place: Int32
     private let poller: SocketPoller
     private let state = Mutex(State())
     private let onCall: @Sendable (Call) -> Void
@@ -82,10 +87,44 @@ public final class SocketReadiness: Sendable {
 
     package init?(_ descriptor: Int32, by poller: SocketPoller, onCall: @escaping @Sendable (Call) -> Void = { _ in }) {
         self.descriptor = descriptor
+        place = SocketPoller.place(of: descriptor)
         self.poller = poller
         self.onCall = onCall
         identifier = poller.nextIdentifier.add(1, ordering: .relaxed).newValue
         guard poller.add(self) else { return nil }
+    }
+
+    /// One without a descriptor: ``tell()`` says when something came. The rest is the same, but what ``watchWriting()`` waits for, which can't be known: a millisecond, and then the call.
+    ///
+    /// - Returns: `nil` with `errno`, as above.
+    public convenience init?(onCall: @escaping @Sendable (Call) -> Void) { self.init(by: .shared, onCall: onCall) }
+
+    package init?(by poller: SocketPoller, onCall: @escaping @Sendable (Call) -> Void) {
+        descriptor = -1
+        self.poller = poller
+        self.onCall = onCall
+        identifier = poller.nextIdentifier.add(1, ordering: .relaxed).newValue
+        place = poller.takePlace()
+        guard poller.add(self) else {
+            let error = errno
+            poller.leave(place)
+            errno = error
+            return nil
+        }
+    }
+
+    /// Says that something came, as a socket would. From any thread, and it does nothing at once but wake tasks: a call that's due comes from the shared thread, after whatever it's doing.
+    public func tell() {
+        let isCallDue = state.withLock { state in
+            guard !state.isOver else { return false }
+            Self.arrive(&state)
+            guard state.watchesReading else { return false }
+            state.watchesReading = false
+            guard state.callTime > 0 else { return false }
+            state.callTime = 0
+            return true
+        }
+        if isCallDue { poller.look(at: 0, for: self) }
     }
 
     /// Watches no longer; whoever waits, or will, is told ``Outcome/ready``.
@@ -177,6 +216,7 @@ public final class SocketReadiness: Sendable {
 
     /// Has the shared thread call once there's room to send.
     public func watchWriting() {
+        guard descriptor >= 0 else { return call(at: now() &+ 1_000_000) }
         let isNew = state.withLock { state in
             defer { state.watchesWriting = true }
             return !state.watchesWriting && !state.isOver
@@ -258,13 +298,27 @@ package final class SocketPoller: Sendable {
     package static let shared = SocketPoller()
 
     private struct State {
-        /// Each descriptor's.
+        /// By place: a descriptor's is twice its number, and the odd ones are for those without.
         var watched: [SocketReadiness?] = []
         /// When each one's deadlines are looked at next.
         var due = DueTimes()
+        /// The odd places nobody has, below the next that nobody ever had.
+        var freePlaces: [Int32] = [], nextPlace: Int32 = 1
 
-        func isWatched(_ readiness: SocketReadiness) -> Bool { Int(readiness.descriptor) < watched.count && watched[Int(readiness.descriptor)] === readiness }
+        func isWatched(_ readiness: SocketReadiness) -> Bool { Int(readiness.place) < watched.count && watched[Int(readiness.place)] === readiness }
     }
+
+    fileprivate static func place(of descriptor: Int32) -> Int32 { descriptor &* 2 }
+
+    fileprivate func takePlace() -> Int32 {
+        state.withLock { state in
+            if let place = state.freePlaces.popLast() { return place }
+            defer { state.nextPlace += 2 }
+            return state.nextPlace
+        }
+    }
+
+    fileprivate func leave(_ place: Int32) { state.withLock { $0.freePlaces.append(place) } }
 
     fileprivate let nextIdentifier = Atomic<UInt>(0)
     private let state = Mutex(State())
@@ -311,15 +365,16 @@ package final class SocketPoller: Sendable {
     /// - Returns: `false` with `errno` if it can't be watched.
     fileprivate func add(_ readiness: SocketReadiness) -> Bool {
         guard queue.load(ordering: .acquiring) >= 0 || start() else { return false }
-        let index = Int(readiness.descriptor)
+        let index = Int(readiness.place)
         state.withLock { state in
             if index >= state.watched.count { state.watched.append(contentsOf: repeatElement(nil, count: max(index + 1 - state.watched.count, state.watched.count))) }
             state.watched[index] = readiness
             // (Of a former owner that never said it was over.)
-            state.due.remove(readiness.descriptor)
+            state.due.remove(readiness.place)
         }
+        guard readiness.descriptor >= 0 else { return true }
         // Once for each arrival (`EV_CLEAR`), so that nothing need be asked for again.
-        if change(UInt(index), EVFILT_READ, EV_ADD | EV_CLEAR, readiness.identifier) { return true }
+        if change(UInt(readiness.descriptor), EVFILT_READ, EV_ADD | EV_CLEAR, readiness.identifier) { return true }
         let error = errno
         state.withLock { $0.watched[index] = nil }
         errno = error
@@ -330,11 +385,11 @@ package final class SocketPoller: Sendable {
 
     fileprivate func remove(_ readiness: SocketReadiness) {
         let isWatched = state.withLock { state in
-            let index = Int(readiness.descriptor)
             guard state.isWatched(readiness) else { return false }
-            state.watched[index] = nil
-            state.due.remove(readiness.descriptor)
-            return true
+            state.watched[Int(readiness.place)] = nil
+            state.due.remove(readiness.place)
+            if readiness.descriptor < 0 { state.freePlaces.append(readiness.place) }
+            return readiness.descriptor >= 0
         }
         if isWatched { _ = change(UInt(readiness.descriptor), EVFILT_READ, EV_DELETE) }
     }
@@ -342,7 +397,7 @@ package final class SocketPoller: Sendable {
     /// Has the thread look at one's deadlines at `time` at the latest.
     fileprivate func look(at time: UInt64, for readiness: SocketReadiness) {
         // (One that's over has told everybody.)
-        let isSooner = state.withLock { state in state.isWatched(readiness) && state.due.look(at: time, for: readiness.descriptor) }
+        let isSooner = state.withLock { state in state.isWatched(readiness) && state.due.look(at: time, for: readiness.place) }
         // (The thread itself looks before it waits.)
         if isSooner, Self.currentThread != thread.load(ordering: .relaxed) { lookAgain() }
     }
@@ -378,7 +433,8 @@ package final class SocketPoller: Sendable {
             for index in 0..<max(Int(count), 0) {
                 let event = unsafe events[index], filter = unsafe Int32(event.filter)
                 guard filter != EVFILT_USER, unsafe event.flags & UInt16(EV_ERROR) == 0 else { continue }
-                let watched = state.withLock { state in unsafe Int(event.ident) < state.watched.count ? state.watched[Int(event.ident)] : nil }
+                let place = unsafe Int(Self.place(of: Int32(truncatingIfNeeded: event.ident)))
+                let watched = state.withLock { state in place < state.watched.count ? state.watched[place] : nil }
                 // (One that's told late may be of a descriptor's former owner.)
                 guard let watched, unsafe watched.identifier == UInt(bitPattern: event.udata) else { continue }
                 if filter == EVFILT_READ { unsafe watched.readable(hasEnded: event.flags & UInt16(EV_EOF) != 0) } else { watched.writable() }
@@ -395,7 +451,7 @@ package final class SocketPoller: Sendable {
         let time = clock()
         // All are taken out first, and asked then: a time that one of them wants from now on, by itself or by its call, is a new one, and waits for the next turn.
         state.withLock { state in
-            while let descriptor = state.due.takeFirst(at: time) { if let watched = state.watched[Int(descriptor)] { late.append(watched) } }
+            while let place = state.due.takeFirst(at: time) { if let watched = state.watched[Int(place)] { late.append(watched) } }
         }
         for readiness in late { look(at: readiness.expire(at: time), for: readiness) }
         late.removeAll(keepingCapacity: true)

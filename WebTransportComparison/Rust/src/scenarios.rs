@@ -28,15 +28,22 @@ pub trait Session: Clone + Send + Sync + 'static {
 }
 pub trait Client: Send + Sync + 'static {
     type Session: Session;
-    fn connect(&self, path: &str) -> impl Future<Output = Result<Self::Session, String>> + Send;
+    /// `server`: which of those at the URL's port and after it.
+    fn connect(&self, server: u16, path: &str) -> impl Future<Output = Result<Self::Session, String>> + Send;
 }
 
-pub struct Options { pub name: String, pub scenario: String, pub count: Option<u64>, pub size: Option<usize>, pub parallel: Option<usize>, pub url: String, pub hash: Option<Vec<u8>>, pub multi: bool }
+pub struct Options { pub name: String, pub scenario: String, pub count: Option<u64>, pub size: Option<usize>, pub parallel: Option<usize>, pub url: String, pub hash: Option<Vec<u8>>, pub multi: bool, pub own_sockets: bool, pub servers: u16 }
 
 impl Options { pub fn resumes(&self) -> bool { self.scenario == "setup-resumed" } }
 
+/// The URL of the server that many ports further.
+pub fn at(url: &str, server: u16, path: &str) -> String {
+    let (host, port) = url.rsplit_once(':').unwrap();
+    format!("{host}:{}{path}", port.parse::<u16>().unwrap() + server)
+}
+
 pub fn options(library: &str) -> Options {
-    let mut o = Options { name: String::new(), scenario: String::new(), count: None, size: None, parallel: None, url: String::new(), hash: None, multi: false };
+    let mut o = Options { name: String::new(), scenario: String::new(), count: None, size: None, parallel: None, url: String::new(), hash: None, multi: false, own_sockets: false, servers: 1 };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         let mut value = || arguments.next().unwrap_or_else(|| panic!("{a} what?"));
@@ -47,12 +54,14 @@ pub fn options(library: &str) -> Options {
             "--parallel" => o.parallel = Some(value().parse().unwrap()),
             "--certificate-hash" => o.hash = Some(crate::unhex(&value())),
             "--runtime" => o.multi = match value().as_str() { "multi" => true, "current" => false, other => panic!("no runtime {other}: current or multi") },
+            "--sockets" => o.own_sockets = match value().as_str() { "own" => true, "shared" => false, other => panic!("no sockets {other}: own or shared") },
+            "--servers" => o.servers = value().parse().unwrap(),
             _ if o.scenario.is_empty() && !a.starts_with('-') => o.scenario = a,
             _ => panic!("unknown: {a}"),
         }
     }
     if o.scenario.is_empty() || o.url.is_empty() {
-        eprintln!("{library} SCENARIO --url https://127.0.0.1:PORT [--count N] [--size B] [--parallel P] [--certificate-hash HEX] [--runtime current|multi]");
+        eprintln!("{library} SCENARIO --url https://127.0.0.1:PORT [--count N] [--size B] [--parallel P] [--certificate-hash HEX] [--runtime current|multi] [--sockets shared|own] [--servers N]");
         std::process::exit(2);
     }
     o.name = format!("{library} ({})", if o.multi { "multi" } else { "current" });
@@ -63,33 +72,99 @@ pub fn options(library: &str) -> Options {
 pub fn main<C: Client>(library: &str, make: impl FnOnce(&Options) -> C + Send + 'static) {
     if let Ok(filter) = std::env::var("RUST_LOG") { tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init() }
     let options = options(library);
+    // (macOS gives a shell's programs 256 descriptors.)
+    let limit = libc::rlimit { rlim_cur: 10_240, rlim_max: libc::RLIM_INFINITY };
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
     let runtime = if options.multi { tokio::runtime::Builder::new_multi_thread().enable_all().build() } else { tokio::runtime::Builder::new_current_thread().enable_all().build() }.unwrap();
-    runtime.block_on(async move { tokio::spawn(async move { let client = make(&options); run(&client, options).await }).await.unwrap() });
+    runtime.block_on(async move { tokio::spawn(async move { let client = Arc::new(make(&options)); run(&client, options).await }).await.unwrap() });
     // Nobody waits for connections to drain.
     std::process::exit(0);
 }
 
 async fn session<C: Client>(client: &C, path: &str) -> C::Session {
-    client.connect(path).await.unwrap_or_else(|e| { eprintln!("{path}: {e}"); std::process::exit(1) })
+    session_at(client, 0, path).await
 }
 
-async fn run<C: Client>(client: &C, o: Options) {
-    let (name, scenario) = (o.name.as_str(), o.scenario.as_str());
+async fn session_at<C: Client>(client: &C, server: u16, path: &str) -> C::Session {
+    client.connect(server, path).await.unwrap_or_else(|e| { eprintln!("{path}: {e}"); std::process::exit(1) })
+}
+
+/// For `compare`, which says what everybody did.
+fn tell() { eprintln!("full handshakes: {}\nsockets: {}", crate::FULL_HANDSHAKES.load(Relaxed), crate::SOCKETS.load(Relaxed)) }
+
+async fn run<C: Client>(shared: &Arc<C>, o: Options) {
+    let (name, scenario, client) = (o.name.as_str(), o.scenario.as_str(), &**shared);
     match scenario {
         "echo" => check(&session(client, "/echo").await, name).await,
-        "setup" | "setup-resumed" => {
+        "setup" | "setup-resumed" | "setup-servers" => {
             let count = o.count.unwrap_or(200);
-            for _ in 0..(count / 10).clamp(1, 20) { session(client, "/echo").await.close() }
+            for i in 0..(count / 10).clamp(1, 20) { session_at(client, i as u16 % o.servers, "/echo").await.close() }
             let mut trips = Vec::with_capacity(count as usize);
             let m = Measure::start();
-            for _ in 0..count {
+            for i in 0..count {
                 let since = Instant::now();
-                let s = session(client, "/echo").await;
+                let s = session_at(client, (i % o.servers as u64) as u16, "/echo").await;
                 trips.push(trip(since));
                 s.close();
             }
             m.end(name, scenario, count, None, &mut trips, None);
-            eprintln!("full handshakes: {}", crate::FULL_HANDSHAKES.load(std::sync::atomic::Ordering::Relaxed));
+            tell();
+        }
+        // `parallel` at a time, each closed before that task's next.
+        "setup-parallel" => {
+            let (count, parallel) = (o.count.unwrap_or(400), o.parallel.unwrap_or(16));
+            setups(shared, count / 10, parallel).await;
+            let m = Measure::start();
+            let mut trips = setups(shared, count, parallel).await;
+            m.end(name, scenario, count, None, &mut trips, None);
+            tell();
+        }
+        // All of them open in the end, each with a datagram there and back.
+        "open-many" => {
+            let (count, parallel) = (o.count.unwrap_or(1_000), o.parallel.unwrap_or(16));
+            session(client, "/echo").await.close();
+            let started = Arc::new(AtomicU64::new(0));
+            let m = Measure::start();
+            let tasks: Vec<_> = (0..parallel).map(|_| {
+                let (client, started) = (shared.clone(), started.clone());
+                tokio::spawn(async move {
+                    let mut opened = Vec::new();
+                    while started.fetch_add(1, Relaxed) < count {
+                        let s = session(&*client, "/echo").await;
+                        let (trips, _) = datagram_trips(&s, 1, 1, 32).await;
+                        opened.push((s, trips[0]));
+                    }
+                    opened
+                })
+            }).collect();
+            let mut opened = Vec::new();
+            for t in tasks { opened.extend(t.await.unwrap()) }
+            m.end(name, scenario, opened.len() as u64, None, &mut opened.iter().map(|o| o.1).collect::<Vec<_>>(), None);
+            tell();
+        }
+        // `count` bytes in all, over a stream each of `parallel` sessions.
+        "download-sessions" => {
+            let (count, parallel) = (o.count.unwrap_or(256 << 20), o.parallel.unwrap_or(8));
+            let mut sessions = Vec::new();
+            for _ in 0..parallel { sessions.push(session(client, "/source").await) }
+            let share = count / parallel as u64;
+            downloads(&sessions, share / 8).await;
+            let m = Measure::start();
+            downloads(&sessions, share).await;
+            m.end(name, scenario, share * parallel as u64, None, &mut [], None);
+            tell();
+        }
+        // Trips on one session while another downloads.
+        "trip-beside-load" => {
+            let (count, size) = (o.count.unwrap_or(2_000), o.size.unwrap_or(32));
+            let (s, busy) = (session(client, "/echo").await, session(client, "/source").await);
+            let load = tokio::spawn(async move { loop { transfer(&busy, true, 64 << 20, 1).await } });
+            datagram_trips(&s, 0, count / 10, size).await;
+            let m = Measure::start();
+            let (mut trips, lost) = datagram_trips(&s, count, count, size).await;
+            m.end(name, scenario, count, None, &mut trips, Some(lost));
+            load.abort();
+            tell();
         }
         "datagram-trip" => {
             let (count, size) = (o.count.unwrap_or(10_000), o.size.unwrap_or(32));
@@ -168,6 +243,31 @@ async fn check<S: Session>(s: &S, name: &str) {
     let ended = receive.next().await.is_none();
     let datagram = tokio::time::timeout(Duration::from_secs(1), async { s.send(Bytes::from_static(b"datagram")).await; s.datagram().await }).await;
     println!("{name}\techo\tstream {}\tdatagram {}", if &back == b"hello" && ended { "ok" } else { "WRONG" }, if datagram.is_ok_and(|d| &d[..] == b"datagram") { "ok" } else { "LOST" });
+}
+
+async fn setups<C: Client>(client: &Arc<C>, count: u64, parallel: usize) -> Vec<u32> {
+    let started = Arc::new(AtomicU64::new(0));
+    let tasks: Vec<_> = (0..parallel).map(|_| {
+        let (client, started) = (client.clone(), started.clone());
+        tokio::spawn(async move {
+            let mut trips = Vec::new();
+            while started.fetch_add(1, Relaxed) < count {
+                let since = Instant::now();
+                let s = session(&*client, "/echo").await;
+                trips.push(trip(since));
+                s.close();
+            }
+            trips
+        })
+    }).collect();
+    let mut trips = Vec::new();
+    for t in tasks { trips.extend(t.await.unwrap()) }
+    trips
+}
+
+async fn downloads<S: Session>(sessions: &[S], share: u64) {
+    let tasks: Vec<_> = sessions.iter().map(|s| { let s = s.clone(); tokio::spawn(async move { transfer(&s, true, share, 1).await }) }).collect();
+    for t in tasks { t.await.unwrap() }
 }
 
 async fn exchange<S: Session>(s: &S, payload: &Bytes) {

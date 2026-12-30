@@ -176,8 +176,8 @@ struct ConnectionTests {
         #expect(!link.connect() && link.client.error == .protocolError(.transportParameterError))
     }
 
-    /// Every step of the handshake, streams in both directions, over networks of every kind.
-    @Test(arguments: 0..<24) func badNetworks(seed: UInt64) {
+    /// Every step of the handshake, streams in both directions, over networks of every kind, without a connection ID and with one.
+    @Test(arguments: 0..<48) func badNetworks(seed: UInt64) {
         var random = SplitMix64(seed: seed &+ 100)
         let network = QUICTestLink.Network(
             delay: 1_000_000 + random.next() % 50_000_000, jitter: random.next() % 20_000_000, loss: random.next() % 200,
@@ -187,7 +187,9 @@ struct ConnectionTests {
         options.tls.suite = TLSCipherSuite.allCases[Int(seed % 3)]
         options.cryptoFrameByteCount = 100 + Int(random.next() % 900)
         if seed % 4 == 0 { options.retryToken = [1, 2, 3] }
-        let link = QUICTestLink(options, network: network, seed: seed)
+        var configuration = QUICConfiguration()
+        if seed >= 24 { configuration.connectionID = random.next() }
+        let link = QUICTestLink(options, configuration, network: network, seed: seed)
         #expect(transfer(link, upload: 20_000, download: 60_000, streams: 3),
                 "\(network): \(link.server.violations) \(String(describing: link.client.error)) at \(link.now)")
     }
@@ -201,6 +203,22 @@ struct ConnectionTests {
         let link = QUICTestLink(options, configuration, network: .init(jitter: 1_000_000, loss: loss), seed: 4)
         #expect(transfer(link, upload: 40_000, download: 50_000, streams: 3), "\(link.server.violations) \(String(describing: link.client.error))")
         #expect(link.server.frameTypes[2].isSuperset(of: [0x10, 0x11]))
+    }
+
+    /// Through a narrow place, to a client that tells of less than it could: nothing stands still, whatever is lost, and no limit is passed.
+    @Test(arguments: [0, 10, 50] as [UInt64]) func windowsFollowThePath(loss: UInt64) {
+        var configuration = QUICConfiguration()
+        (configuration.windowsFollowPath, configuration.streamReceiveWindow) = (true, 1 << 20)
+        let link = QUICTestLink(QUICTestServer.Options(), configuration, network: .init(delay: 10_000_000, loss: loss), seed: 9)
+        var freeAt: UInt64 = 0
+        link.delay = { [unowned link] datagram, isToClient, _ in
+            guard isToClient else { return 0 }
+            freeAt = max(freeAt, link.now) + UInt64(datagram.count) * 200
+            return freeAt - link.now
+        }
+        for streams in 1...3 {
+            #expect(transfer(link, upload: 10, download: 3 << 20, streams: streams), "\(link.server.violations) \(String(describing: link.client.error))")
+        }
     }
 
     /// Streams that end without a byte, both ways.
@@ -365,6 +383,24 @@ struct ConnectionTests {
         #expect(link.client.error == nil)
     }
 
+    /// The network goes away, and comes back.
+    @Test func unansweredProbes() {
+        let link = QUICTestLink()
+        #expect(link.connect() && link.run { $0.isQuiet })
+        var state = (link.client.awaitsAcknowledgement, link.client.unansweredProbeCount)
+        #expect(state == (false, 0))
+        link.network.loss = 1000
+        link.client.ping()
+        link.pump()
+        state = (link.client.awaitsAcknowledgement, link.client.unansweredProbeCount)
+        #expect(state == (true, 0))
+        #expect(link.run { $0.client.unansweredProbeCount == 2 })
+        link.network.loss = 0
+        #expect(link.run { !$0.client.awaitsAcknowledgement })
+        let count = link.client.unansweredProbeCount
+        #expect(count == 0 && link.client.error == nil)
+    }
+
     @Test func statelessReset() {
         var options = QUICTestServer.Options()
         options.editParameters = { $0.statelessResetToken = SIMD16(repeating: 0x5A) }
@@ -494,10 +530,13 @@ struct ConnectionTests {
             options.streamWindow = 2000 + Int(random.next() % 100_000)
             options.connectionWindow = 2000 + Int(random.next() % 200_000)
             configuration.streamReceiveWindow = 2000 + Int(random.next() % 200_000)
+            let follows = seed % 3 == 0
+            if follows { (configuration.windowsFollowPath, configuration.streamReceiveWindow) = (true, 300_000 + 4 * configuration.streamReceiveWindow) }
             configuration.connectionReceiveWindow = 2000 + Int(random.next() % 300_000)
             configuration.streamSendBuffer = 1 + Int(random.next() % 100_000)
             configuration.maximumDatagramByteCount = 1200 + Int(random.next() % 9000)
             configuration.idleTimeout = 600_000_000_000
+            if seed & 1 == 1 { configuration.connectionID = seed &* 0x9E37_79B9_7F4A_7C15 }
             let network = QUICTestLink.Network(
                 delay: random.next() % 100_000_000, jitter: random.next() % 50_000_000, loss: random.next() % 250, duplication: random.next() % 300,
                 corruption: random.next() % 100
@@ -514,7 +553,7 @@ struct ConnectionTests {
                 }
             }
             let streams = 1 + Int(random.next() % 5)
-            let isWhole = transfer(link, upload: Int(random.next() % 40_000), download: Int(random.next() % 150_000), streams: streams)
+            let isWhole = transfer(link, upload: Int(random.next() % 40_000), download: Int(random.next() % (follows ? 1_500_000 : 150_000)), streams: streams)
             #expect(isWhole, "\(seed) \(network) \(link.server.violations) \(String(describing: link.client.error)) at \(link.now)")
         }
     }

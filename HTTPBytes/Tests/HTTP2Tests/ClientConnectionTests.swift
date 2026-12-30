@@ -902,6 +902,31 @@ enum Server {
         #expect(harness.log.last == "failed ENHANCE_YOUR_CALM")
     }
 
+    /// A server may be asked for a sign as often as one likes: its answers aren't held against it.
+    @Test func pings() throws {
+        var options = HTTP2ClientOptions()
+        options.maximumIdleFrameCount = 100
+        var harness = ClientHarness(options: options)
+        try harness.request()
+        harness.receive(Server.preface + Self.ok)
+        harness.flush()
+        for _ in 0..<1000 {
+            harness.sent = []
+            harness.connection.ping()
+            harness.flush()
+            #expect(harness.sent == frame(6, [0, 0, 0, 0, 0, 0, 0, 0]))
+            harness.receive(frame(6, flags: 1, [0, 0, 0, 0, 0, 0, 0, 0]))
+        }
+        #expect(harness.connection.failure == nil)
+        // (Nor is one said once it's over.)
+        harness.receive(frame(6, stream: 1, [0, 0, 0, 0, 0, 0, 0, 0]))
+        harness.flush()
+        harness.sent = []
+        harness.connection.ping()
+        harness.flush()
+        #expect(harness.sent.isEmpty)
+    }
+
     @Test func continuationFloods() throws {
         var harness = ClientHarness()
         try harness.request()

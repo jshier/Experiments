@@ -110,6 +110,19 @@ public struct EventQueue: ~Copyable {
         unsafe changes.removeAll { unsafe $0.ident == UInt(descriptor) && ($0.filter == Int16(EVFILT_READ) || $0.filter == Int16(EVFILT_WRITE)) }
     }
 
+    /// Watches a descriptor no longer, from now on: for one that stays open, and may be somebody else's next. (Closing one does as much.)
+    ///
+    /// Events of the last wait are still there, and may name it.
+    public mutating func release(_ descriptor: Int32) {
+        forget(descriptor)
+        // (A call each: the first that isn't watched would end one for both.)
+        for filter in [EVFILT_READ, EVFILT_WRITE] {
+            var event = unsafe Self.event(UInt(descriptor), filter, EV_DELETE)
+            // Unsafe: `kevent` reads one change. Safe: it's given one.
+            _ = unsafe kevent(self.descriptor, &event, 1, nil, 0, nil)
+        }
+    }
+
     /// Waits for events until `deadline`.
     ///
     /// - Returns: How many ``event(at:)`` has.

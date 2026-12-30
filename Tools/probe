@@ -1,5 +1,5 @@
 #!/bin/bash
-# probe — what this Mac's cores and memory can do, and how Bytes' kernels run on it, measured the same way on
+# probe — what this Mac's cores and memory can do, what its system calls cost, and how Bytes' kernels run on it, measured the same way on
 # any Apple silicon Mac (M1 through M5; base, Pro, Max, Ultra) so results from two machines compare row by row.
 # Sources and the method, with its pitfalls: Tools/probes/README.md. Reference results: Tools/probes/results/.
 #
@@ -7,7 +7,7 @@
 #
 #   machine            what the results depend on, as key<TAB>value: chip, model, cores and caches per level,
 #                      memory, line and page size, ARM features (hw.optional.arm.FEAT_*), macOS, Xcode, clang,
-#                      Swift, power source, low power mode, load average.
+#                      Swift, power source, low power mode, load average, the kernel, its UDP records and open UDP sockets.
 #   insn [--quick] [--runs N] [--clock FILE] [--only NAME]
 #                      latency (one dependent chain) and throughput (8, 16, 24 independent chains; the best is
 #                      `per_cycle`) of NEON, crypto, and scalar instructions on one P core, in cycles of a
@@ -27,6 +27,12 @@
 #                      read and write bandwidth by working set, and read bandwidth by thread count (`steps`), each
 #                      thread on its own 256 MB (less on small-memory Macs). No part: all three tables, separated
 #                      by a blank line. About 20 s.
+#   sys [calls|loopback] [--quick]
+#                      what the kernel costs, to compare Macs and versions of macOS: ns for each of some 45 system calls
+#                      (entering the kernel, files, memory, UDP, TCP and Unix sockets, sendmsg_x, kqueue, waking a
+#                      thread, starting a process), medians of 31 rounds with the spread of their middle half; and trips
+#                      and GB a second over loopback by UDP (connected and not), TCP, and a Unix socket pair. Says so when
+#                      the kernel holds far more UDP records than there are sockets: restart then. About 15 s.
 #   bytes [checksums|lanes|segments] [--quick]
 #                      Bytes' kernels (Tools/probes/BytesProbe, built release on first use: a minute or two):
 #                      CRC-32 and Adler-32 GB/s by size; ParallelDeflateEncoder/Decoder ms by lane count (`steps`);
@@ -35,13 +41,14 @@
 #   all [--save DIR] [--quick] [--no-bytes]
 #                      everything: machine.tsv, insn.tsv, insn-clock.tsv, core-units.tsv, core-mispredict.tsv,
 #                      core-window.tsv, mem-latency.tsv, mem-bandwidth.tsv,
-#                      mem-threads.tsv, checksums.tsv, lanes.tsv, segments.tsv, and summary.tsv in DIR (default
+#                      mem-threads.tsv, sys-calls.tsv, sys-loopback.tsv, checksums.tsv, lanes.tsv, segments.tsv, and summary.tsv in DIR (default
 #                      ~/Scratch/probes/CHIP-YYYY-MM-DD, e.g. M3-Ultra-2026-11-20, with -2, -3… if it exists).
-#                      Prints DIR. About 1.5 minutes on an M3 Ultra, plus the first BytesProbe build.
+#                      Prints DIR. About 2 minutes on an M3 Ultra, plus the first BytesProbe build.
 #   summary DIR...     the headline figures of each result set, side by side (figure, unit, one column per set):
 #                      instructions started per cycle, integer and vector widths, loads and stores per cycle, what
 #                      stays in flight (window, rename registers, load and store queues), the mispredict penalty,
-#                      instruction and L1/L2/memory latencies, one core's and all cores' read bandwidth. Derived from
+#                      instruction and L1/L2/memory latencies, one core's and all cores' read bandwidth, macOS and what its
+#                      system calls cost. Derived from
 #                      the set's tables (rules: Tools/probes/README.md, "summary"); "-" where a set lacks the table.
 #                      `all` writes it into the set as summary.tsv.
 #   compare [--probe RE] [--metric RE] [--spread] [--min-change PCT] DIR_A DIR_B...
@@ -168,8 +175,13 @@ machine() {
     printf 'power\t%s\n' "$(pmset -g ps 2>/dev/null | perl -ne "print \$1 if /drawing from '([^']+)'/" || echo -)"
     printf 'lowpowermode\t%s\n' "$(pmset -g 2>/dev/null | perl -ne 'print $1 if /lowpowermode\s+(\d+)/' || echo -)"
     printf 'loadavg_1m\t%s\n' "$(sysctl -n vm.loadavg | perl -ne 'print $1 if /\{\s*([\d.]+)/')"
+    printf 'kernel\t%s\n' "$(uname -r)"
+    printf 'uptime_days\t%s\n' "$(sysctl -n kern.boottime | perl -ne 'printf "%.1f", (time - $1) / 86400 if /sec = (\d+)/')"
+    printf 'udp_records\t%s\n' "$(sysctl_value net.inet.udp.pcbcount)"
+    printf 'udp_sockets\t%s\n' "$(udp_sockets)"
     printf 'probe_revision\t%s\n' "$(probe_revision)"
 }
+udp_sockets() { { netstat -an -p udp 2>/dev/null || true; } | perl -ne '$n++ if /^udp/; END { print $n // 0 }'; }
 probe_revision() {
     local rev dirty
     rev="$(git -C "$EXPERIMENTS_DIR" log -1 --format=%h -- Tools/probe Tools/probes 2>/dev/null || true)"
@@ -247,6 +259,35 @@ mem_part() {
     fi
 }
 
+sys() {
+    local part='' binary flags=() records sockets
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            calls|loopback) part="$1" ;;
+            --quick) QUICK=1 ;;
+            -h|--help) usage ;;
+            *) die "unknown sys option $1" ;;
+        esac
+        shift
+    done
+    binary="$(build_c sys "$PROBES_DIR/sys.c")"
+    [[ -n "$QUICK" ]] && flags+=(-q)
+    records="$(sysctl_value net.inet.udp.pcbcount)" sockets="$(udp_sockets)"
+    if [[ "$records" =~ ^[0-9]+$ ]] && ((records > 5000 && records > 10 * sockets)); then
+        note "the kernel has $records UDP records for $sockets sockets, which makes UDP slower: if they are still there in a minute, restart before believing these"
+    fi
+    if [[ -z "$part" ]]; then
+        # (Loopback first: what the calls leave in the kernel for some seconds would slow it down.)
+        note "sys loopback…"
+        limited 300 "$binary" loopback ${flags[@]+"${flags[@]}"}; echo
+        note "sys calls…"
+        limited 300 "$binary" calls ${flags[@]+"${flags[@]}"}
+    else
+        note "sys ${part}…"
+        limited 300 "$binary" "$part" ${flags[@]+"${flags[@]}"}
+    fi
+}
+
 bytes() {
     local part='' binary
     while [[ $# -gt 0 ]]; do
@@ -298,7 +339,7 @@ all() {
         shift
     done
     if [[ -z "$dir" ]]; then
-        chip="$(sysctl -n machdep.cpu.brand_string | perl -pe 's/^Apple //; s/\s+/-/g')"
+        chip="$(sysctl -n machdep.cpu.brand_string | perl -lpe 's/^Apple //; s/\s+/-/g')"
         base="$HOME/Scratch/probes/$chip-$(date +%Y-%m-%d)"
         dir="$base"; n=2
         while [[ -e "$dir" ]]; do dir="$base-$n"; n=$((n + 1)); done
@@ -309,6 +350,7 @@ all() {
     insn_binary > /dev/null
     core_binary > /dev/null
     build_c mem "$PROBES_DIR/mem.c" > /dev/null
+    build_c sys "$PROBES_DIR/sys.c" > /dev/null
     [[ -n "$no_bytes" ]] || bytes_bin="$(bytes_binary)"
     start="$(date +%s)"
     note "results in $dir"
@@ -323,6 +365,8 @@ all() {
     mem_part "$mem_bin" latency ${flags[@]+"${flags[@]}"} > "$dir/mem-latency.tsv"
     mem_part "$mem_bin" bandwidth ${flags[@]+"${flags[@]}"} > "$dir/mem-bandwidth.tsv"
     mem_part "$mem_bin" threads ${flags[@]+"${flags[@]}"} > "$dir/mem-threads.tsv"
+    sys loopback > "$dir/sys-loopback.tsv"
+    sys calls > "$dir/sys-calls.tsv"
     if [[ -z "$no_bytes" ]]; then
         bytes_part "$bytes_bin" checksums > "$dir/checksums.tsv"
         bytes_part "$bytes_bin" lanes > "$dir/lanes.tsv"
@@ -356,6 +400,7 @@ case "$command" in
     insn) insn "$@" ;;
     core) core "$@" ;;
     mem) mem "$@" ;;
+    sys) sys "$@" ;;
     bytes) bytes "$@" ;;
     all) all "$@" ;;
     compare) [[ "${1:-}" == -h || "${1:-}" == --help ]] && usage; compare "$@" ;;

@@ -524,9 +524,8 @@ public extension GenericBytesReader {
     /// let name = try reader.read(utf16TerminatedBy: 0, .littleEndian)
     /// ```
     ///
-    /// The terminator is found at whole code units from the cursor, not at any byte. Text that's all ASCII is
-    /// copied a unit at a time; anything else is transcoded with unpaired surrogates replaced by U+FFFD, as
-    /// `String(decoding:as:)` does.
+    /// The terminator is found at whole code units from the cursor, not at any byte. Unpaired surrogates are
+    /// replaced by U+FFFD, as `String(decoding:as:)` does (``UTF16Text``).
     ///
     /// - Parameters:
     ///   - terminator: The code unit that ends the text; usually 0.
@@ -541,55 +540,10 @@ public extension GenericBytesReader {
         let start = _byteOffset
         // Unsafe: an unchecked sub-span. Safe: `start <= span.byteCount` (the invariant).
         let rest = unsafe _bytes(from: start, byteCount: span.byteCount &- start)
-        guard let (text, unitCount) = _UTF16Text.decode(rest, terminatedBy: terminator, bigEndian: byteOrder == .bigEndian) else {
-            throw .insufficientData
-        }
+        guard let unitCount = UTF16Text.firstIndex(of: terminator, in: rest, byteOrder) else { throw .insufficientData }
         _byteOffset = start &+ (unitCount &+ 1) &* 2
-        return text
-    }
-}
-
-/// The non-generic body of ``GenericBytesReader/read(utf16TerminatedBy:_:)``.
-@usableFromInline
-enum _UTF16Text {
-    /// The text before the first `terminator` unit in `bytes`, and its count of units; `nil` if there's no
-    /// terminator.
-    @usableFromInline @inline(never)
-    static func decode(_ bytes: RawSpan, terminatedBy terminator: UInt16, bigEndian: Bool) -> (String, Int)? {
-        let unitCount = bytes.byteCount &>> 1
-        var count = 0
-        var isASCII = true
-        while true {
-            guard count < unitCount else { return nil }
-            let unit = unit(bytes, at: count, bigEndian: bigEndian)
-            if unit == terminator { break }
-            isASCII = isASCII && unit < 0x80
-            count &+= 1
-        }
-        if isASCII {
-            let text = String(unsafeUninitializedCapacity: count) { buffer in
-                for index in 0..<count {
-                    // Unsafe: writes the string's uninitialized storage. Safe: `index < count`, the capacity;
-                    // each byte is below 0x80, so valid UTF-8, and the count returned is the count written.
-                    unsafe buffer[index] = UInt8(truncatingIfNeeded: unit(bytes, at: index, bigEndian: bigEndian))
-                }
-                return count
-            }
-            return (text, count)
-        }
-        var units: [UInt16] = []
-        units.reserveCapacity(count)
-        for index in 0..<count {
-            units.append(unit(bytes, at: index, bigEndian: bigEndian))
-        }
-        return (String(decoding: units, as: UTF16.self), count)
-    }
-
-    /// The code unit at `index`, in its byte order.
-    @inline(__always)
-    static func unit(_ bytes: RawSpan, at index: Int, bigEndian: Bool) -> UInt16 {
-        let raw = bytes.load(fromByteOffset: index &* 2, as: UInt16.self)
-        return bigEndian ? UInt16(bigEndian: raw) : UInt16(littleEndian: raw)
+        // Unsafe: an unchecked sub-span. Safe: the terminator's in `rest`, after `unitCount` units.
+        return unsafe UTF16Text.string(rest.extracting(unchecked: 0..<(unitCount &* 2)), byteOrder)
     }
 }
 

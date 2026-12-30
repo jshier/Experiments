@@ -1,5 +1,6 @@
 import Benchmark
 import Bytes
+import BytesBenchmarkCores
 import BytesBenchmarking
 import BytesReferenceCodecs
 
@@ -379,7 +380,8 @@ let benchmarks: @Sendable () -> Void = {
     // MARK: Gates
 
     // Mallocs in every thread, held to thresholds (`thresholds check`): no spaces in these names
-    // (package-benchmark#373). Counts follow the writers and workers that start, by a few from run to run.
+    // (package-benchmark#373). Counts follow the writers and workers that start, by a few from run to run: extractions
+    // are measured for one core, for 8P+2E, and for this Mac, whose limit is relative to its width (`MeasuredCores`).
     func gate(_ name: String, within tolerance: Int, setup: (@Sendable () throws -> Void)? = nil, _ body: @escaping Benchmark.BenchmarkAsyncThrowingClosure) {
         let configuration = Benchmark.Configuration(
             metrics: [.mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 5,
@@ -399,35 +401,41 @@ let benchmarks: @Sendable () -> Void = {
         benchmark.startMeasurement()
         try blackHole(ZipArchive(parts: parts, path: path))
     }
-    for (name, url) in [("2000-files", Fixtures.smallFiles), ("one-file", Fixtures.largeText)] {
-        gate("Extract-split-\(name)", within: 8) { benchmark in
+    for ((name, url), cores) in [("2000-files", Fixtures.smallFiles), ("one-file", Fixtures.largeText)].flatMap({ row in MeasuredCores.allCases.map { (row, $0) } }) {
+        gate("Extract-split-\(name)\(cores.suffix)", within: cores.tolerance(8, perCore: name == "one-file" ? 1 : 18)) { benchmark in
             let (parts, path) = try Fixtures.parts(of: url)
             let archive = try ZipArchive(parts: parts, path: path)
             let destination = Fixtures.outputDirectory()
+            let options = ZipExtractionOptions(resources: cores.resources)
             benchmark.startMeasurement()
-            try await archive.extract(to: FilePath(destination.path), options: .init())
+            try await archive.extract(to: FilePath(destination.path), options: options)
             benchmark.stopMeasurement()
             Fixtures.remove(destination)
         }
     }
-    gate("Verify-2000", within: 8) { benchmark in
-        let archive = try ZipArchive(url: Fixtures.smallFiles)
-        benchmark.startMeasurement()
-        let failures = try await archive.verify()
-        precondition(failures.isEmpty)
+    for cores in MeasuredCores.allCases {
+        gate("Verify-2000\(cores.suffix)", within: cores.tolerance(8, perCore: 4)) { benchmark in
+            let archive = try ZipArchive(url: Fixtures.smallFiles)
+            let resources = cores.resources
+            benchmark.startMeasurement()
+            let failures = try await archive.verify(maxConcurrency: resources.cores, resources: resources)
+            precondition(failures.isEmpty)
+        }
     }
-    let extracted: [(String, URL, Int, (@Sendable () throws -> Void)?)] = [
-        ("one-file", Fixtures.largeText, 8, nil),
-        ("2000-files", Fixtures.smallFiles, 8, nil),
-        ("imploded", imploded, 8, { _ = try TestData.file(set: "zip-legacy", name: "implode-8k-3-text-large.zip") }),
-        ("sdk-ditto", TestData.directory(set: "sdk-shaped").appending(path: "sdk-ditto.zip"), 16, { _ = try TestData.file(set: "sdk-shaped", name: "sdk-ditto.zip") }),
+    // (What each core more than the limit's costs: a writer and its decoder where there are many entries, nothing for one that's split as far as it's worth.)
+    let extracted: [(String, URL, tolerance: Int, perCore: Int, (@Sendable () throws -> Void)?)] = [
+        ("one-file", Fixtures.largeText, 8, 1, nil),
+        ("2000-files", Fixtures.smallFiles, 8, 18, nil),
+        ("imploded", imploded, 8, 1, { _ = try TestData.file(set: "zip-legacy", name: "implode-8k-3-text-large.zip") }),
+        ("sdk-ditto", TestData.directory(set: "sdk-shaped").appending(path: "sdk-ditto.zip"), 16, 18, { _ = try TestData.file(set: "sdk-shaped", name: "sdk-ditto.zip") }),
     ]
-    for (name, url, tolerance, setup) in extracted {
-        gate("Extract-\(name)", within: tolerance, setup: setup) { benchmark in
+    for ((name, url, tolerance, perCore, setup), cores) in extracted.flatMap({ row in MeasuredCores.allCases.map { (row, $0) } }) {
+        gate("Extract-\(name)\(cores.suffix)", within: cores.tolerance(tolerance, perCore: perCore), setup: setup) { benchmark in
             let archive = try ZipArchive(url: url)
             let destination = Fixtures.outputDirectory()
+            let options = ZipExtractionOptions(resources: cores.resources)
             benchmark.startMeasurement()
-            try await archive.extract(to: FilePath(destination.path), options: .init())
+            try await archive.extract(to: FilePath(destination.path), options: options)
             benchmark.stopMeasurement()
             Fixtures.remove(destination)
         }

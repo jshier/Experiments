@@ -218,6 +218,7 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 
 ### Code pages
 
+- ``UTF16Text``
 - ``CodePage437``
 - ``CodePage932``
 - ``CodePage1252``
@@ -241,11 +242,21 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``ByteLanes/lookup(in:)-(((SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>),(SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>,SIMD16<UInt8>)))``
 - ``ByteLanes/deinterleave(_:_:_:)``
 - ``ByteLanes/interleave(_:_:_:)``
+- ``ByteLanes/distance(to:)``
+- ``ByteLanes/average(with:)``
+- ``ByteLanes/least(_:)``
+- ``ByteLanes/isAtMost(_:)``
+- ``ByteLanes/isEqual(to:)``
+- ``ByteLanes/select(_:_:)``
+- ``ByteLanes/movedUp(by:after:)``
+- ``ByteLanes/transposingWords(_:_:_:_:)``
+- ``ByteLanes/transposingDoubleWords(_:_:)``
 
 ### Buffers and copies
 
 - ``ByteBuffer``
 - ``SpareBuffers``
+- ``ReceiveWindow``
 - ``RawStorage``
 - ``LentBytes``
 - ``LentMutableSpan``

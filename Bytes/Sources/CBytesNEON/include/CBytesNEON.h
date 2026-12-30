@@ -181,6 +181,28 @@ BYTES_INLINE uint64_t bytes_shrn4(bytes_u8x16 v) {
     return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)v), 4)), 0);
 }
 
+/// `uabd`: |a - b| in each lane.
+BYTES_INLINE bytes_u8x16 bytes_uabd(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vabdq_u8((uint8x16_t)a, (uint8x16_t)b); }
+/// `uhadd`: (a + b) / 2 in each lane, the sum in nine bits, rounded down.
+BYTES_INLINE bytes_u8x16 bytes_uhadd(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vhaddq_u8((uint8x16_t)a, (uint8x16_t)b); }
+/// `umin`: the smaller one in each lane.
+BYTES_INLINE bytes_u8x16 bytes_umin(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vminq_u8((uint8x16_t)a, (uint8x16_t)b); }
+/// `cmhs`: all ones in each lane where a >= b.
+BYTES_INLINE bytes_u8x16 bytes_cmhs(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vcgeq_u8((uint8x16_t)a, (uint8x16_t)b); }
+/// `cmeq`: all ones in each lane where a == b.
+BYTES_INLINE bytes_u8x16 bytes_cmeq(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vceqq_u8((uint8x16_t)a, (uint8x16_t)b); }
+/// `bsl`: a's bits where the mask has ones, b's elsewhere.
+BYTES_INLINE bytes_u8x16 bytes_bsl(bytes_u8x16 mask, bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vbslq_u8((uint8x16_t)mask, (uint8x16_t)a, (uint8x16_t)b); }
+/// `ext`: the bytes of a from the 4th, 8th, or 12th on, then the first of b.
+BYTES_INLINE bytes_u8x16 bytes_ext_4_lanes(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vextq_u8((uint8x16_t)a, (uint8x16_t)b, 4); }
+BYTES_INLINE bytes_u8x16 bytes_ext_8_lanes(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vextq_u8((uint8x16_t)a, (uint8x16_t)b, 8); }
+BYTES_INLINE bytes_u8x16 bytes_ext_12_lanes(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vextq_u8((uint8x16_t)a, (uint8x16_t)b, 12); }
+/// `zip1` and `zip2` of words and of double words.
+BYTES_INLINE bytes_u8x16 bytes_zip1_words(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vzip1q_u32((uint32x4_t)a, (uint32x4_t)b); }
+BYTES_INLINE bytes_u8x16 bytes_zip2_words(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vzip2q_u32((uint32x4_t)a, (uint32x4_t)b); }
+BYTES_INLINE bytes_u8x16 bytes_zip1_doublewords(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vzip1q_u64((uint64x2_t)a, (uint64x2_t)b); }
+BYTES_INLINE bytes_u8x16 bytes_zip2_doublewords(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vzip2q_u64((uint64x2_t)a, (uint64x2_t)b); }
+
 #endif // BYTES_NEON
 
 #endif

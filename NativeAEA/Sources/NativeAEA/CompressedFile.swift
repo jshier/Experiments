@@ -215,7 +215,7 @@ public final class CompressedFile: Sendable {
         // order.
         let decoders = options.decoders(for: format, into: held > 0 ? .oneFile : .memory)
         return ParallelStreamSource.make(
-            stage: ArchiveFileStage(file: file), format: format, file: streamStart..<size, blockSize: Self.pieceSize,
+            stage: ArchiveFileStage(file: file, for: format, count: size - streamStart, decoders: decoders), format: format, file: streamStart..<size, blockSize: Self.pieceSize,
             decoders: decoders, chosenFor: options.chosenResources,
             extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held, consumerBuffers: 2,
             budget: options.resolvedBufferBudget(held: held)

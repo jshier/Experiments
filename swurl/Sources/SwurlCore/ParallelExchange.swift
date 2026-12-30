@@ -191,6 +191,7 @@ extension ParallelClient {
         }
         if socket.hasUnsent, transfer.body == nil { watchWriting(connection, true) }
         guard let count else { return false }
+        didHear(on: connection)
         do throws(TransferError) {
             guard count > 0 else {
                 guard transfer.reader.hasBegun else {
@@ -229,7 +230,7 @@ extension ParallelClient {
         }
         pace(transfer, on: connection)
         // A full read says there's more where that came from: fewer, larger ones. (What's read in one go isn't held to a speed.)
-        if count == room, transfer.pacing == nil, socket.received.capacity < Client.largeBufferByteCount { socket.received.reserveCapacity(Client.largeBufferByteCount) }
+        if count == room, !transfer.isPaced, socket.received.capacity < Client.largeBufferByteCount { socket.received.reserveCapacity(Client.largeBufferByteCount) }
         return true
     }
 
@@ -309,6 +310,7 @@ extension ParallelClient {
     /// - Returns: Whether some are left, the socket being full.
     private func sendFrames(on connection: ParallelConnection) throws(SocketFailure) -> Bool {
         let state = connection.connection.http2!
+        if state.connection.wantsTime { state.connection.measureRoundTrip(now: now()) }
         while state.connection.hasOutput {
             let count = if let body = connection.framedBody {
                 try Client.sendSegment(state.connection, body.window, on: connection.connection)
@@ -385,6 +387,7 @@ extension ParallelClient {
         }
         if socket.hasUnsent { watchWriting(connection, true) }
         guard let count else { return false }
+        didHear(on: connection)
         guard count > 0 else {
             lose(connection) { transfer in
                 if transfer.reader.hasBegun { return .transfer(.unfinishedBody) }
@@ -400,6 +403,7 @@ extension ParallelClient {
                 if needsMore { break }
             }
         } catch { failure = error }
+        if state.connection.wantsTime { state.connection.measureRoundTrip(now: now()) }
         // The buffer is what they were given: they're done with it before it's used again.
         for transfer in touched {
             transfer.isTouched = false
@@ -415,7 +419,7 @@ extension ParallelClient {
             close(connection)
             return false
         }
-        if hasPacing { for transfer in connection.transfers where transfer.pacing != nil { pace(transfer, on: connection) } }
+        if hasPacing { for transfer in connection.transfers where transfer.isPaced { pace(transfer, on: connection) } }
         if state.connection.hasOutput || !connection.bodies.isEmpty { sendSoon(connection) }
         if count == room, socket.received.capacity < Client.largeBufferByteCount { socket.received.reserveCapacity(Client.largeBufferByteCount) }
         return true
@@ -424,7 +428,7 @@ extension ParallelClient {
     /// Has the server know that a transfer is done with what it was given. (Of what nobody's given, a followed redirect's body, that's all of it at once.)
     func tellConsumed(_ transfer: ParallelTransfer, _ state: HTTP2State) {
         guard state.holdsWindows, transfer.untoldByteCount > 0 else { return }
-        state.connection.didConsume(transfer.untoldByteCount, on: transfer.stream)
+        state.connection.didConsume(transfer.untoldByteCount, on: transfer.stream, now: now())
         transfer.untoldByteCount = 0
     }
 

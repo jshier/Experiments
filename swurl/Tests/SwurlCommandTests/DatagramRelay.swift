@@ -1,5 +1,7 @@
+import BytesSockets
 import BytesTestSupport
 import Darwin
+import SwurlCore
 import Synchronization
 
 /// Passes datagrams between the first few clients of a port and a server's; what the others send gets nowhere.
@@ -11,6 +13,8 @@ final class DatagramRelay: Sendable {
     private let isRunning = Mutex(true)
     private let ended = Signal()
     private let didRefuse: @Sendable () -> Void
+
+    var port: UInt16 { UInt16(SocketAddress.described(listener, peer: false).port) }
 
     /// - Parameter didRefuse: Called for each datagram that gets nowhere.
     init(from port: UInt16, to server: UInt16, clients clientCount: Int, didRefuse: @escaping @Sendable () -> Void) throws {

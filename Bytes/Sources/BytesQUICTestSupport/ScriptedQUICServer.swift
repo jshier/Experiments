@@ -64,6 +64,8 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         public var earlyData = EarlyData.taken
         /// Takes datagrams of any size, and resets that leave bytes to arrive: what WebTransport needs.
         public var takesDatagrams = false
+        /// Which connection's handshake never ends, though what the client sends is acknowledged: its ServerHello lacks all but the start.
+        public var endlessHandshake: Int?
         /// How many streams that go one way the client may open.
         public var unidirectionalStreamCount: UInt64?
 
@@ -145,8 +147,11 @@ private final class Loop: @unchecked Sendable {
         var echoedDatagramCount = 0
         var session: TestSession?
 
-        init(_ address: sockaddr_in, _ options: QUICTestServer.Options, _ steps: [Step]) {
+        /// - Parameter number: Which of the server's it is. Its connection ID ends with that: whoever stands between has only the IDs to go by, if several have a port in common.
+        init(_ address: sockaddr_in, _ number: Int, _ options: QUICTestServer.Options, _ steps: [Step]) {
             self.address = address
+            var options = options
+            options.connectionID[options.connectionID.count - 1] &+= UInt8(truncatingIfNeeded: number)
             self.steps = steps[...]
             server = QUICTestServer(options)
         }
@@ -196,9 +201,11 @@ private final class Loop: @unchecked Sendable {
             for (id, stream) in server.streams where id & 3 == 0 && id > 0 {
                 let done = echoed[id] ?? count
                 // (`.max` for one whose end was sent.)
-                guard done < .max, stream.received.count > done || stream.isComplete else { continue }
-                server.send(Array(stream.received.dropFirst(done)), on: id, isFinal: stream.isComplete)
-                echoed[id] = stream.isComplete ? .max : stream.received.count
+                // (What came before what precedes it waits for that.)
+                let arrivedCount = stream.arrivedByteCount
+                guard done < .max, arrivedCount > done || stream.isComplete else { continue }
+                server.send(Array(stream.received[..<arrivedCount].dropFirst(done)), on: id, isFinal: stream.isComplete)
+                echoed[id] = stream.isComplete ? .max : arrivedCount
             }
         }
     }
@@ -309,10 +316,12 @@ private final class Loop: @unchecked Sendable {
             }
             // (No packet is that short.)
             if count == 1 { return true }
-            let known = peers.first { $0.address.sin_port == from.sin_port }
-            // (A connection starts with a whole Initial packet. Anything else is for whoever had this port before.)
-            guard known != nil || count >= 1200 && buffer[0] & 0xC0 == 0xC0 else { continue }
-            let peer = known ?? Peer(from, serverOptions(), peers.count < scripts.count ? scripts[peers.count] : [])
+            // (A connection starts with a whole Initial packet. Anything else is for whoever had this port before: a client that makes one after the other may get
+            // the same port again.)
+            let isFirst = count >= 1200 && buffer[0] & 0xC0 == 0xC0
+            let known = peers.last { $0.address.sin_port == from.sin_port && !(isFirst && $0.server.closed != nil) }
+            guard known != nil || isFirst else { continue }
+            let peer = known ?? Peer(from, peers.count, serverOptions(), peers.count < scripts.count ? scripts[peers.count] : [])
             if known == nil { peers.append(peer) }
             guard !peer.hasVanished else { continue }
             peer.server.receive(Array(buffer[..<count]), now: Self.now())
@@ -328,6 +337,7 @@ private final class Loop: @unchecked Sendable {
         if let count = options.otherCertificateByteCount { result.tls.otherCertificates = [[UInt8](repeating: 0x30, count: count)] }
         if options.earlyData != .forgotten { result.tls.sessions = peers.compactMap(\.session) }
         result.acceptsEarlyData = options.earlyData == .taken
+        if options.endlessHandshake == peers.count { (result.cryptoFrameByteCount, result.helloByteCount) = (50, 50) }
         let options = options, window = peers.isEmpty ? options.streamWindow : options.laterStreamWindow ?? options.streamWindow
         result.editParameters = { parameters in
             if let count = options.streamCount { parameters.initialMaximumStreamsBidirectional = count }

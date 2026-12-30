@@ -1,5 +1,6 @@
 import Benchmark
 import BytesAsync
+import BytesBenchmarkCores
 import BytesBenchmarking
 import BytesCompression
 import BytesTestSupport
@@ -28,24 +29,6 @@ import Synchronization
 /// (`Xcode_27.3_beta_2.aea`, about 10 s an extraction), never in the repository:
 ///
 ///     NATIVEAEA_ARCHIVE=~/Scratch/Xcode_27.3_beta_2.aea swift package --disable-sandbox benchmark --filter '.*Xcode.*'
-/// The cores the malloc-counted rows size their workers for: this Mac's, or a fixed 8 performance and 2 efficiency ones.
-/// Mallocs follow the workers, which follow the cores, so the fixed rows' thresholds hold on every Mac, and compare with
-/// those taken on 2026-11-29 on a Mac with these cores. Only the worker counts are described: the hardware, the system,
-/// and so the times are this Mac's.
-enum CountedCores: CaseIterable {
-    case current, eightAndTwo
-
-    var suffix: String { self == .current ? "" : "-8P2E" }
-    var resources: SystemResources {
-        self == .current ? .current : SystemResources(
-            coreLevels: [.init(.performance, count: 8, clusterCores: 4), .init(.efficiency, count: 2)], memory: 64 << 30
-        )
-    }
-
-    /// The fixed rows are for their counts, not their times.
-    func iterations(_ current: Int) -> Int { self == .current ? current : 3 }
-}
-
 enum Fixtures {
     static let directory = TestData.directory(set: "nativeaea-synthetic")
     static let synthetic = directory.appending(path: "synthetic.aea")
@@ -489,7 +472,7 @@ let benchmarks: @Sendable () -> Void = {
     // a difference between the two sizes (none: 128–131 for either, the pool, tasks, and destination). 10 iterations,
     // into one directory. Thresholds: `Thresholds/NativeAEABenchmarks.CompressedFile-*`.
     for format in CompressedFixtures.Format.allCases {
-        for (mebibytes, cores) in [8, 32].flatMap({ size in CountedCores.allCases.map { (size, $0) } }) {
+        for (mebibytes, cores) in [8, 32].flatMap({ size in MeasuredCores.allCases.map { (size, $0) } }) {
             Benchmark(
                 // No spaces: these rows have malloc thresholds (package-benchmark#373).
                 "CompressedFile-\(format)-\(mebibytes)MiB\(cores.suffix)",
@@ -499,8 +482,8 @@ let benchmarks: @Sendable () -> Void = {
                     maxDuration: .seconds(3),
                     maxIterations: cores.iterations(10),
                     // Counts vary by one or two between processes (the cooperative pool's threads): a growth per
-                    // piece (8 or 32 of them) is past this.
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 4])],
+                    // piece (8 or 32 of them) is past this. (bzip2 has a task for each core, the others as many as the stream has work for.)
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(4, perCore: format == .bz2 ? 5 : 1)])],
                     setup: {
                         _ = try CompressedFixtures.file(format, mebibytes: mebibytes)
                         Fixtures.removeOutput()
@@ -526,7 +509,7 @@ let benchmarks: @Sendable () -> Void = {
     // Many small files (1,000 and 4,000 of 1–3 KB), so mallocs per entry show as the difference between the two
     // sizes. Each iteration extracts into its own directory, removed in the teardown.
     for format in [StreamFixtures.Format.tar, .cpio] {
-        for (files, cores) in [1_000, 4_000].flatMap({ files in CountedCores.allCases.map { (files, $0) } }) {
+        for (files, cores) in [1_000, 4_000].flatMap({ files in MeasuredCores.allCases.map { (files, $0) } }) {
             Benchmark(
                 "StreamArchive-\(format)-\(files)files\(cores.suffix)",
                 configuration: .init(
@@ -535,7 +518,7 @@ let benchmarks: @Sendable () -> Void = {
                     maxDuration: .seconds(3),
                     maxIterations: cores.iterations(10),
                     // A malloc per entry (1,000 or 4,000 of them) is far past this; the counts vary by a few.
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(6, perCore: 11)])],
                     setup: {
                         _ = try StreamFixtures.file(format, files: files)
                         Fixtures.removeOutput()
@@ -571,7 +554,7 @@ let benchmarks: @Sendable () -> Void = {
     ) { (benchmark: Benchmark) async throws in
         let archive = try StreamArchive(path: StreamFixtures.file(.tar, files: 4_000))
         defer { archive.close() }
-        let options = AEAReadOptions(resources: CountedCores.eightAndTwo.resources)
+        let options = AEAReadOptions(resources: MeasuredCores.eightAndTwo.resources)
         benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
             try await blackHole(archive.verify(options: options))
@@ -600,7 +583,7 @@ let benchmarks: @Sendable () -> Void = {
             ) { (benchmark: Benchmark) async throws in
                 let archive = try StreamArchive(path: FilePath(TestData.file(set: "tar-sparse", name: name).path))
                 defer { archive.close() }
-                let options = AEAExtractionOptions(resources: CountedCores.eightAndTwo.resources)
+                let options = AEAExtractionOptions(resources: MeasuredCores.eightAndTwo.resources)
                 benchmark.startMeasurement()
                 for _ in benchmark.scaledIterations {
                     if reads {
@@ -626,30 +609,32 @@ let benchmarks: @Sendable () -> Void = {
     // XAR (bsdtar's, gzip): the same trees. Extraction, as the tar and cpio rows; opening alone (the TOC decoded, checked,
     // and read into the catalog), whose mallocs are the catalog's growth, not one per member.
     for files in [1_000, 4_000] {
-        Benchmark(
-            "XARArchive-extract-\(files)files",
-            configuration: .init(
-                metrics: threadedMetrics,
-                warmupIterations: 1,
-                maxDuration: .seconds(3),
-                maxIterations: 10,
-                // A malloc per entry (1,000 or 4,000 of them) is far past this; the counts vary by a few.
-                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
-                setup: {
-                    _ = try StreamFixtures.file(.xar, files: files)
-                    Fixtures.removeOutput()
-                },
-                teardown: { Fixtures.removeOutput() }
-            )
-        ) { (benchmark: Benchmark) async throws in
-            let archive = try XARArchive(path: StreamFixtures.file(.xar, files: files))
-            defer { archive.close() }
-            let options = XARExtractionOptions()
-            benchmark.startMeasurement()
-            for _ in benchmark.scaledIterations {
-                let destination = try Destination(FilePath(Fixtures.output.appending(path: "xar-\(UUID().uuidString)").path))
-                defer { destination.close() }
-                try await blackHole(archive.extract(into: destination, options: options))
+        for cores in MeasuredCores.allCases {
+            Benchmark(
+                "XARArchive-extract-\(files)files\(cores.suffix)",
+                configuration: .init(
+                    metrics: threadedMetrics,
+                    warmupIterations: 1,
+                    maxDuration: .seconds(3),
+                    maxIterations: cores.iterations(10),
+                    // A malloc per entry (1,000 or 4,000 of them) is far past this; the counts vary by a few.
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(6, perCore: 17)])],
+                    setup: {
+                        _ = try StreamFixtures.file(.xar, files: files)
+                        Fixtures.removeOutput()
+                    },
+                    teardown: { Fixtures.removeOutput() }
+                )
+            ) { (benchmark: Benchmark) async throws in
+                let archive = try XARArchive(path: StreamFixtures.file(.xar, files: files))
+                defer { archive.close() }
+                let options = XARExtractionOptions(resources: cores.resources)
+                benchmark.startMeasurement()
+                for _ in benchmark.scaledIterations {
+                    let destination = try Destination(FilePath(Fixtures.output.appending(path: "xar-\(UUID().uuidString)").path))
+                    defer { destination.close() }
+                    try await blackHole(archive.extract(into: destination, options: options))
+                }
             }
         }
         Benchmark(
@@ -726,19 +711,17 @@ let benchmarks: @Sendable () -> Void = {
     // sdk-shaped): 6,649 items, 91 MB of a macOS SDK's headers and frameworks, as `aa archive` (LZFSE), `/usr/bin/tar
     // -czf`, and `ditto -c -z` make them. About a third of a second an extraction: 3 iterations, each into its own
     // directory, removed in the teardown. Thresholds: `Thresholds/NativeAEABenchmarks.SDK-*`.
-    for ((row, name), cores) in SDKFixtures.archives.flatMap({ archive in CountedCores.allCases.map { (archive, $0) } }) {
+    for ((row, name), cores) in SDKFixtures.archives.flatMap({ archive in MeasuredCores.allCases.map { (archive, $0) } }) {
         Benchmark(
             // No spaces: these rows have malloc thresholds (package-benchmark#373).
             "SDK-\(row)\(cores.suffix)",
             configuration: .init(
                 metrics: threadedMetrics,
                 warmupIterations: 1,
-                maxDuration: .seconds(3),
+                maxDuration: .seconds(cores == .one ? 1 : 3),
                 maxIterations: 3,
-                // The counts vary by up to a few dozen between processes (tens of thousands: the archives' extended
-                // attributes, every item's `com.apple.provenance`, cost mallocs each); one more per entry (6,649, 9–24%)
-                // is far past 1%.
-                thresholds: [.mallocCountTotal: BenchmarkThresholds(relative: [.p90: 1.0])],
+                // One more per entry (6,649) is far past this.
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: 13)])],
                 setup: {
                     _ = try TestData.file(set: SDKFixtures.set, name: name) // Says which fetch to run.
                     Fixtures.removeOutput()

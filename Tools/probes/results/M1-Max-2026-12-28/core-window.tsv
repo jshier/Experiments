@@ -1,0 +1,8 @@
+filler	size	one_miss_cycles
+nop	1895	408
+add x	343	406
+add.16b	401	407
+mov x (register)	627	437
+add x + add.16b 1:1	626	404
+ldr x (L1)	135	403
+str x (L1)	103	402

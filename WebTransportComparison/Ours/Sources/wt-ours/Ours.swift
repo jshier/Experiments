@@ -3,28 +3,99 @@ import Bytes
 import BytesSockets
 import Darwin
 import SwurlCore
+import Synchronization
 
 enum Scenario: String, ExpressibleByArgument, CaseIterable {
     case echo, setup, setupResumed = "setup-resumed", datagramTrip = "datagram-trip", streamTrip = "stream-trip", messageTrip = "message-trip", streams, download, upload
     case datagramsIn = "datagrams-in", datagramsOut = "datagrams-out"
+    case setupParallel = "setup-parallel", setupServers = "setup-servers", openMany = "open-many", downloadSessions = "download-sessions", tripBesideLoad = "trip-beside-load"
+
+    var isTransfer: Bool { [.download, .upload, .downloadSessions].contains(self) }
+    var isTrip: Bool { [.datagramTrip, .streamTrip, .messageTrip, .tripBesideLoad].contains(self) }
+    var count: Int {
+        switch self {
+        case .echo, .setup, .setupResumed, .setupServers: 200
+        case .setupParallel: 400
+        case .openMany: 1_000
+        case .tripBesideLoad: 2_000
+        case .datagramTrip, .streamTrip, .messageTrip: 10_000
+        case .streams: 20_000
+        case .datagramsIn, .datagramsOut: 100_000
+        case .download, .upload, .downloadSessions: 256 << 20
+        }
+    }
+
+    var parallel: Int {
+        switch self {
+        case .streams: 100
+        case .setupParallel, .openMany: 16
+        case .downloadSessions: 8
+        default: 1
+        }
+    }
 }
 
 func time() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 func after(milliseconds: UInt64) -> Deadline { Deadline(after: milliseconds * 1_000_000, from: time()) }
 
-func tell(fullHandshakes count: Int) { fputs("full handshakes: \(count)\n", stderr) }
+/// What the connections were, for `compare`, which says what everybody did.
+final class Connections: Sendable {
+    private let full = Atomic(0), sockets = Atomic(0)
+
+    func count(isResumed: Bool, _ use: DatagramSocketUse) {
+        if !isResumed { full.add(1, ordering: .relaxed) }
+        if use == .own { sockets.add(1, ordering: .relaxed) }
+    }
+
+    func tell() { fputs("full handshakes: \(full.load(ordering: .relaxed))\nsockets: \(sockets.load(ordering: .relaxed) + sharedCount)\n", stderr) }
+
+    /// Those that connections have in common are still there at the end.
+    private var sharedCount: Int {
+        guard sockets.load(ordering: .relaxed) == 0 else { return 0 }
+        return (0..<getdtablesize()).count { descriptor in
+            var kind: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
+            return getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &kind, &size) == 0 && kind == SOCK_DGRAM
+        }
+    }
+}
+
+/// The URL of the server that many ports further.
+func address(_ url: String, server: Int, _ path: String) -> String {
+    guard server > 0, let colon = url.lastIndex(of: ":"), let port = Int(url[url.index(after: colon)...]) else { return url + path }
+    return "\(url[...colon])\(port + server)\(path)"
+}
+
+/// Where the threads of a scenario put what they measured.
+final class Times: Sendable {
+    private let times = Mutex([UInt64]())
+    var all: [UInt64] { times.withLock(\.self) }
+    func append(_ more: [UInt64]) { times.withLock { $0 += more } }
+}
 
 struct Failure: Error, CustomStringConvertible { var description: String }
 
 enum Runtime: String, ExpressibleByArgument, CaseIterable { case waits, async }
+enum Sockets: String, ExpressibleByArgument, CaseIterable {
+    case own, handedOn = "handed-on", shared, sharedByAll = "shared-all"
+
+    var use: DatagramSocketUse {
+        switch self {
+        case .own: .own
+        case .handedOn: .handedOn
+        case .shared: .sharedPerServer
+        case .sharedByAll: .sharedByAll
+        }
+    }
+}
 
 /// What the clients in Rust and Go have too.
 ///
-/// - Parameter resumes: Whether TLS sessions are kept for the next connection, swurl's default, and with them its socket. Else each shakes hands in full.
-func options(resumes: Bool) -> WebTransportClientOptions {
+/// - Parameter resumes: Whether TLS sessions are kept for the next connection, swurl's default. Else each shakes hands in full.
+func options(resumes: Bool, _ sockets: Sockets) -> WebTransportClientOptions {
     var options = WebTransportClientOptions()
     options.transfer.tls.verifies = false
     options.transfer.tls.keepsSessions = resumes
+    options.transfer.connection.datagramSockets = sockets.use
     options.streamReceiveWindow = 32 << 20
     options.connectionReceiveWindow = 64 << 20
     options.datagramReceiveBuffer = 16 << 20
@@ -44,21 +115,28 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
     @Option var size: Int?
     @Option var parallel: Int?
     @Option(help: "Calls that wait on this thread, or tasks.") var runtime = Runtime.waits
+    @Option(help: "How connections come by their sockets.") var sockets = Sockets.own
+    @Option(help: "How many servers there are, at the URL's port and those after it.") var servers = 1
     @Option(help: "Not looked at: any certificate is trusted.") var certificateHash: String?
 
     private static let name = "ours (waits)"
     private static let payload = [UInt8](repeating: 0x61, count: 64 << 10)
 
-    private func connect(_ path: String) throws -> WebTransportClient {
-        try WebTransportClient.connect(to: url + path, options(resumes: scenario == .setupResumed), until: after(milliseconds: 10_000))
+    private func connect(_ path: String, server: Int = 0, _ tally: Connections? = nil) throws -> WebTransportClient {
+        let session = try WebTransportClient.connect(to: address(url, server: server, path), options(resumes: scenario == .setupResumed, sockets), until: after(milliseconds: 10_000))
+        tally?.count(isResumed: session.isResumed, session.socketUse)
+        return session
     }
 
     func run() async throws {
+        // (macOS gives a shell's programs 256 descriptors.)
+        var limit = rlimit()
+        getrlimit(RLIMIT_NOFILE, &limit)
+        limit.rlim_cur = min(limit.rlim_max, 10_240)
+        setrlimit(RLIMIT_NOFILE, &limit)
         if runtime == .async {
-            let isTransfer = scenario == .download || scenario == .upload, isSmall = [.datagramTrip, .streamTrip, .messageTrip].contains(scenario)
-            let count = count ?? (isTransfer ? 256 << 20 : [.setup, .setupResumed].contains(scenario) ? 200 : isSmall ? 10_000 : scenario == .streams ? 20_000 : 100_000)
-            try await Tasks(url: url, resumes: scenario == .setupResumed).run(
-                scenario, count: count, size: size ?? (isSmall ? 32 : scenario == .streams ? 1_024 : 1_000), parallel: parallel ?? (scenario == .streams ? 100 : 1)
+            try await Tasks(url: url, resumes: scenario == .setupResumed, sockets: sockets, servers: servers).run(
+                scenario, count: count ?? scenario.count, size: size ?? (scenario.isTrip ? 32 : scenario == .streams ? 1_024 : 1_000), parallel: parallel ?? scenario.parallel
             )
         } else { try wait() }
         fflush(stdout)
@@ -81,26 +159,72 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
                 }
             }
             print("\(Self.name)\techo\tstream \(back == Array("hello".utf8) ? "ok" : "WRONG")\tdatagram \(datagram == Array("datagram".utf8) ? "ok" : "WRONG")")
-        case .setup, .setupResumed:
-            let count = count ?? 200
-            var fullCount = 0
-            for _ in 0..<min(max(count / 10, 1), 20) {
-                var session = try connect("/echo")
-                if !session.isResumed { fullCount += 1 }
+        case .setup, .setupResumed, .setupServers:
+            let count = count ?? 200, tally = Connections()
+            for index in 0..<min(max(count / 10, 1), 20) {
+                var session = try connect("/echo", server: index % servers, tally)
                 session.close()
             }
             var trips: [UInt64] = []
             trips.reserveCapacity(count)
             let measure = Measure()
-            for _ in 0..<count {
+            for index in 0..<count {
                 let start = time()
-                var session = try connect("/echo")
+                var session = try connect("/echo", server: index % servers, tally)
                 trips.append(time() - start)
-                if !session.isResumed { fullCount += 1 }
                 session.close(until: Deadline(time: 0))
             }
             measure.end(Self.name, scenario.rawValue, count, trips: trips)
-            tell(fullHandshakes: fullCount)
+            tally.tell()
+        case .setupParallel:
+            let count = count ?? scenario.count, parallel = parallel ?? scenario.parallel, tally = Connections()
+            // `parallel` at a time, each closed before that thread's next.
+            func run(_ count: Int) -> [UInt64] {
+                let started = Atomic(0), times = Times()
+                threads(parallel) {
+                    var trips: [UInt64] = []
+                    while started.add(1, ordering: .relaxed).oldValue < count {
+                        let start = time()
+                        var session = try connect("/echo", tally)
+                        trips.append(time() - start)
+                        session.close(until: Deadline(time: 0))
+                    }
+                    times.append(trips)
+                }
+                return times.all
+            }
+            _ = run(count / 10)
+            let measure = Measure(), trips = run(count)
+            measure.end(Self.name, scenario.rawValue, count, trips: trips)
+            tally.tell()
+        case .openMany: throw Failure(description: "A thread waits for one session: --runtime async")
+        case .downloadSessions:
+            let parallel = parallel ?? scenario.parallel, share = (count ?? scenario.count) / parallel, tally = Connections()
+            let warm = Atomic(0), measure = Mutex<Measure?>(nil)
+            threads(parallel) {
+                var session = try connect("/source", tally)
+                try download(&session, share / 8, 1)
+                // All begin together.
+                if warm.add(1, ordering: .acquiringAndReleasing).newValue == parallel {
+                    measure.withLock { $0 = Measure() }
+                    warm.store(.max, ordering: .releasing)
+                }
+                while warm.load(ordering: .acquiring) != .max { usleep(100) }
+                try download(&session, share, 1)
+            }
+            measure.withLock { $0! }.end(Self.name, scenario.rawValue, share * parallel)
+            tally.tell()
+        case .tripBesideLoad:
+            let count = count ?? scenario.count, size = size ?? 32, tally = Connections()
+            var session = try connect("/echo", tally)
+            startDetachedThread {
+                guard var busy = try? connect("/source", tally) else { return }
+                while (try? download(&busy, 64 << 20, 1)) != nil {}
+            }
+            _ = try datagramTrips(&session, from: 0, count / 10, size)
+            let measure = Measure(), (trips, lost) = try datagramTrips(&session, from: count, count, size)
+            measure.end(Self.name, scenario.rawValue, count, trips: trips, lost: lost)
+            tally.tell()
         case .datagramTrip:
             let count = count ?? 10_000, size = size ?? 32
             var session = try connect("/echo")
@@ -165,6 +289,20 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
             let (got, last) = try datagramsOut(&session, count, size, whole: before + count)
             measure.end(Self.name, scenario.rawValue, got - before, last: last, lost: max(0, count - (got - before)))
         }
+    }
+
+    /// Runs `body` on that many threads, and waits for them.
+    private func threads(_ count: Int, _ body: @escaping @Sendable () throws -> Void) {
+        guard count > 0 else { return }
+        let thread = JoinableThread {
+            do { try body() } catch {
+                fputs("\(error)\n", stderr)
+                _exit(1)
+            }
+        }
+        guard let thread else { fatalError("No thread left") }
+        threads(count - 1, body)
+        thread.join()
     }
 
     private func open(_ session: inout WebTransportClient) throws -> WebTransportStreamID {

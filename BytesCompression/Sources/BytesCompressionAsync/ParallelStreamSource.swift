@@ -1797,6 +1797,9 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
     /// than that, into `buffer`, made or grown to hold it).
     func read(_ job: UnitJob, mapped: UnsafeRawBufferPointer?, decoder: Int, buffer: inout RawStorage?) throws(Failure) -> UnsafeRawBufferPointer {
         if let mapped = unsafe mapped {
+            // (Which other units the stage has been told of it knows: one that begins in the same stretch of the file asks for nothing.)
+            var offset = job.offset
+            while offset < job.offset + job.count { offset = stage.willRead(from: offset, to: file.upperBound) }
             // Unsafe: within the stream's mapping (the job's bytes are in the stream), valid while the engine runs.
             return unsafe UnsafeRawBufferPointer(rebasing: mapped[(job.offset - file.lowerBound)..<(job.offset - file.lowerBound + job.count)])
         }
@@ -1969,7 +1972,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
         try rethrowing(as: { Failure(.decoding($0, block: position / capacity, kind: .stream)) }) { () throws(BytesError) in
             try decoder.chunks.start(format, decodedSize: nil)
         }
-        var offset = start
+        var offset = start, told = start
         var target = 0
         let stage = stage
         while true {
@@ -1990,6 +1993,7 @@ public final class ParallelStreamSource<Stage: BlockReadingStage>: StreamingBloc
                     let added = try decoder.chunks.fillInput { room in
                         let count = min(room.byteCount, end - offset)
                         guard count > 0 else { return 0 }
+                        if offset >= told { told = stage.willRead(from: offset, to: end) }
                         do throws(Failure) {
                             // Unsafe: `count` bytes of the room, written by the stage's read, within the closure.
                             try room.withUnsafeMutableBytes { bytes throws(Failure) in

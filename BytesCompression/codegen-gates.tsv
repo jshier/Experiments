@@ -57,3 +57,6 @@ BytesCompression	MessageInflater\.decodeFast\(	-	blr,sdiv,udiv	Message decoder s
 BytesCompression	MessageTables\.build\(	vector128,ldr,str	-	DEFLATE tables: doubled by 16-byte and larger copies
 BytesCompression	MessageTables\.buildWithPairs\(	vector128,ldr,str	-	DEFLATE tables with entries for two symbols: doubled by 64-byte copies
 BytesCompression	MessageTables\.(build|buildWithPairs|addPairs)\(	-	blr,sdiv,udiv	DEFLATE tables: no indirect calls, no division
+BytesCompression	InflateStream\.decodeSymbolsNoting\(	vector128	blr,udiv	DEFLATE symbol loop that notes matches (ParallelInflater): match copies of 16 bytes, no indirect calls
+BytesCompression	MatchNotes\.replay\(	vector128	bl,blr,ldrb,strb	Matches copied again: 16 bytes at a time, exact ends by a mask, no calls
+BytesCompression	BlockSearch\.candidate\(	-	bl,blr,ldrb,udiv	The search for blocks: 48 bit positions at once in one register (scalar: a word is the vector), no calls

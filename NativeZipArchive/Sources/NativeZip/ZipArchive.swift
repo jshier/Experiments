@@ -1358,4 +1358,29 @@ public extension ZipArchive {
               location.entryCount > 0, location.followingRecord >= location.size else { return false }
         return CentralDirectoryHeader.hasMagic(file.bytes.bytes(from: location.followingRecord - location.size))
     }
+
+    /// The most bytes of an end record and its comment.
+    static var maximumEndRecordByteCount: Int { endRecordByteCount + 0xFFFF }
+    private static var endRecordByteCount: Int { 22 }
+
+    /// Whether `tail`, a file's last bytes (``maximumEndRecordByteCount``, or all there are), ends with an end record and its comment, all of it. Asked before ``isAppended(to:)``,
+    /// which needs the whole file mapped.
+    static func isEndRecord(endOf tail: RawSpan) -> Bool {
+        guard let offset = try? findEndOfCentralDirectory(tail), let record = try? tail.read(EndOfCentralDirectory.self, at: offset) else { return false }
+        return offset + endRecordByteCount + Int(record.commentLength) == tail.byteCount
+    }
+
+    /// Whether `file`, of which nothing else says that it's an archive, ends with a whole one: a script's (Python's `.pyz`,
+    /// a `.jar` made to run), a Unix program's, any bytes'. Stricter than ``isSelfExtractor(_:)``, as any file may be
+    /// asked: the end record, with its comment, is the file's last bytes, the directory lies right before it, and the first
+    /// entry is where that says.
+    static func isAppended(to file: MappedFile) -> Bool {
+        guard let end = try? readCentralDirectoryLocation(MappedParts(file), volumes: nil), end.endsTheFile, end.location.lastDisk == 0,
+              end.location.entryCount > 0, end.location.followingRecord >= end.location.size else { return false }
+        let start = end.location.followingRecord - end.location.size
+        guard start >= end.location.offset, let first = try? file.bytes.bytes(from: start).read(CentralDirectoryHeader.self, at: 0) else { return false }
+        // (A ZIP64 archive's first entry begins the archive, unless it was changed since.)
+        let entry = first.localHeaderOffset == .max ? 0 : UInt64(first.localHeaderOffset)
+        return LocalFileHeader.hasMagic(file.bytes.bytes(from: start - end.location.offset + entry))
+    }
 }

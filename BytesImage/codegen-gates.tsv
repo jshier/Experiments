@@ -1,0 +1,13 @@
+# Machine-code gates for the hot loops (Tools/codegen-gates BytesImage): target, Tools/loops pattern, required
+# ops (mnemonics, or a verdict such as vector128), forbidden ops, reason. A row with only a forbid checks every loop.
+BytesImage	RowGroups\.unfilter[1-4]\(	vector128,uabd,uhadd,ext,zip1	-	Rows in groups of 16: four registers a pixel, each filter by its own instructions
+BytesImage	RowGroups\.unfilter[1-4]\(	-	bl,blr,ldrb,strb	Rows in groups: nothing out of line, nothing byte by byte (captured state brought calls for exclusive access)
+BytesImage	RowGroups\.unfilter[68]\(	vector128,uabd,ext,zip1	-	Rows in groups of 8, pixels of 6 and 8 bytes
+BytesImage	RowGroups\.unfilter[68]\(	-	blr,ldrb,strb	Rows in groups of 8: nothing byte by byte
+BytesImage	(RowGroups|Rows)	none	swift_allocObject|swift_retain|swift_release|swift_beginAccess	Unfiltering keeps its state in registers
+BytesImage	PixelConversion\.move\(	vector128,tbl	-	Conversions by moves: a register of output at a time
+BytesImage	PixelConversion\.moveFromTwo\(	vector128,tbl	-	16-bit colors to 8: a register from two
+BytesImage	PixelConversion\.unpack\(	vector128,tbl,ushl	-	1, 2, and 4 bits to bytes, 16 at a time
+BytesImage	PixelConversion\.premultiply\(	vector128,mla,tbl	umov,smov	Alpha multiplied in 16-bit lanes, none of them through general registers
+BytesImage	PixelConversion\.dropAlpha\(	vector128,tbl	-	Four pixels at a time to three bytes each
+BytesImage	PixelConversion\.convert\(	vector128,cmeq,and,orn	-	Transparent colors: four pixels compared at once

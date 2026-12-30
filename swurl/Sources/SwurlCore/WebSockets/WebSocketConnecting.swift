@@ -96,6 +96,8 @@ extension Client {
         transfer.http3 = offersHTTP3 ? .preferred : .never
         transfer.sendsEarlyData = false
         transfer.assumesHTTP2 = false
+        // (Whoever waits for a WebSocket waits for its socket.)
+        if transfer.connection.datagramSockets.isShared { transfer.connection.datagramSockets = .own }
         transfer.tls.offersHTTP2 = offersHTTP2
         info.started = now()
         transfer.chooseProxies(for: url)
@@ -112,7 +114,7 @@ extension Client {
             if abort?.isAborted ?? false { throw .cancelled }
             throw WebSocketFailure(error)
         }
-        guard abort?.begin(connection.descriptor, of: connection) ?? true else { throw .cancelled }
+        guard abort?.begin(connection) ?? true else { throw .cancelled }
         // (Without a time given it's curl's, as for the connection.)
         let deadline = deadline.earlier(Self.setupDeadline(.limit(transfer.connection.connectTimeout, from: now())))
         var handshake = WebSocketClientHandshake(subprotocols: options.subprotocols, extensions: options.compression.map { [$0.offer] } ?? [])

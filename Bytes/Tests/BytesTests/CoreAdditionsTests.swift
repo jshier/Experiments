@@ -517,6 +517,24 @@ enum BitWriterHelper {
         #expect(throws: BytesError.invalidValue) { _ = try UTCDateTime(year: 2016, month: 12, day: 31, hour: 23, minute: 59, second: 60) }
     }
 
+    /// Every year, and every value of the other fields, against digits padded one field at a time.
+    @Test func textOfEveryField() throws {
+        func padded(_ value: Int, _ width: Int) -> String {
+            let digits = String(value.magnitude)
+            return String(repeating: "0", count: width - digits.count) + digits
+        }
+        func check(_ time: UTCDateTime) {
+            let date = "\(time.year < 0 ? "-" : "")\(padded(time.year, 4))-\(padded(time.month, 2))-\(padded(time.day, 2))"
+            #expect(time.description == "\(date)T\(padded(time.hour, 2)):\(padded(time.minute, 2)):\(padded(time.second, 2))Z")
+        }
+        for year in UTCDateTime.minimumYear...UTCDateTime.maximumYear { try check(UTCDateTime(year: year, month: 12, day: 1, hour: 3, minute: 45, second: 6)) }
+        for value in 0..<60 {
+            try check(UTCDateTime(year: 2026, month: value % 12 + 1, day: value % 31 + 1 - (value % 31 == 30 ? 3 : 0), hour: value % 24, minute: value, second: 59 - value))
+        }
+        try check(UTCDateTime(year: 2016, month: 12, day: 31, hour: 23, minute: 59, second: 60, allowingLeapSecond: true))
+        #expect(try UTCDateTime(year: 2026, month: 11, day: 19, hour: 8, minute: 5, second: 9).withText { $0.count } == 20)
+    }
+
     @Test func secondsSince1970AgainstCountedDays() throws {
         // Days counted year by year and month by month from 1970, against the closed form, both ways.
         func days(toYear year: Int) -> Int {

@@ -483,8 +483,9 @@ for when to wait.
 
 **`Tools/machine [--line | --json]`** — what this Mac is and the state it's in, read from the system on every run (2 s):
 tab-separated area, item, value (`machine`, `cores` with each level's L2 clusters and caches, `features` the CPU has and
-lacks, `memory`, `storage`, `software`, `security`, `state`: load, power, Low Power Mode, thermal warnings, processes over
-20% of a core). `--line` prints a results section's heading: `Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift
+lacks, `memory`, `storage`, `software`, `security`, `state`: load, power, Low Power Mode, thermal warnings, the kernel's UDP
+records against its open sockets, with a warning when there are far more (`LESSONS.md`, 2026-12-28), processes over 20% of a
+core). `--line` prints a results section's heading: `Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift
 6.4.4, load 4.32`. A level's letter is its name's first (an M5's `S`uper cores). A fact the system doesn't give is
 "unknown". It prints no serial number, host name, or account. What a core can do is `cpu-probe`'s to measure; what's
 installed for performance work, `doctor`'s.
@@ -548,15 +549,16 @@ buffer) at most half of `hw.memsize` (`CPU_PROBE_MEMORY_BYTES` stands in for it,
 "a 4-register `tbl` is 3 vector slots" or "two cores saturate memory"; run it on a new machine before reasoning about
 its micro-op costs. The M1 Max's numbers: `Bytes/Benchmarks/RESULTS.md`, "What the cores can do".
 
-**`Tools/probe machine|insn|core|mem|bytes|all|summary|compare|steps`** — what a Mac's cores and memory can do, measured the same
+**`Tools/probe machine|insn|core|mem|sys|bytes|all|summary|compare|steps`** — what a Mac's cores, memory, and kernel can do, measured the same
 way on any Apple silicon Mac (M1–M5) so machines compare row by row: `insn` (latency from one dependent chain,
 throughput from 8/16/24 chains, cycles from a dependent-`add` calibration next to each instruction, medians of 3 runs;
 instructions the chip lacks skipped by `FEAT_*` sysctl), `core` (instructions started per cycle by kind and in mixes,
 the mispredict penalty, and how many instructions, rename registers, loads, and stores stay in flight while two DRAM
 misses overlap, with pointers scrambled so the data prefetcher can't chase them), `mem` (pointer-chase latency per 128-byte line, one-thread
-bandwidth, read bandwidth by thread count), `bytes` (BytesProbe: CRC-32/Adler-32 by size, parallel DEFLATE by lane
+bandwidth, read bandwidth by thread count), `sys` (ns for some 45 system calls: files, memory, sockets, kqueue, threads, processes;
+trips and GB/s over loopback: compares versions of macOS too), `bytes` (BytesProbe: CRC-32/Adler-32 by size, parallel DEFLATE by lane
 count, decoder segments at every lane count; needs `Tools/corpus fetch`). `Tools/probe all` writes one TSV per table to
-`~/Scratch/probes/CHIP-DATE/` (about 1.5 minutes), with `summary.tsv`, the headline figures; `Tools/probe summary A B`
+`~/Scratch/probes/CHIP-DATE/` (about 2 minutes), with `summary.tsv`, the headline figures; `Tools/probe summary A B`
 prints those figures for several sets side by side, `Tools/probe compare A B` every row with ratios.
 Reference sets in `Tools/probes/results/` (`M3-Ultra-2026-11-20`; `M3-Ultra-2026-11-29` is the newer one, with `extra/`'s
 `tbl`/`tbx` reruns and `cpu-probe` tables); method and pitfalls in `Tools/probes/README.md`. Run on an idle Mac on AC
@@ -1048,6 +1050,19 @@ Script gotchas met on this machine:
 - Benchmarks are a package of their own, `PKG/Benchmarks`, with their `.benchmarkBaselines/` and `Thresholds/` (`Tools/bench-table PKG`, `slim-baselines PKG`, and `check
   PKG` find them there). In it, run: `swift package --disable-sandbox benchmark [--filter REGEX]`; save: `… baseline update NAME`;
   compare: `… baseline compare A B` or `Tools/bench-table PKG A B`. Thresholds: `… thresholds update`.
+- **Allocation limits and the machine's width.** An expansion's allocations grow with its tasks, and its tasks with the cores: a buffer or two and a frame for each, 3 to 22 a core by row, whatever the archive's size. So each counted
+  expansion is three rows, by the machine that `MeasuredCores` (`BytesBenchmarking`, product `BytesBenchmarkCores`) describes to it:
+
+  | Row | Describes | What its limit says |
+  |---|---|---|
+  | `NAME-serial` | one core | One task's cost, the same on every Mac. Over it, the code allocates more: a regression |
+  | `NAME-8P2E` | 8 performance and 2 efficiency cores, on every Mac | Several tasks' cost, to compare between Macs. (As many tasks everywhere; how many of them run at once, and with that a few allocations, is the Mac's: the limit is an M3 Ultra's where an M1 Max's count is within 8 of it, else the latter's) |
+  | `NAME` | the Mac it runs on | **Relative to its width**: recorded on 10 cores (`MeasuredCores.limitCores`), and each core more allows as many more as were measured for that row (`cores.tolerance(8, perCore: 18)`) |
+
+  Several tasks' counts also move by how many of them start before the work is gone, more so on a busy Mac, so both parallel rows have 10 more room than `-serial` does: small regressions show in that one.
+
+  A wider Mac than that needs more on the rows without a suffix and passes; a narrower one has room to spare. When only those fail, look at the `-serial` row first; if it passes, the allowance per core is what's wrong (describe 4, 16, 24 and 32 cores to the row and
+  take the slope), or `limitCores`. **Record limits of the rows without a suffix on a Mac of `limitCores` cores only**, or change that number and all of them together. Until 2026-12-29 these rows had one limit each, of an M3 Ultra or of code that decoded with one task, which failed on other Macs.
 - Rows that time something also have `Cycles` (package-benchmark's `.cycles`, since 1.47): the CPU's cycles for the work, whatever the clock's speed was. They tell what instructions
   don't, and on one core they're as good as steady (measured 2026-12-28, M1 Max, four processes a row): medians within 0.1–1.5% of each other, and the same within 0.3% with eight busy
   processes beside them, where times moved up to 3.4%. So work on one core that stays in the caches can be compared by cycles from separate runs on a machine in use. Not steady: work that goes

@@ -31,6 +31,8 @@ package final class QUICTestServer {
         package var datagramByteCount = 1200
         /// The most CRYPTO bytes in a frame.
         package var cryptoFrameByteCount = 1000
+        /// Only so many bytes of its ServerHello are ever sent: a handshake that never ends, though everything is acknowledged.
+        package var helloByteCount = Int.max
         /// How long until what wasn't acknowledged is sent again, in nanoseconds.
         package var retransmissionTimeout: UInt64 = 200_000_000
         package var maximumInFlight = 128
@@ -109,6 +111,9 @@ package final class QUICTestServer {
             return finalSize == 0 || ranges.first == 0..<UInt64(finalSize)
         }
 
+        /// How many bytes there are from the start without a gap.
+        package var arrivedByteCount: Int { ranges.first.map { $0.lowerBound == 0 ? Int($0.upperBound) : 0 } ?? 0 }
+
         /// Whether it was reset, and what has to arrive nonetheless did.
         package var isResetComplete: Bool {
             guard let reliableSize else { return false }
@@ -123,6 +128,8 @@ package final class QUICTestServer {
     package private(set) var initialTokens: [[UInt8]] = []
     /// The client's destination connection ID in its first packet.
     package private(set) var originalDestination: [UInt8]?
+    /// The client's own ID, which goes in every packet to it.
+    package private(set) var clientID: [UInt8] = []
     package private(set) var clientParameters: QUICTransportParameters?
     /// The client's transport parameters as they came, and the server's own.
     package private(set) var encodedClientParameters: [UInt8] = []
@@ -283,7 +290,7 @@ package final class QUICTestServer {
                 receivePacket(&rest, numberOffset: 1 + connectionID.count, level: 2, now: now)
                 break
             }
-            guard let (destination, _, token, end, numberOffset, type) = Self.header(rest) else { break }
+            guard let (destination, source, token, end, numberOffset, type) = Self.header(rest) else { break }
             var packet = Array(rest[..<end])
             rest.removeFirst(end)
             switch type {
@@ -294,7 +301,7 @@ package final class QUICTestServer {
                 if let expected = options.retryToken {
                     // The token ends with the ID the client made up.
                     guard token.starts(with: expected) else {
-                        if isFirst { sendRetry(expected + destination, to: destination) } // One from before, or none.
+                        if isFirst { sendRetry(expected + destination, to: destination, client: source) } // One from before, or none.
                         continue
                     }
                     if isFirst {
@@ -308,6 +315,8 @@ package final class QUICTestServer {
                 receivePacket(&packet, numberOffset: numberOffset, level: 0, now: now)
                 if receivedPacketCount > count {
                     hasInitial = true
+                    if !isFirst, clientID != source { violations.append("Another ID of the client's") }
+                    clientID = source
                     if originalDestination!.count < 8 { violations.append("A first connection ID under 8 bytes") }
                 }
             case .handshake:
@@ -358,12 +367,12 @@ package final class QUICTestServer {
         spaces[0].setKeys(receive: client, send: server)
     }
 
-    private func sendRetry(_ token: [UInt8], to destination: [UInt8]) {
-        datagrams.append(Self.retry(originalDestination: destination, source: options.retryConnectionID, token: token))
+    private func sendRetry(_ token: [UInt8], to destination: [UInt8], client: [UInt8]) {
+        datagrams.append(Self.retry(originalDestination: destination, source: options.retryConnectionID, token: token, client: client))
     }
 
-    package static func retry(originalDestination: [UInt8], source: [UInt8], token: [UInt8]) -> [UInt8] {
-        let packet: [UInt8] = [0xF0, 0, 0, 0, 1, 0, UInt8(source.count)] + source + token
+    package static func retry(originalDestination: [UInt8], source: [UInt8], token: [UInt8], client: [UInt8] = []) -> [UInt8] {
+        let packet: [UInt8] = [0xF0, 0, 0, 0, 1, UInt8(client.count)] + client + [UInt8(source.count)] + source + token
         let pseudo = [UInt8(originalDestination.count)] + originalDestination + packet
         return packet + QUICInitialProtection.retryTag(pseudoPacket: pseudo.span.bytes).bytes
     }
@@ -619,7 +628,7 @@ package final class QUICTestServer {
     private func queueCrypto(_ bytes: [UInt8], level: Int) {
         let start = spaces[level].cryptoOut.count
         spaces[level].cryptoOut += bytes
-        for offset in stride(from: start, to: start + bytes.count, by: options.cryptoFrameByteCount) {
+        for offset in stride(from: start, to: start + bytes.count, by: options.cryptoFrameByteCount) where level > 0 || offset < options.helloByteCount {
             spaces[level].queue.append(.crypto(level: level, offset..<min(offset + options.cryptoFrameByteCount, start + bytes.count)))
         }
     }
@@ -765,9 +774,9 @@ package final class QUICTestServer {
         spaces[level].nextNumber += 1
         var header: [UInt8]
         if level == 2 {
-            header = [0x43 | (sendPhase ? 4 : 0)]
+            header = [0x43 | (sendPhase ? 4 : 0)] + clientID
         } else {
-            header = [level == 0 ? 0xC3 : 0xE3, 0, 0, 0, 1, 0, UInt8(connectionID.count)] + connectionID
+            header = [level == 0 ? 0xC3 : 0xE3, 0, 0, 0, 1, UInt8(clientID.count)] + clientID + [UInt8(connectionID.count)] + connectionID
             if level == 0 { header.append(0) }
             let length = 4 + payload.count + 16
             header += [0x40 | UInt8(length >> 8), UInt8(truncatingIfNeeded: length)]

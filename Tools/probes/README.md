@@ -1,16 +1,17 @@
 # Machine probes
 
-`Tools/probe` measures what a Mac's cores and memory can do, and how Bytes' kernels run on it, the same way on any
+`Tools/probe` measures what a Mac's cores and memory can do, what its system calls cost, and how Bytes' kernels run on it, the same way on any
 Apple silicon Mac (M1 through M5; base, Pro, Max, Ultra), so two machines' results compare row by row. It grew out
 of throwaway probes run on an M1 Max (2026-11-19) and repeated on the M3 Ultra (2026-11-20); the write-ups are in
 `Bytes/Benchmarks/RESULTS.md` (sections "2026-11-19, M1 Max experiments" and "2026-11-20, M3 Ultra").
 
 | File | What |
 |---|---|
-| `../probe` | the entry point: `machine`, `insn`, `core`, `mem`, `bytes`, `all`, `summary`, `compare`, `steps` (`Tools/probe --help`) |
+| `../probe` | the entry point: `machine`, `insn`, `core`, `mem`, `sys`, `bytes`, `all`, `summary`, `compare`, `steps` (`Tools/probe --help`) |
 | `gen-insn.pl` | generates the instruction probe's C (one inline-asm loop per instruction and chain count) |
 | `gen-core.pl` | generates the core probe's C: execution widths, the mispredict penalty, and what fits in flight |
 | `mem.c` | the memory probe: latency, one-thread bandwidth, bandwidth by thread count |
+| `sys.c` | the system probe: what single system calls cost, and loopback rates |
 | `BytesProbe/` | a package depending on `../../../Bytes` (with swift-argument-parser): checksums, parallel DEFLATE lanes and segments |
 | `compare.pl` | `Tools/probe compare`'s engine |
 | `summary.pl` | `Tools/probe summary`'s engine: a result set's headline figures, derived from its tables |
@@ -34,7 +35,7 @@ Tools/probe all               # about 1.5 minutes on an M3 Ultra, plus 1-2 minut
 ```
 
 `all` writes `machine.tsv`, `insn.tsv`, `insn-clock.tsv`, `core-units.tsv`, `core-mispredict.tsv`, `core-window.tsv`,
-`mem-latency.tsv`, `mem-bandwidth.tsv`, `mem-threads.tsv`, `checksums.tsv`, `lanes.tsv`, `segments.tsv`, and
+`mem-latency.tsv`, `mem-bandwidth.tsv`, `mem-threads.tsv`, `sys-calls.tsv`, `sys-loopback.tsv`, `checksums.tsv`, `lanes.tsv`, `segments.tsv`, and
 `summary.tsv` (below) into `~/Scratch/probes/CHIP-YYYY-MM-DD/` (for example
 `M3-Ultra-2026-11-20`; `-2`, `-3`… when it exists), or `--save DIR`, and prints the directory. `--quick` takes about a
 third of the time with noisier numbers; `--no-bytes` skips BytesProbe (no Swift build, no corpus). Each probe runs on
@@ -56,8 +57,8 @@ One line per figure (figure, unit, a value per set): the chip, its cores, memory
 one P core starts per cycle (dispatch, integer adds, `add.16b`, L1 loads, stores, both); what stays in flight (the
 window, integer and vector rename registers, loads, stores); the mispredict penalty; the latency of a scalar `mul`,
 `add.16b`, and `udot`; L1, L2, and memory load latency; and the read bandwidth of one core at each level and of all
-cores. These are the figures the Fast Swift slide deck shows for a machine, so a new machine's deck numbers are one
-command away. A set without a table (sets before 2026-12-16 have no `core` tables) shows `-` for its figures.
+cores; and macOS' version with what a dozen system calls cost and what goes over loopback. These are the figures the Fast Swift slide deck shows for a machine, so a new machine's deck numbers are one
+command away. A set without a table (sets before 2026-12-16 have no `core` tables, those before 2026-12-28 no `sys` ones) shows `-` for its figures.
 
 The rules, all applied to the set's own tables:
 
@@ -101,7 +102,8 @@ names it), add a line to the list below, and compare it with the M3 Ultra's.
 (`hw.nperflevels`; P cores are level 0), its name, core count, L1D, L1I, and L2 size and cores per L2; memory, line
 size (128 bytes on every Apple silicon chip so far), page size; the `hw.optional.arm.FEAT_*` flags the probes care
 about (AES, PMULL, SHA256, SHA512, SHA3, CRC32, DotProd, FHM, FP16, I8MM, BF16, SME, SME2); macOS, Xcode, clang, and
-Swift versions; power source and Low Power Mode; the load average; the probes' git revision.
+Swift versions; power source and Low Power Mode; the load average; the kernel, days since it started, its UDP records
+and the open UDP sockets (below); the probes' git revision.
 
 ### `insn`: instruction latency and throughput
 
@@ -190,6 +192,34 @@ asm on one P core, in cycles of the same dependent-`add` calibration `insn` uses
   8 cores: 128 MB each); `per_thread_MB` records it, and compare it before comparing rows. Above the P-core count
   threads run on E cores.
 
+### `sys`: what the kernel costs
+
+To compare versions of macOS on one Mac as well as Macs: run `all` before and after an update, and `compare --probe
+'^sys-' A B` (or `summary`, which has macOS' version). Times are ns, not cycles, since not all of it is the core's.
+
+- **`calls`** (`sys-calls.tsv`): each of 31 rounds times a batch of every call, one kind after another, so that what
+  drifts in the meantime drifts for all; the first round isn't counted. `ns` is the median of the rounds, `best_ns` the
+  least, `spread_pct` the middle half of the rounds over the median. One thread, but for the rows that say `thread`.
+  - *The kernel*: `getppid`, which does nothing else, against a clock read without a system call.
+  - *Files*, in a new directory in `$TMPDIR` that's removed again: `fstat`, `stat`, `open` + `close`, reads and writes
+    of cached data, creating, `utimes`, `setxattr`, listing 100, `rename`, `clonefile`, `unlink`, `mkdir`, `rmdir`. Nothing waits for
+    the disk. Software that watches files (an antivirus, a backup) is in these figures, and in `posix_spawn`'s.
+  - *Memory*: `mmap` + `munmap`, and the first write to a page.
+  - *Sockets*: making, connecting, binding, and closing, 50 at a time; the same beside 1,000 open ones; TCP
+    `connect` + `accept` over loopback (closed by a reset, or each round would leave its ports in TIME_WAIT);
+    1,200 B sent and received one by one and 32 at a time (`sendmsg_x`, `recvmsg_x`: exported, but not in the SDK), each
+    read only once all 32 are there; `kevent` with nothing ready, with one socket, and changing what's watched; `poll`, and `recv` that finds nothing.
+  - *Threads and processes*: `create` + `join`; a mutex and a condition handed there and back; `posix_spawn` of `/usr/bin/true` + `wait`.
+- **`loopback`** (`sys-loopback.tsv`): two threads on blocking sockets: 32 B there and back 5,000 times, then as much in one
+  direction as goes in a quarter of a second (1,452 B datagrams, 256 KB writes), as the receiver got it; medians of 5. UDP connected and not (servers
+  have one socket for all, which isn't), TCP without Nagle's delay, and a Unix socket pair. For many connections at once: `Tools/socket-ceiling`.
+- **Asking without waiting isn't cheap**: with nothing ready, `kevent` with a time of zero takes 12 µs on the M1 Max (macOS 27.3.1), and `poll` 8; `kevent64` with `KEVENT_FLAG_IMMEDIATE`, or a `recv` that's
+  told not to wait, 0.2 to 0.3. With something ready all take 0.3 to 0.6. Every row checks what its calls return: a call that fails is fast too.
+- **UDP records**: the kernel had 69,800 of them (`net.inet.udp.pcbcount`) for 50 sockets on the M1 Max on 2026-12-28, seven days after
+  it had started, and everything over UDP took several times as long: making a socket 4 ms instead of 8 µs, an unconnected trip 230 µs instead of 23. A
+  restart cured it. `sys` says so when it sees that; `machine.tsv` has both numbers.
+
+### `bytes`: Bytes' kernels (BytesProbe)
 ### `bytes`: Bytes' kernels (BytesProbe)
 
 Built from the repository's `Bytes/` (whatever is checked out: compare results from the same Bytes revision, or say
@@ -240,8 +270,9 @@ which). Fixed parameters, so rows compare across machines:
 | `results/M3-Ultra-2026-11-29/` | M3 Ultra (`Mac15,14`, 24 P + 8 E), 256 GB, macOS 27.2.1 (26B131), Xcode 27.3 (27C5035i), Swift 6.4.4, clang 21.0.0 | `Tools/probe all` on the idle machine (load 1.98 at the start, 4.26 at the end from its own threads), Bytes at commit 331729b (clean tree). Against 11-20: CRC-32 1.09–1.17x faster from 256 KB to 32 MB (84–86 GB/s; CRC commits since then), the decoder's lanes 5–14% faster, segment counts identical, memory and instructions within noise. `tbl 4 regs` read the high mode, 1.29–1.33 a cycle in three runs (the 11-20 set's 1.08 was the low one), and `tbl 3 regs` 2.0 at 8 chains (1.59 on 11-20, a loaded run). `extra/`: the `tbl`/`tbx` reruns and `Tools/cpu-probe`'s `freq`, `insn` (`umaxv`, `tbx 3 regs`, `sha1c`, `sri`, `shrn`, `addp`, `cmhs`, `ld4`, `ld1 x4`), and `bandwidth` (by thread count, cache-sized and 256 MB) tables; kept out of the top level so `compare` doesn't read them as probes. |
 
 | `results/M3-Ultra-2026-12-16/` | M3 Ultra (`Mac15,14`, 24 P + 8 E), 256 GB, macOS 27.3 (26C62), Xcode 27.3 (27C47), Swift 6.4.4, clang 21.0.0 | `Tools/probe all` (load 2.54 at the start, 2.62 at the end), the first set with the `core` tables: 9 instructions a cycle at dispatch, 8 integer adds, about 3 loads and 2 stores, 4 vector ops; a 17.5-cycle mispredict; a window of about 665 instructions, 342 integer and 393 vector rename registers, 137 loads and 120 stores in flight. Clock 4.055 GHz. Instructions and memory match 11-29 within noise. Measured for the Fast Swift slide deck (`~/Scratch/fast-swift-deck.noindex`), whose machine figures all come from this set; `summary.tsv` lists them. |
+| `results/M1-Max-2026-12-28/` | M1 Max (`MacBookPro18,2`, 8 P + 2 E), 64 GB, macOS 27.3.1 (26C91), Xcode 27.3 (27C47), Swift 6.4.4, clang 21.0.0 | `Tools/probe all` half an hour after a restart (load 2.09 at the start, 2.65 at the end), the first set with the `sys` tables, and the first of an M1. Beside the M3 Ultra: 6 integer adds a cycle for 8, 8.1 instructions started for 9, the same 4 vector operations, 17-cycle mispredict, and register files, a window of 627 for 670; 79% of its clock; 60 GB/s from memory on one core for 79, 124 on all for 254. No `sys` rows to compare with yet: they need a run on the M3 Ultra, and one here after each update of macOS. |
 
-### The M1 Max (historical, not a result set)
+### The M1 Max on 2026-11-19 (historical, not a result set)
 
 The M1 Max (8 P + 2 E, 64 GB, 3.23 GHz) was probed on 2026-11-19 with an earlier throwaway probe: 8 chains only, and a
 calibration that read 2.82 GHz, so its cycles were rescaled by assuming a vector `add` takes 2 cycles and issues 4 a
@@ -264,13 +295,4 @@ Memory latency: 0.93-1.2 ns (16-128 KB), 5.3-5.6 ns (256 KB-2 MB), 6.3 / 8.5 ns 
 8.2 / 56.0 / 57.2 / 58.0 / 55.7 GB/s at 64 B / 1 KB / 16 KB / 1 MB / 8 MB. Parallel DEFLATE at 1-16 lanes: the table in
 RESULTS.md's 2026-11-19 section.
 
-**To make the M1 Max's result set**, on the M1 Max: pull the repository, `Tools/corpus fetch`, then `Tools/probe all`
-on the idle machine, plugged in (it's a laptop: Low Power Mode off). Copy `~/Scratch/probes/M1-Max-YYYY-MM-DD/` to
-`Tools/probes/results/`, add it to the table above, and compare:
-
-```sh
-Tools/probe compare Tools/probes/results/M3-Ultra-2026-11-20 Tools/probes/results/M1-Max-YYYY-MM-DD | column -t -s $'\t'
-```
-
-The 16- and 24-chain columns will give the M1 Max's real rates for the 3-cycle instructions and `fmla`, which the
-2026-11-19 probe couldn't see.
+What that probe couldn't see is in `results/M1-Max-2026-12-28/`: the 16- and 24-chain columns have the real rates of the 3-cycle instructions and `fmla`.

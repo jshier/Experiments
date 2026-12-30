@@ -119,3 +119,5 @@ Bytes	^specialized static RepeatingKey\.xorLong\(	vector128,ldp,stp,eor	bl,blr,e
 Bytes	^specialized static RepeatingKey\.xorLong\(	none	^(?!___stack_chk_fail)	The same: nothing called
 Bytes	^specialized static RepeatingKey\.xorLongFindingASCII\(	vector128,ldp,stp,eor,orr	bl,blr,eor.8b	The same with what's ASCII found in the pass: a server's text
 Bytes	^specialized static RepeatingKey\.xorLongFindingASCII\(	none	^(?!___stack_chk_fail)	The same: nothing called
+Bytes	UTF16Text\.convertLittleEndian\(	vector128,tbl	bl	UTF-16 to UTF-8: eight units a step where they are alike, those of three bytes put together by tbl
+Bytes	UTF16Text\.firstIndex\(	vector128,cmeq.8h	bl	UTF-16: the end of a name, eight units at a time

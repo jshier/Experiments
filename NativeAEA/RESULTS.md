@@ -7,6 +7,32 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-29: a large XAR member, a gzip, and packages' payloads on several cores (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5 to 20)
+
+`.gz`, `.tar.gz`, `.cpgz`, `.deb` and packages' payloads get it through `ParallelStreamSource.make`: `unwrap test` of 212 MB as `.tar.gz` 0.237 → 0.108 s, `.deb` 0.230 → 0.087 s. A XAR member of 4 MB and more goes through `XARLanes`: `test` 0.338 → 0.139 s, `extract` 0.384 → 0.184 s, with the
+checks in the order they had (the stored bytes' checksum before anything is decoded). The table with memory and the other formats: `../BytesCompression/RESULTS.md`.
+
+**A gzip stream on nine tasks costs about 40 mallocs more than on one**, whatever its size: two for each task's buffer, one for each task, and the engine's (53 until the buffers' memory became one allocation). `XARArchive-verify-4000files` is at its 3 again, and with all cores at 63 of 66: the check has its two ways in
+functions of their own, since what's in a suspending function's frame is allocated for every task.
+
+**So the limits of one task and of several are apart now** (`MeasuredCores`; why and how to read them: `Tools/README.md`, Benchmarks). p90 of two processes; "per core" is the slope from 16, 24 and 32 described cores against this Mac's 10:
+
+| Row | `-serial` | 8P+2E | This Mac | Per core more | Limit before |
+|---|--:|--:|--:|--:|--:|
+| `CompressedFile-gz-32MiB` | 61 | 104 | 103 | 0 | 62 |
+| `CompressedFile-bz2-32MiB` | 63 | 114 | 115 | 4 | 204 |
+| `CompressedFile-xz-32MiB`, `zst` | 60, 63 | 67, 66 | 65, 66 | 0 | 67, 65 |
+| `StreamArchive-tar-4000files` | 117 | 195 | 193 | 11 | 316 |
+| `SDK-aar` | 249 | 395 | 394 | 13 | 488 |
+| `SDK-tar-gz` | 268 | 407 | 409 | 13 | 456 |
+| `XARArchive-extract-4000files` | 113 | 213 | 213 | 17 | 398 |
+| `Package-deb-10000files` | 138 | 251 | | | 212 |
+
+"Limit before" is the M3 Ultra's 32 cores', or for gzip and deb that of code that decoded with one task. `Package-*` say `-8P2E` now, which they always described. Raised with this: the `-8P2E` rows of `CompressedFile-gz-*` (64 → 103, 63 → 99), `Package-{deb,rpm4,rpm6}-10000files` (212 → 251, 192 → 231, 211 → 243), all of it the parallel decoding, and of `SDK-*` (333 → 391, 292 → 334, 299 → 407) and `StreamArchive-tar-*` (173 → 184, 183 → 195), of which all but about 40 were over their limits on this
+Mac before the parallel decoding too (below). Both parallel rows of each have 10 more room than one core's, for the tasks that don't get to start on a busy Mac.
+
+**`XARExtractionOptions.decoders`**: `unwrap extract --decoders 1` on a XAR gave a large member every core all the same, and the archive layer didn't pass on the machine it was told of.
+
 ## 2026-12-26: which limits this Mac exceeds (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 Mallocs at p90, over limits recorded on the M3 Ultra. The committed sources (08389e8) exceed them as much on this Mac, and Disk's four lanes instead of two add 2 to 9, so nothing was raised:

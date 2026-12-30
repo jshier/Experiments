@@ -33,6 +33,7 @@ let package = Package(
                 // Compression's one-shot DEFLATE decoder, the reference row.
                 .product(name: "BytesReferenceCodecs", package: "BytesCompression"),
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
+                .product(name: "BytesBenchmarkCores", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "NativeZipBenchmarks",

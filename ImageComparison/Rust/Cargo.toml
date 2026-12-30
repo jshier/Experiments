@@ -1,0 +1,20 @@
+[package]
+name = "peers-rust"
+version = "0.1.0"
+edition = "2024"
+
+# (zenpng is AGPL: it's only measured, in a program of its own that nobody is given.)
+[dependencies]
+png = "0.18.1"
+png-main = { package = "png", git = "https://github.com/image-rs/image-png", rev = "6f79aaacd121e63c31290917a93052df807c29ac" }
+zune-png = "0.5.4"
+zune-core = "0.5"
+zenpng = "0.2.1"
+enough = "0.4.5"
+crc32fast = "1"
+libc = "0.2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

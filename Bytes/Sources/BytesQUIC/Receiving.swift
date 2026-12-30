@@ -82,14 +82,23 @@ extension QUICClientConnection {
     private mutating func receivePacket(_ bytes: inout MutableRawSpan, now: UInt64) throws(QUICConnectionError) -> Int {
         let first = bytes.bytes.byte(at: 0)
         guard first & 0x80 == 0 else { return try receiveLongPacket(&bytes, now: now) }
-        // A short header's packet is the datagram's last. The client's ID is empty: the packet number is next.
+        // A short header's packet is the datagram's last. The client's ID, if it has one, and the packet number are next.
         let count = bytes.byteCount
         guard first & 0x40 != 0 else { return count }
+        var numberOffset = 1
+        if let connectionID = configuration.connectionID {
+            // (A server that has forgotten the connection doesn't know its ID either.)
+            guard Self.connectionID(of: bytes.bytes) == connectionID else {
+                if isStatelessReset(bytes.bytes) { end(.statelessReset) }
+                return count
+            }
+            numberOffset = 9
+        }
         guard spaces[2].hasReceiveKeys else {
             deferPacket(bytes.bytes)
             return count
         }
-        if try openPacket(&bytes, numberOffset: 1, level: 2, now: now) == .forged, isStatelessReset(bytes.bytes) {
+        if try openPacket(&bytes, numberOffset: numberOffset, level: 2, now: now) == .forged, isStatelessReset(bytes.bytes) {
             end(.statelessReset)
         }
         return count
@@ -106,7 +115,7 @@ extension QUICClientConnection {
                 return all // Without a version, there's no telling where the packet ends.
             }
             (numberOffset, end, source) = (header.numberOffset, header.end, QUICConnectionID(header.source))
-            guard header.firstByte & 0x40 != 0, header.destination.isEmpty else { return end }
+            guard header.firstByte & 0x40 != 0, isOwnID(header.destination) else { return end }
             switch header.type {
             case .initial:
                 // RFC 9000, 17.2.2: a server's has no token.
@@ -146,7 +155,7 @@ extension QUICClientConnection {
 
     /// A Version Negotiation packet (RFC 9000, 6.2): believed only as the first answer, to this client's IDs.
     private mutating func receiveVersionNegotiation(_ list: RawSpan, _ source: RawSpan, _ destination: RawSpan) {
-        guard peerSource == nil, retrySource == nil, destination.isEmpty, originalDestination.matches(source), !list.isEmpty, list.byteCount % 4 == 0 else { return }
+        guard peerSource == nil, retrySource == nil, isOwnID(destination), originalDestination.matches(source), !list.isEmpty, list.byteCount % 4 == 0 else { return }
         var versions: [UInt32] = []
         for offset in stride(from: 0, to: list.byteCount, by: 4) {
             let version = UInt32(bigEndian: list.load(fromByteOffset: offset, as: UInt32.self))
@@ -539,6 +548,7 @@ extension QUICClientConnection {
             return
         }
         peerIDs.append(PeerConnectionID(sequence: sequence, id: id, resetToken: token))
+        hasNewResetTokens = true
         if retire > retiredBelow {
             retiredBelow = retire
             for known in peerIDs where known.sequence < retire {

@@ -159,6 +159,21 @@ struct EventQueueTests {
         #expect(Self.events(&queue) == [.readable(1_000_000)])
     }
 
+    /// One that stays open is watched no longer, whatever was watched of it, and whether the queue has told the system yet.
+    @Test(arguments: [(true, false), (false, true), (true, true), (false, false)], [false, true]) func release(_ watched: (reading: Bool, writing: Bool), isTold: Bool) throws {
+        guard var queue = EventQueue() else { throw Missing() }
+        let pair = try Pair()
+        pair.say()
+        if watched.reading { queue.watchReading(pair.own, true) }
+        if watched.writing { queue.watchWriting(pair.own, true) }
+        if isTold { #expect(Self.events(&queue).count == (watched.reading ? 1 : 0) + (watched.writing ? 1 : 0)) }
+        queue.release(pair.own)
+        #expect(Self.events(&queue).isEmpty)
+        // Its next owner may watch it with the same queue.
+        queue.watchReading(pair.own, true)
+        #expect(Self.events(&queue) == [.readable(pair.own)])
+    }
+
     /// A signal nothing else here uses.
     @Test func signals() throws {
         guard var queue = EventQueue() else { throw Missing() }

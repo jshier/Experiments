@@ -194,6 +194,10 @@ public extension JSONTextWriter {
     @export(implementation) @inline(always)
     mutating func beginArray() { append(UInt8(ascii: "[")) }
 
+    /// Writes the comma before an array's element that isn't the first, for one that is written next.
+    @export(implementation) @inline(always)
+    mutating func beginElement() { separate(after: UInt8(ascii: "[")) }
+
     /// Writes an array's element.
     @export(implementation) @inline(always)
     mutating func writeElement(_ value: borrowing some JSONWritable) {

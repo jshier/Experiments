@@ -92,6 +92,9 @@ public extension QUICClientConnection {
         return streams[index].sendState == .done
     }
 
+    /// How many of the bytes written to a stream the server has acknowledged, up to the first that it hasn't; `nil` for one that's gone.
+    func acknowledgedByteCount(of id: QUICStreamID) -> Int? { streamIndex(id.rawValue).map { Int(streams[$0].send.base) } }
+
     /// Keeps the server from opening another stream in this one's place, though it may be over, until ``releasePlace(of:)``.
     ///
     /// For a program that takes the server's streams one by one: those that wait for it would be without number otherwise, as a stream that brought all it has is over.
@@ -215,7 +218,7 @@ public extension QUICClientConnection {
         return size
     }
 
-    /// The next bytes of a stream, to be read where they are; then ``consume(_:from:)`` them. Empty when there are none.
+    /// The next bytes of a stream, to be read where they are; then ``consume(_:from:now:)`` them. Empty when there are none.
     ///
     /// They're in a ring: where it wraps, a second call after consuming the first bytes has the rest.
     @inline(__always) @_lifetime(borrow self)
@@ -229,7 +232,7 @@ public extension QUICClientConnection {
     }
 
     /// Reads a stream: `body` gets its next bytes where they are, and says how many it's done with, which are dropped as
-    /// ``consume(_:from:)`` does. Call it until it returns 0: the bytes are in a ring, and come in two pieces where it wraps.
+    /// ``consume(_:from:now:)`` does. Call it until it returns 0: the bytes are in a ring, and come in two pieces where it wraps.
     ///
     /// - Parameters:
     ///   - id: The stream.
@@ -256,8 +259,12 @@ public extension QUICClientConnection {
     ///
     /// If the server has reset the stream since the bytes were looked at, those that are gone aren't counted, and it does nothing for one that's over.
     ///
+    /// - Parameters:
+    ///   - count: How many.
+    ///   - id: The stream.
+    ///   - now: The time, by which it's measured what the path holds (``QUICConfiguration/windowsFollowPath``). Without it, that of the last packet.
     /// - Precondition: ``readableByteCount(of:)`` was at least `count`.
-    mutating func consume(_ count: Int, from id: QUICStreamID) {
+    mutating func consume(_ count: Int, from id: QUICStreamID, now: UInt64? = nil) {
         guard count > 0 else { return }
         guard let index = streamIndex(id.rawValue) else {
             precondition(wasOpened(id.rawValue), "Bytes consumed from a stream that never was")
@@ -270,13 +277,16 @@ public extension QUICClientConnection {
         }
         streams[index].receive.consume(count)
         credit(UInt64(count))
-        // Tell the server once half the window is used up, not for every packet.
-        let window = UInt64(configuration.streamReceiveWindow)
-        if streams[index].receiveState == .open, streams[index].finalSize == nil,
-           streams[index].receive.base &+ window &- streams[index].receiveLimit >= window / 2 {
-            streams[index].receiveLimit = streams[index].receive.base &+ window
-            streams[index].isLimitPending = true
-            queueControl(index)
+        // Tell the server once a part of the window is used up, not for every packet.
+        if streams[index].receiveState == .open, streams[index].finalSize == nil {
+            let window = configuration.streamReceiveWindow, withheld = Int(streams[index].receive.base &+ UInt64(window) &- streams[index].receiveLimit)
+            if configuration.windowsFollowPath { receiveWindow.didConsume(count, withheld: withheld, of: window, on: id.rawValue, now: now ?? lastActivity, roundTrip: recovery.minimum) }
+            let credit = receiveWindow.credit(withheld: withheld, of: window)
+            if credit > 0 {
+                streams[index].receiveLimit &+= UInt64(credit)
+                streams[index].isLimitPending = true
+                queueControl(index)
+            }
         }
         finishReceivingIfDone(index)
     }
@@ -333,6 +343,7 @@ extension QUICClientConnection {
     mutating func removeIfDone(_ index: Int) {
         guard streams[index].isDone else { return }
         rings.keep(streams[index].receive.takeRing())
+        receiveWindow.didEnd(streams[index].id)
         let id = streams[index].id
         places.remove(id)
         streamIDs[index] = .max

@@ -88,7 +88,7 @@ struct AppleReading<Format: AppleArchiveFormat>: ArchiveReading {
 extension ArchiveOptions {
     /// NativeAEA's options from the archive options.
     var aea: AEAExtractionOptions {
-        var aea = AEAExtractionOptions()
+        var aea = AEAExtractionOptions(resources: resources)
         aea.read = read
         aea.disk = disk
         aea.diskCompression = diskCompression

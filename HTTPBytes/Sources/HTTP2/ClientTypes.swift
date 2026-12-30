@@ -7,10 +7,13 @@ public struct HTTP2ClientOptions: Sendable, Hashable {
     /// buffers data, so a window costs no memory: the driver holds a server back by not receiving. Large, so that a
     /// transfer never waits for an update; updates go out once half a window has arrived.
     public var streamWindowSize = 32 << 20
+    /// Whether, where windows open as ``HTTP2ClientConnection/didConsume(_:on:now:)`` says, a long response's server is told of less than that once more only fills the queue before the
+    /// narrowest place on the path (`ReceiveWindow`), so that what else comes over the connection doesn't wait there. Each response has all of its window at first.
+    public var windowsFollowPath = false
     /// The window of a stream another protocol has (``HTTP2ClientConnection/openTunnel(protocol:scheme:authority:path:fields:)``): what its reader may have to
     /// hold, since the server's window opens only as that says. A megabyte.
     public var tunnelWindowSize = 1 << 20
-    /// Whether a response's window opens again as its data arrives, which is for a reader that keeps nothing. If not, it opens as ``HTTP2ClientConnection/didConsume(_:on:)``
+    /// Whether a response's window opens again as its data arrives, which is for a reader that keeps nothing. If not, it opens as ``HTTP2ClientConnection/didConsume(_:on:now:)``
     /// says, as a tunnel's always does: then ``streamWindowSize``, more than 0, is what a response may have to be held of, and whatever arrives of one must be
     /// counted there in the end, wanted or not, or the server stops. The connection's window opens as data arrives in any case: one that isn't read stops no other.
     public var opensWindowsOnArrival = true

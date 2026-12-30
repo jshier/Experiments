@@ -3,7 +3,7 @@ internal import BytesBase64
 public import BytesJSON
 public import Foundation
 
-// `JSONDecoder`'s readings of Foundation's own types, for `JSONTextDecoder`. Apart from BytesJSON, which doesn't depend on Foundation.
+// `JSONDecoder`'s readings of Foundation's own types, for `JSONTextDecoder`, and what `JSONEncoder` writes, for `JSONTextEncoder`. Apart from BytesJSON, which doesn't depend on Foundation.
 
 public extension JSONTextDecoder {
     /// How a `Date` is written: `JSONDecoder.DateDecodingStrategy`'s cases.
@@ -103,4 +103,76 @@ private func decimal(_ value: borrowing JSONView, _ decoder: any Decoder) throws
         throw DecodingError.dataCorrupted(DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "The number \(text.prefix(100)) does not fit in Decimal."))
     }
     return decimal
+}
+
+// MARK: - Encoding
+
+public extension JSONTextEncoder {
+    /// How a `Date` is written: `JSONEncoder.DateEncodingStrategy`'s cases.
+    enum DateStyle {
+        /// As `Date` encodes itself: seconds since the start of 2001.
+        case deferredToDate
+        case secondsSince1970
+        case millisecondsSince1970
+        /// `2026-12-25T18:30:00Z`, to the second before. Years past 9999 and before 0 have six digits and a sign, as ISO 8601 has it for them, and a date beyond 999,999 years can't be encoded.
+        ///
+        /// The calendar is ISO 8601's, the Gregorian one for all times. (`JSONEncoder` has the Julian one before 1582: `Date.distantPast` is its `0001-01-01`, and `0000-12-30` here.)
+        case iso8601
+        /// Any other way, by encoding something; `{}` if it encodes nothing.
+        case custom((Date, any Encoder) throws -> Void)
+    }
+
+    /// An encoder that writes Foundation's types as `JSONEncoder` does: `Data` as Base64, `URL` as a string, `Decimal` with all of its digits, and dates by `dates`.
+    ///
+    /// ```swift
+    /// request.httpBody = try Data(JSONTextEncoder.foundation(dates: .iso8601).encode(post))
+    /// ```
+    static func foundation(dates: DateStyle = .deferredToDate) -> JSONTextEncoder {
+        var encoder = JSONTextEncoder()
+        encoder.conversion = { value, encoder in
+            // (Compared, not cast to each: this is asked for every type that isn't a number, a string, or a Boolean. The casts are to the types that they are.)
+            let type = type(of: value)
+            if type == Date.self { return try dates.write(value as! Date, encoder) }
+            if type == Data.self { return value as! Data }
+            if type == URL.self { return value as! URL }
+            if type == Decimal.self {
+                let decimal = value as! Decimal
+                guard decimal.isFinite else { throw invalid(decimal, encoder, "JSON has no number for \(decimal).") }
+                return decimal
+            }
+            return nil
+        }
+        return encoder
+    }
+}
+
+private extension JSONTextEncoder.DateStyle {
+    func write(_ date: Date, _ encoder: any Encoder) throws -> any JSONWritable? {
+        switch self {
+        case .deferredToDate: break
+        // (By the encoder, which refuses those that aren't finite.)
+        case .secondsSince1970: try date.timeIntervalSince1970.encode(to: encoder)
+        case .millisecondsSince1970: try (date.timeIntervalSince1970 * 1000).encode(to: encoder)
+        case .iso8601:
+            guard InternetDate.withText(date, { _ in }) != nil else { throw invalid(date, encoder, "ISO 8601 has no text for a date \(date.timeIntervalSince1970) seconds after 1970's start.") }
+            return date
+        // (As a value, which is `{}` if there's none.)
+        case let .custom(write):
+            var container = encoder.singleValueContainer()
+            try container.encode(CustomDate(date: date, write: write))
+        }
+        return nil
+    }
+}
+
+/// A date that's encoded in a way of the user's.
+private struct CustomDate: Encodable {
+    let date: Date
+    let write: (Date, any Encoder) throws -> Void
+
+    func encode(to encoder: any Encoder) throws { try write(date, encoder) }
+}
+
+private func invalid(_ value: Any, _ encoder: any Encoder, _ description: String) -> EncodingError {
+    .invalidValue(value, EncodingError.Context(codingPath: encoder.codingPath, debugDescription: description))
 }

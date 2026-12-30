@@ -43,7 +43,7 @@ extension Client {
             throw isSent && isUnread ? .unprocessed(error) : .transfer(error)
         }
         info.secured = now()
-        if connection.isResumed { info.resumedSessionCount &+= 1 }
+        if connection.isResumed { info.didResumeSession() }
         handler.didSecure(connection.tlsSummary)
         let isTaken = isSent && connection.tls!.session.isEarlyDataAccepted
         if isSent {
@@ -64,6 +64,7 @@ extension Client {
         _ state: HTTP2State, _ connection: Connection, _ options: TransferOptions, deadline: Deadline, handler: inout some TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(ExchangeFailure) {
         var bytes: [UInt8] = []
+        if state.connection.wantsTime { state.connection.measureRoundTrip(now: now()) }
         while state.connection.hasOutput {
             let count = Self.appendSegment(state.connection, to: &bytes)
             _ = state.connection.didSend(count)

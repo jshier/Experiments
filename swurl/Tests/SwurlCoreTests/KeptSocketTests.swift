@@ -4,11 +4,12 @@ import BytesSockets
 import BytesTesting
 import BytesTestSupport
 import Darwin
+import HTTPBytes
 import SwurlCore
 import Synchronization
 import Testing
 
-/// A QUIC connection's socket is the next one's, if it ended well.
+/// A QUIC connection's socket is the next one's, if it ended well and that's asked for.
 @Suite struct KeptSocketTests {
     private typealias Step = ScriptedQUICServer.Step
 
@@ -29,6 +30,7 @@ import Testing
         var options = WebTransportClientOptions()
         options.context = context
         options.transfer.tls.verifies = false
+        options.transfer.connection.datagramSockets = .handedOn
         return options
     }
 
@@ -125,23 +127,63 @@ import Testing
 
     /// What isn't the same connection's in all that counts has a socket of its own.
     @Test(.timeLimit(.minutes(1))) func otherConnections() throws {
-        let front = try Self.front(connectionCount: 7), context = Self.context()
+        let front = try Self.front(connectionCount: 9), context = Self.context()
         try Self.visit(front, context)
         try Self.visit(front, ConnectionContext())
         try Self.visit(front, context) { $0.transfer.connection.trafficClass = 0x20 }
         #expect(context.socketCount == 2)
         try Self.visit(front, context) { $0.transfer.tls.minimumVersion = .tls1_3 }
         #expect(context.socketCount == 3)
-        // Those who aren't to be linked, or have an end of their own, leave none either.
+        // (Not to be linked by sessions is something else, but it's another way to ask.)
         try Self.visit(front, context) { $0.transfer.tls.keepsSessions = false }
+        #expect(context.socketCount == 4)
+        // Those who want their own, or have a chosen end, leave none, and take none.
+        try Self.visit(front, context) { $0.transfer.connection.datagramSockets = .own }
         var end = LocalEnd()
         let isEnd = end.setInterface(Array("host!127.0.0.1".utf8))
         #expect(isEnd)
         try Self.visit(front, context) { $0.transfer.connection.localEnd = end }
-        #expect(context.socketCount == 3)
-        #expect(Set(front.clientPorts).count == 6 && front.clientPorts.count == 6)
+        #expect(context.socketCount == 4)
+        #expect(Set(front.clientPorts).count == 7 && front.clientPorts.count == 7)
         try Self.visit(front, context)
         #expect(front.clientPorts.last == front.clientPorts.first)
+        try Self.visit(front, context) { $0.transfer.tls.keepsSessions = false }
+        #expect(front.clientPorts.last == front.clientPorts[4])
+    }
+
+    /// Nobody has another's socket who hasn't asked for it, whether or not sessions are resumed.
+    @Test(.timeLimit(.minutes(1))) func ownByDefault() throws {
+        #expect(TransferOptions().connection.datagramSockets == .own)
+        let front = try Self.front(), context = Self.context()
+        for _ in 0..<2 {
+            do {
+                var session = try Self.connect(front.port, context) { $0.transfer.connection.datagramSockets = .own }
+                #expect(session.socketUse == .own)
+                session.close()
+            }
+            #expect(context.socketCount == 0 && Self.sockets(to: front.port).isEmpty)
+        }
+        #expect(Set(front.clientPorts).count == 2)
+    }
+
+    /// A loop's connection leaves its socket to the next one, which the loop's queue has forgotten by then.
+    @Test(.ownThreads(timeLimit: .minutes(1))) func loops() async throws {
+        let answer = Step.send(WebTransportTests.frame(1, [0, 0, 0xD9]), on: 0, isFinal: true)
+        let front = try Self.front(connectionCount: 4, then: [.waitForRequestEnd, answer]), context = Self.context()
+        var limits = AsyncClientLimits()
+        limits.maximumIdleCount = 0
+        let client = AsyncClient(context: context, limits: limits), url = try HTTPURL(parsing: Array("https://127.0.0.1:\(front.port)/".utf8).span.bytes)
+        var options = TransferOptions()
+        options.http3 = .only
+        options.tls.verifies = false
+        for use in [DatagramSocketUse.handedOn, .handedOn, .handedOn, .own] {
+            options.connection.datagramSockets = use
+            #expect(try await client.response(to: url, options).status == .ok)
+            #expect(context.socketCount == 1)
+            Self.settle(front)
+        }
+        let ports = front.clientPorts
+        #expect(ports.count == 4 && Set(ports[..<3]).count == 1 && ports[3] != ports[0])
     }
 
     @Test(.timeLimit(.minutes(1))) func fourAtMost() throws {
@@ -284,6 +326,7 @@ import Testing
             let response = try Firewalk.fetch("/", at: front.port, using: &client) { options in
                 options.http3 = .only
                 options.tls.verifies = false
+                options.connection.datagramSockets = .handedOn
             }
             #expect(response.status == 200 && response.info.connectionCount == 1)
             client.closeIdleConnections()

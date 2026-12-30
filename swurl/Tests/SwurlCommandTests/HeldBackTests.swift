@@ -359,7 +359,7 @@ import Testing
         }
         client.run(supply)
         #expect(supply.ended == [1, 0] && supply.failed.isEmpty && receiver.byteCount == size)
-        #expect(largest > 0 && largest <= 256 << 10)
+        #expect(largest > 0 && largest <= 256 << 10, "\(largest)")
     }
 
     /// The connection goes while one is held back: it has what came before that, and then it fails, unless that was all.

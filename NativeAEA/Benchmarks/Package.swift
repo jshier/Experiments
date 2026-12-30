@@ -29,6 +29,7 @@ let package = Package(
                 .product(name: "BytesReferenceCodecs", package: "BytesCompression"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
+                .product(name: "BytesBenchmarkCores", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "NativeAEABenchmarks",

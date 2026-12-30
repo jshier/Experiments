@@ -27,7 +27,8 @@
 #   small     the six small formats: sparse tars, installer packages, self-extractors, winmail.dat, Compact Pro, and
 #             ZIP's old methods, archives over 1 MB and a tiny one of each, against the tools that read them (a tool
 #             that can't read an archive has no row; rows as packages' are: new, new on one thread, then the others)
-#   xcode     Xcode's newest release-candidate .xip and .aea in ~/Scratch (10 GB written each; local only); 3 runs
+#   xcode     Xcode's newest release-candidate .xip and .aea in ~/Scratch (or the newest of a kind that has none, and then the .xip's
+#             version as an .aea too), against `xip` and `aa` (10 GB written each; local only); 3 runs
 #
 # Each section times its commands with hyperfine. Every command runs once first, to warm up; then as often as its budget allows (--budget,
 # 3 seconds of its own time), unwrap 4 to 10 times, another tool 2 to 10, twice that for commands under 0.1 s (xcode: 3 runs, the
@@ -551,15 +552,33 @@ run_small() {
     a="$d/reduce4-text-large.zip"
     need "$a" && fresh_row "zip reduce4-text-large" "$a"
 }
+# xcode_archive KIND: Xcode's newest release candidate of a kind in ~/Scratch, or else its newest archive of that kind (names sort by version).
+xcode_archive() {
+    local found
+    found=$(find "$HOME/Scratch" -maxdepth 1 -name "Xcode_*_Release_Candidate.$1" | sort -V | tail -1)
+    [ -n "$found" ] || found=$(find "$HOME/Scratch" -maxdepth 1 -name "Xcode_*.$1" | sort -V | tail -1)
+    echo "$found"
+}
+# xcode_aea_row ARCHIVE: beside Apple's `aa`, which has to be given the signer's key: that of the first certificate in the archive's header.
+xcode_aea_row() {
+    local key
+    key="$out/$(basename "$1").pem"
+    head -c 65536 "$1" | LC_ALL=C perl -0777 -ne 'print $1 if /(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)/s' | openssl x509 -pubkey -noout > "$key" 2>> "$log"
+    if [ -s "$key" ]; then
+        row 3 0 "$(basename "$1")" "$1" "$(tool aa "exec aa extract -i \"$1\" -d \"@D\" -sign-pub \"$key\"")"
+    else
+        row 3 0 "$(basename "$1")" "$1"
+    fi
+}
 run_xcode() {
     local xip aea
-    # The newest release candidate of each kind in ~/Scratch (names sort by version).
-    xip=$(find "$HOME/Scratch" -maxdepth 1 -name 'Xcode_*_Release_Candidate.xip' | sort -V | tail -1)
-    aea=$(find "$HOME/Scratch" -maxdepth 1 -name 'Xcode_*_Release_Candidate.aea' | sort -V | tail -1)
-    [ -n "$xip$aea" ] || { echo "!! no Xcode release candidate in ~/Scratch: xcode skipped" | tee -a "$log"; return; }
+    xip=$(xcode_archive xip) aea=$(xcode_archive aea)
+    [ -n "$xip$aea" ] || { echo "!! no Xcode archive in ~/Scratch: xcode skipped" | tee -a "$log"; return; }
     "$EXP/Tools/disk-space" --check 40 "$HOME/Scratch" > /dev/null 2>&1 || { echo "!! under 40 GB free: xcode skipped" | tee -a "$log"; return; }
     if [ -n "$xip" ]; then row 3 0 "$(basename "$xip")" "$xip" "$(tool xip "cd \"@D\" && exec xip --expand \"$xip\"")"; fi
-    if [ -n "$aea" ]; then row 3 0 "$(basename "$aea")" "$aea"; fi
+    if [ -n "$aea" ]; then xcode_aea_row "$aea"; fi
+    # Of two versions: the .xip's as an .aea too, so that there's a pair.
+    if [ -n "$xip" ] && [ "${xip%.xip}" != "${aea%.aea}" ] && [ -f "${xip%.xip}.aea" ]; then xcode_aea_row "${xip%.xip}.aea"; fi
 }
 
 for s in "${sets[@]}"; do

@@ -232,6 +232,20 @@ import Testing
         }
     }
 
+    /// A stage that maps its input hears of all that's read, unit by unit: of a cold file each page would be a fault else.
+    @Test(arguments: fixtures) func saysWhatItReads(fixture: Fixture) async throws {
+        var stage = Self.stage(fixture.stream, mapped: true)
+        let told = Mutex<[Range<Int>]>([])
+        stage.told = { range in told.withLock { $0.append(range) } }
+        let source = try #require(ParallelStreamSource.parallel(
+            stage: stage, format: fixture.format, file: 0..<fixture.stream.count, blockSize: 65_536, decoders: 4, extraBuffers: 2, smallUnits: true
+        ))
+        #expect(await Self.drained(source).bytes == fixture.expected)
+        let offsets = Self.unitOffsets(fixture)
+        let ranges = told.withLock { $0 }
+        #expect(!offsets.isEmpty && offsets.allSatisfy { offset in ranges.contains { $0.contains(offset) } }, "\(fixture.name)")
+    }
+
     /// The factory chooses the parallel source only for streams of independent units, and decoding in order otherwise.
     @Test func chooses() throws {
         func make(_ stream: [UInt8], _ format: DecompressionFormat, decoders: Int = 4) -> any StreamingBlockSource<TestFailure> {

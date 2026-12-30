@@ -193,6 +193,19 @@ import Testing
         #expect(result.status == 0 && result.errors.contains("1 without a check"), "\(result)")
     }
 
+    /// `tar cf x.tar d/.` names its entries `d/./a`: they're listed, selected, and extracted as `d/a`, a hard link's target too.
+    @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
+    func dotComponentsAreNoPartOfAPath() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let path = directory.url.appending(path: "dots.tar")
+        try UnwrapExecutable.ustar([.folder("d/."), .file("d/./a", "hello\n"), .file("./d/.//b", "0123")]).write(to: path)
+        let tar = path.path(percentEncoded: false)
+        let result = try Self.run(#""$UNWRAP" list -j "$T" | grep -o '"path":"[^"]*"'; "$UNWRAP" cat "$T" -- d/a d/b; cd "$OUT" && "$UNWRAP" -q "$T" && cat d/a d/b; "$UNWRAP" test -q "$T"; echo $?"#,
+                                  tar, ["OUT": directory.url.path(percentEncoded: false)])
+        #expect(result.output == "\"path\":\"d\"\n\"path\":\"d/a\"\n\"path\":\"d/b\"\nhello\n0123hello\n01230\n", "\(result)")
+    }
+
     /// `extract -- SELECTORS`: exactly the selected entries (a folder with what's beneath it), as a full extraction
     /// writes them; a selector naming nothing fails the run after the rest is extracted.
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap and zip"), .timeLimit(.minutes(1)))

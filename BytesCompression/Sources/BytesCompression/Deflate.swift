@@ -1,4 +1,4 @@
-internal import Bytes
+package import Bytes
 
 /// The container a DEFLATE (RFC 1951) stream comes in.
 public enum DeflateFormat: Hashable, Sendable {
@@ -16,12 +16,12 @@ public enum DeflateFormat: Hashable, Sendable {
 // parallel). Reading a gzip header's optional fields stays in `InflateStream`, which reads them as they arrive.
 extension DeflateFormat {
     /// The checksum of no data: Adler-32's 1 for zlib, 0 otherwise.
-    var initialChecksum: UInt32 { self == .zlib ? 1 : 0 }
+    package var initialChecksum: UInt32 { self == .zlib ? 1 : 0 }
 
     /// The container's checksum of `bytes`, continuing `value`: Adler-32 for zlib, CRC-32 for gzip, `value`
     /// unchanged for raw DEFLATE.
     @inline(__always)
-    func checksum(_ bytes: RawSpan, continuing value: UInt32) -> UInt32 {
+    package func checksum(_ bytes: RawSpan, continuing value: UInt32) -> UInt32 {
         switch self {
         case .raw: value
         case .zlib: Adler32.checksum(bytes, continuing: value)
@@ -93,7 +93,7 @@ extension DeflateFormat {
     }
 
     /// The trailer's size: 0, 4 (zlib's Adler-32), or 8 (gzip's CRC-32 and length).
-    var trailerSize: Int {
+    package var trailerSize: Int {
         switch self {
         case .raw: 0
         case .zlib: 4
@@ -126,7 +126,7 @@ extension DeflateFormat {
     ///
     /// - Throws: ``BytesError/checksumMismatch`` for the wrong Adler-32 or CRC-32; ``BytesError/mismatch`` for the
     ///   wrong length (gzip's ISIZE: a size, not a check value) or the wrong number of bytes.
-    func checkTrailer(_ bytes: RawSpan, checksum: UInt32, length: UInt32) throws(BytesError) {
+    package func checkTrailer(_ bytes: RawSpan, checksum: UInt32, length: UInt32) throws(BytesError) {
         guard bytes.byteCount == trailerSize else { throw .mismatch }
         switch self {
         case .raw:

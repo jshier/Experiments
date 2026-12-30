@@ -368,6 +368,11 @@ extension Connection {
                 }
             }
         }
+        // (Not after a handshake that failed, or was given up: it may have taken no time at all.)
+        if let witness {
+            witness.judge()
+            self.witness = nil
+        }
         // The client's last message stays for the request to take along.
     }
 
@@ -478,7 +483,9 @@ extension Connection {
     private func sendSealedOnce() -> Int {
         let state = tls!
         if let proxyTLS { return sendThroughProxy(proxyTLS) }
-        return Self.send(state.outgoing, to: descriptor, sendFlags)
+        let count = Self.send(state.outgoing, to: descriptor, sendFlags)
+        if count > 0 { sentByteCount &+= count }
+        return count
     }
 
     static func send(_ buffer: borrowing ByteBuffer, to descriptor: Int32, _ flags: Int32 = 0) -> Int {

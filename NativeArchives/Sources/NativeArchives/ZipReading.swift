@@ -46,6 +46,8 @@ struct ZipReading: ArchiveReading {
         // The archive layer's Disk settings win over ZIP's own: its writers (NativeZip uses no more than the archive
         // has files), file system width, and `stopsOnFirstFailure` (on by default: the first failure is thrown).
         zipOptions.disk = options.disk
+        zipOptions.resources = options.resources
+        zipOptions.decoders = options.decoders
         zipOptions.restoresOwnership = options.restoresOwnership
         zipOptions.keepsSpecialBits = options.keepsSpecialBits
         if options.archiveUtility {
@@ -87,7 +89,7 @@ struct ZipReading: ArchiveReading {
     /// Every entry checked, each failure reported; a cancellation before the last is thrown.
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(ZipError) {
-            let failures = try await zip.verify(maxConcurrency: options.verificationWorkers, password: password)
+            let failures = try await zip.verify(maxConcurrency: options.verificationWorkers, password: password, resources: options.resources)
             return failures.map { ArchiveFailure(path: $0.entry.path, error: .zip($0.error)) }
         } catch {
             throw .zip(error)

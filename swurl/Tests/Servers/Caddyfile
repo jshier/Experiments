@@ -14,7 +14,8 @@
 	}
 }
 https://127.0.0.1:{$SWURL_HTTP3_PORT}, https://localhost:{$SWURL_HTTP3_PORT} {
-	bind 127.0.0.1
+	# (At ::1 as well: macOS keeps a record for good of every connected IPv6 UDP socket that was refused, and gets slower at all of them.)
+	bind 127.0.0.1 ::1
 	tls internal
 	reverse_proxy 127.0.0.1:{$SWURL_FIREWALK_PORT}
 }

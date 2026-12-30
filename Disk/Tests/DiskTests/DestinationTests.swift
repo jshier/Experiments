@@ -911,8 +911,13 @@ import Testing
         #expect(truncate(path.string, 10) == 0)
         #expect(Array(copy.buffer(0..<copy.count)) == bytes)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path) == ["file"])
-        let temporary = try FileManager.default.contentsOfDirectory(atPath: NSTemporaryDirectory())
-        #expect(!temporary.contains { $0.hasPrefix("Disk-mapped-") })
+        // (Other processes' copies have names there too, for the moment before they're unlinked: only what stays is left behind.)
+        var left = try FileManager.default.contentsOfDirectory(atPath: NSTemporaryDirectory()).filter { $0.hasPrefix("Disk-mapped-") }
+        for _ in 0..<10_000 where !left.isEmpty {
+            left.removeAll { !FileManager.default.fileExists(atPath: NSTemporaryDirectory() + $0) }
+            sched_yield()
+        }
+        #expect(left.isEmpty)
     }
 
     /// A range of a file maps from any offset (not just page boundaries); ranges past the end are refused.
@@ -929,6 +934,24 @@ import Testing
             #expect(mapped.bytes.withUnsafeBytes { Array($0) } == Array(bytes[range]), "\(range)")
         }
         #expect(throws: DiskError.endOfFile(file.path.string)) { _ = try file.map(range: 99_000..<100_001) }
+    }
+
+    /// A file cut short after it was opened isn't mapped as long as it was: pages past its end fault.
+    @Test func refusesToMapWhatWasCutOff() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let bytes = testBytes(100_000, seed: 9, compressible: false)
+        try Data(bytes).write(to: directory.path("file"))
+        let file = try InputFile(directory.filePath("file"))
+        defer { file.close() }
+        #expect(try MappedFile(readingAheadIn: file).count == 100_000)
+        #expect(truncate(file.path.string, 50_000) == 0)
+        #expect(throws: DiskError.endOfFile(file.path.string)) { _ = try MappedFile(readingAheadIn: file) }
+        #expect(throws: DiskError.endOfFile(file.path.string)) { _ = try file.map() }
+        #expect(throws: DiskError.endOfFile(file.path.string)) { _ = try file.map(range: 40_000..<50_001) }
+        // What's still there maps.
+        let mapped = try file.map(range: 40_000..<50_000)
+        #expect(Array(mapped.buffer(0..<mapped.count)) == Array(bytes[40_000..<50_000]))
     }
 
     /// The unsafe read fills memory the caller manages, as the span form does, and reports a short file.

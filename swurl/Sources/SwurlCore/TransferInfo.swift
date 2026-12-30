@@ -32,7 +32,7 @@ public struct TransferInfo: Sendable {
     public var downloaded = 0
     /// Body bytes sent.
     public var uploaded = 0
-    /// The body's size as announced, or -1.
+    /// The body's size as announced, or -1: for a request's answer that hasn't begun, too.
     public var expectedDownload = -1
     /// The body's size to send, or -1.
     public var expectedUpload = -1
@@ -46,8 +46,12 @@ public struct TransferInfo: Sendable {
     public var connectionCount = 0
     /// Which of the client's connections it was last on, from 0; -1 without one.
     public var connectionNumber = -1
+    /// Whether the last request went over one that was there already, or was made for another.
+    public var isConnectionReused = false
     /// Those of them whose TLS session is an earlier one's.
-    public var resumedSessionCount = 0
+    public private(set) var resumedSessionCount = 0
+    /// Whether the one that was made for the last request is among them.
+    public internal(set) var isSessionResumed = false
     /// The request's bytes the server took as early data; less than 0 if it left as many aside.
     public var earlyDataByteCount = 0
     /// Redirects followed.
@@ -84,4 +88,15 @@ public struct TransferInfo: Sendable {
     public var remotePort = 0, localPort = 0
 
     public init() {}
+
+    /// Before a request: nothing of its bodies has come or gone, and nobody has said how much will.
+    mutating func resetCounts() {
+        (downloaded, uploaded, expectedDownload, expectedUpload) = (0, 0, -1, -1)
+    }
+
+    /// The connection just made for it went on from an earlier one's TLS session.
+    mutating func didResumeSession() {
+        resumedSessionCount &+= 1
+        isSessionResumed = true
+    }
 }

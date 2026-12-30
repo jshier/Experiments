@@ -1,3 +1,4 @@
+import BytesSockets
 import BytesTestSupport
 import Darwin
 import Synchronization
@@ -36,6 +37,8 @@ final class ScriptedServer: Sendable {
         case close
         /// Ends the connection with a reset.
         case reset
+        /// From now on nothing comes from it any more, no acknowledgement either: as a network that's gone. (What it sends goes to an interface that's down.)
+        case goSilent
         /// Reads until the client goes.
         case waitForClose
         /// Lets every step waiting for the gate, in any connection of the same ``Gates``, go on.
@@ -142,6 +145,7 @@ final class ScriptedServer: Sendable {
                     var linger = Darwin.linger(l_onoff: 1, l_linger: 0)
                     setsockopt(descriptor, SOL_SOCKET, SO_LINGER, &linger, socklen_t(MemoryLayout<Darwin.linger>.size))
                     return
+                case .goSilent: SocketOptions.bind(descriptor, AF_INET, toInterface: if_nametoindex("gif0"))
                 case .waitForClose:
                     readToEnd()
                     return

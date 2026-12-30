@@ -2,6 +2,107 @@
 
 `./compare`; what's measured, by whom, and what the system does to it: `README.md`. CPU, instructions, and cycles are the client's, for one unit of work: a session, a trip, a stream, a KB, a datagram.
 
+## 2026-12-28, 23:45: all four ways, by our own client (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7.85 from what had just ended)
+
+`./compare --sockets --rounds 4 --clients '^ours'`, every other round in the opposite order. **Shared**: one socket for each server, connected. **By all**: one for all servers, not connected. 624 UDP records for 48 sockets before, 625 for 47 after. Everybody made as many sockets as its way says: 420, 1 or 2, 1, 1 in turn (for tasks handing on made 298 and 52 to Rust's server); 5 of 420 with 8 servers when shared; 1 of 1,001 when they stay open.
+Sessions, trips, or MB a second (the client's CPU for each, µs; of downloads for each KB).
+
+| Rust's server | waits: own | handed on | shared | by all | async: own | handed on | shared | by all |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| sessions in turn, full handshakes | 1,100 (235) | **1,155** (217) | 1,147 (221) | 1,067 (280) | 1,028 (325) | **1,048** (307) | 1,033 (347) | 909 (467) |
+| resumed | 1,140 (203) | **1,185** (194) | 1,181 (196) | 1,103 (248) | 1,068 (293) | **1,095** (270) | 1,089 (308) | 989 (397) |
+| 16 at a time | 2,047 (332) | **2,073** (306) | 2,032 (400) | 2,047 (461) | 2,035 (454) | **2,039** (429) | 2,023 (530) | 1,991 (619) |
+| with 8 servers | 1,096 (237) | **1,101** (237) | 1,088 (249) | 1,066 (278) | 1,023 (327) | **1,027** (328) | 1,014 (342) | 958 (430) |
+| 1,000 open | – | – | – | – | 1,715 (490) | 1,701 (494) | **1,733** (540) | 1,718 (644) |
+| 8 downloads, MB/s | 93 (10.3) | 88 (10.7) | 92 (18.7) | **97** (19.2) | 83 (13.4) | **85** (13.2) | **85** (13.5) | **85** (15.6) |
+| trips beside a download | 14,600 (44) | **15,473** (44) | 11,557 (94) | 8,402 (154) | 12,336 (83) | **12,349** (83) | 11,595 (91) | 8,637 (139) |
+
+| Go's server | waits: own | handed on | shared | by all | async: own | handed on | shared | by all |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| sessions in turn, full handshakes | **1,620** (222) | 1,465 (198) | 1,475 (202) | 1,336 (259) | 1,240 (305) | **1,305** (279) | 1,266 (308) | 1,178 (367) |
+| resumed | 1,508 (190) | 1,572 (166) | **1,629** (164) | 1,448 (218) | 1,340 (276) | **1,409** (249) | 1,377 (280) | 1,282 (329) |
+| 16 at a time | 4,006 (321) | **4,067** (286) | 3,934 (366) | 3,781 (439) | 3,749 (461) | **3,795** (414) | 3,657 (497) | 3,561 (582) |
+| with 8 servers | 1,328 (229) | **1,341** (228) | 1,311 (241) | 1,278 (264) | 1,197 (318) | **1,204** (317) | 1,176 (331) | 1,125 (376) |
+| 1,000 open | – | – | – | – | 5,740 (463) | **5,782** (454) | 5,584 (499) | 4,724 (587) |
+| 8 downloads, MB/s | 142 (4.7) | 143 (4.7) | 139 (8.4) | **146** (10.5) | 138 (7.5) | 138 (7.1) | 138 (7.7) | **145** (8.2) |
+| trips beside a download | 4,249 (136) | **4,670** (127) | 4,480 (235) | 3,627 (328) | **4,487** (219) | 4,429 (220) | 3,978 (248) | 3,870 (298) |
+
+- **A socket of its own stays the default.** Nothing is ahead of it by more than 5% but handing on or sharing for sessions in turn (up to 8%), and those let others link connections by their port. (1,620 to Go's server is one row against the other three, with more CPU than those: chance, as at 23:30.)
+- **Handed on**: the least CPU for short sessions, 4 to 13% less than own, one after the other to one server. It isn't slower anywhere.
+- **Shared, one for each server**: as good as handing on for blocking sessions in turn. For tasks it takes as much CPU as an own one, or 7% more, since one thread reads for all and wakes the reader. With several connections at once each datagram goes through that thread and a copy: 14 to 20% more CPU for blocking sessions 16 at a time (8 to 17% for tasks), and
+  **for threads twice as much for trips beside a download and 80% more for downloads**, as they had read by themselves (tasks: 1 to 13%, as somebody waited for them before, too).
+- **One for all servers**: 15 to 45% more CPU for each session than own, and up to 40% fewer trips beside a download. That's the system's work for sockets that aren't connected: it looks for the way with every send (400,000 instructions more for each session).
+- **What sharing saves is descriptors**, 1 instead of 1,001, and 4% of the memory (153 against 160 MB for 1,000 sessions). It isn't faster at 1,000 at once: 1% more, or 3% fewer.
+- So: `own` unless there's a reason; `handedOn` for many short connections one after another; `sharedPerServer` for hundreds of connections to one server where descriptors are few; `sharedByAll` for the same to many servers.
+
+The first trial of sharing had sessions that took exactly 1, 2, or 3 s: several threads in `sendmsg_x` with one socket at a time lose datagrams (`../LESSONS.md`, "One socket for many connections"). Sends take turns since.
+
+## 2026-12-28, 23:30: own, shared, or handed on (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2.5)
+
+`./compare --sockets --rounds 3`, every other round in the opposite order; 52 UDP records for 48 sockets before, 51 after. What the ways are: `README.md`. Everybody made as many sockets as its way says: ours that hands on 1 or 2 instead of 420 in turn, 32 to 78 of 880 with 16 at a time, 416 of 420 with 8 servers, 1,000 of 1,001 when they stay open.
+Sessions, trips, or MB a second; the better of a pair is bold where they're more than 3% apart.
+
+| Rust's server | ours (waits): own / handed on | ours (async) | quinn, one thread: own / shared | quinn, many threads | wtransport, one thread |
+|---|--:|--:|--:|--:|--:|
+| sessions in turn, full handshakes | 1,085 / **1,120** | 989 / 1,018 | 681 / **709** | 677 / **700** | 446 / **475** |
+| resumed | 1,116 / **1,161** | 1,032 / 1,052 | 701 / **736** | 695 / **731** | 473 / 484 |
+| 16 at a time | 2,054 / 2,044 | 2,030 / 2,028 | 1,166 / **1,276** | 1,740 / 1,788 | 678 / **730** |
+| with 8 servers | 1,080 / 1,076 | 994 / 999 | 681 / **719** | 675 / **699** | 460 / 473 |
+| 1,000 open | – | 1,696 / 1,690 | 1,128 / **1,222** | 1,599 / **1,660** | 650 / **686** |
+| 8 downloads, MB/s | **100** / 95 | 94 / 92 | 94 / **97** | 101 / **117** | **95** / 91 |
+| trips beside a download | 14,772 / 14,443 | 11,834 / 12,100 | 5,251 / **7,452** | **8,832** / 7,651 | 5,194 / **6,474** |
+
+| Go's server | ours (waits) | ours (async) | quinn, one thread | quinn, many threads | wtransport, one thread | webtransport-go |
+|---|--:|--:|--:|--:|--:|--:|
+| sessions in turn, full handshakes | **1,531** / 1,483 | 1,233 / **1,293** | 818 / **848** | 815 / **845** | 483 / 492 | 863 / **941** |
+| resumed | 1,448 / **1,546** | 1,317 / **1,383** | 867 / **917** | 868 / **899** | 505 / 516 | 933 / **1,019** |
+| 16 at a time | 4,022 / 3,952 | 3,835 / 3,858 | 1,165 / **1,300** | **3,971** / 2,032 | 729 / **774** | **2,994** / 2,767 |
+| with 8 servers | **1,534** / 1,322 | 1,159 / 1,194 | 822 / **856** | 819 / **851** | 478 / 489 | 847 / **920** |
+| 1,000 open | – | 5,549 / 5,669 | 1,175 / **1,347** | **3,804** / 1,841 | 679 / **728** | 3,530 / **3,763** |
+| 8 downloads, MB/s | 137 / 138 | 134 / 135 | 142 / 143 | 136 / **141** | 142 / **147** | 130 / 129 |
+| trips beside a download | 4,230 / 4,256 | 4,201 / 4,243 | 3,055 / **3,192** | **3,739** / 3,324 | 2,865 / **3,089** | **3,706** / 3,379 |
+
+- **Handing on**: up to 7% more sessions in turn, and 4 to 13% less CPU, to one server; nothing with 16 at a time or 8 servers (1,322 against 1,534 there is one row of four, with the same CPU and as many sockets made: chance).
+- **Sharing, to those on quinn and quic-go**: 2 to 9% more sessions in turn. On one thread also 8 to 15% more with many at a time, and up to 42% more trips beside a download. **On many threads one socket is a bottleneck** where the server isn't: half the sessions of an own one each, 16 at a time or 1,000 open.
+- **Memory is the same either way**: with 1,000 open ours takes 160 to 167 MB, webtransport-go 98 and 112, those on quinn 1,240 to 1,280. What sharing saves is descriptors: 1 instead of 1,001.
+- That's what sharing is worth to them: their own sockets aren't connected either, and quinn's come with an endpoint each. What it's worth to us only our own can show.
+
+## 2026-12-28, 22:50: everyone, right after a restart (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5.3)
+
+`./compare`, two rounds, the best told, versions as below. Before the restart the kernel had 69,800 records of closed UDP sockets, and after it as many as there were open ones. **So these replace the rates of everything below, which were that kernel's**: who has a socket that isn't connected gained most.
+What UDP does by itself: 48,606 trips and 241,255 datagrams a second to a connected socket, 43,319 and 158,332 to one that isn't (24,868 before).
+
+| Rate (CPU, µs) | ours (waits) | ours (async) | web-transport-quinn | wtransport | webtransport-go | Node | Chrome |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| **Rust's server**: sessions, full handshakes | **979** (262) | 822 (423) | 638 (1,059) | 450 (1,552) | – | 680 (874) | 81 (3,263) |
+| sessions, resumed | 947 (241) | **978** (307) | 700 (798) | 476 (1,376) | – | – | – |
+| datagram trips | **35,476** (9.0) | 28,639 (14.9) | 24,298 (21.6) | 23,217 (22.9) | – | 16,742 (41.7) | 11,480 (94.9) |
+| trips, a stream each | **24,830** (10.8) | 21,874 (17.5) | 20,714 (22.1) | 21,163 (22.1) | – | 7,606 (108) | 4,896 (218) |
+| trips on one stream | **34,902** (8.7) | 28,677 (14.6) | 23,740 (21.9) | 23,351 (21.5) | – | 16,298 (41.9) | 12,961 (83.7) |
+| 1 KB echoed, 100 streams at a time | **52,715** (8.9) | 40,736 (39.9) | 49,510 (16.9) | 48,610 (16.9) | – | 11,791 (93.4) | 10,761 (205) |
+| download, MB/s | **267** (1.5) | 245 (3.0) | **267** (3.3) | 245 (3.7) | – | 104 (10.4) | 187 (7.9) |
+| on 100 streams | **251** (1.7) | 218 (7.2) | 234 (3.7) | 227 (3.8) | – | 102 (10.6) | 189 (12.1) |
+| upload, MB/s | **392** (2.6) | 355 (3.1) | 204 (5.0) | 206 (4.9) | – | 71 (14.9) | 251 (6.4) |
+| on 100 streams | 361 (2.8) | **381** (2.9) | 179 (5.7) | 174 (5.8) | – | 70 (15.5) | 237 (6.9) |
+| datagrams received | **199,492** (2.2) | 184,872 (4.2) | 168,027 (5.4) | 181,131 (5.5) | – | 70,817 (16.5) | 136,704 (20.1) |
+| datagrams sent | **310,790** (3.1) | 284,489 (3.6) | 156,712 (6.2) | 150,471 (6.5) | – | 30,479 (25.9) | 25,834 (47.5) |
+| **Go's server**: sessions, full handshakes | **1,593** (228) | 1,198 (322) | 834 (878) | 490 (1,397) | 924 (924) | 943 (735) | 89 (3,122) |
+| sessions, resumed | **1,601** (171) | 1,369 (258) | 892 (838) | 513 (1,276) | 1,002 (888) | – | – |
+| datagram trips | **23,341** (12.6) | 19,626 (20.9) | 17,172 (28.4) | 16,446 (30.2) | 15,517 (53.9) | 12,219 (54.3) | 10,791 (94.6) |
+| trips, a stream each | **16,089** (17.8) | 14,471 (26.1) | 12,408 (43.0) | 12,464 (42.6) | 10,126 (97.5) | 6,906 (120) | 4,415 (263) |
+| trips on one stream | **25,441** (10.8) | 20,810 (18.5) | 18,195 (25.2) | 18,073 (25.4) | 18,509 (36.3) | 13,692 (47.5) | 11,536 (91.4) |
+| 1 KB echoed, 100 streams at a time | **87,908** (8.2) | 46,495 (34.6) | 77,711 (11.4) | 75,857 (11.5) | 59,147 (49.9) | 11,384 (97.1) | 10,116 (222) |
+| download, MB/s | **172** (2.8) | 170 (5.1) | 164 (5.9) | 159 (6.0) | 143 (17.8) | 99 (11.0) | 145 (12.2) |
+| on 100 streams | **178** (2.9) | 171 (10.6) | 161 (5.9) | 168 (11.8) | 142 (18.6) | 97 (11.2) | 146 (19.2) |
+| upload, MB/s | **260** (3.0) | 259 (3.8) | 165 (6.2) | 163 (6.3) | 119 (20.6) | 63 (16.9) | 207 (7.2) |
+| on 100 streams | **271** (3.1) | 251 (4.6) | 162 (6.3) | 165 (6.2) | 122 (20.4) | 61 (17.7) | 202 (8.2) |
+| datagrams received | **133,035** (3.9) | 129,479 (7.0) | 119,614 (7.8) | 123,203 (7.8) | 102,475 (25.1) | 68,340 (16.9) | 102,169 (21.4) |
+| datagrams sent | **182,744** (4.8) | 179,694 (5.2) | 111,026 (8.9) | 115,270 (8.6) | 85,169 (29.3) | 27,998 (29.2) | 23,960 (53.7) |
+
+- **One of our two clients is first in every row**, level with web-transport-quinn on one row (a download on one stream from Rust's server). The leads are small where the server or the kernel is what's waited for (downloads, 100 streams at once: up to 1.1 times), and 1.2 to 2 times in trips, sessions, uploads, and datagrams sent. The blocking one takes the least CPU in all.
+- **Behind**: the client for tasks with 100 streams at once (40,736 and 46,495 echoes a second against 49,510 and 77,711; 35 to 40 µs of CPU each against 11 to 17, webtransport-go's 50), and in downloads on 100 streams (twice quinn's CPU). Uploads on 100 streams take our clients 21 to 27 MB of memory against 5.
+- **"Ten to twenty times the rate for downloads, by the connected socket" was the old kernel**: it's 1.0 to 1.2 times.
+
 ## 2026-12-28, 22:00: sessions with full handshakes and with resumed ones, and a socket kept for the next (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 6)
 
 `./compare --rounds 3 setup setup-resumed`, 200 sessions in turn; of a library's two runtimes the faster. **Until today `setup` wasn't the same for all**: the clients in Rust and Go shook hands in full, and ours resumed, swurl's default, which the README said nobody did. So ours had less to do in every table below, before its socket was kept too.
@@ -19,7 +120,7 @@ Now there's a scenario for each, and every client counts its full handshakes: 22
 - **With resumed ones ours makes 3.1 times as many as the next, and 3.4 times with Go's server.** Between runs that moved a lot: 390 to 700 at Rust's server. Before a socket was kept it was at 119 to 122, and 125 to 156, resuming too: the gain is the socket's, not the resumption's, which gives nobody else more than a seventh.
 - **What's kept, and by whom:** the others have one socket for all of their connections, as QUIC allows; it isn't connected, which macOS sends from slowly ("What the system does to it" in `README.md`). Ours is connected, and was a new one each time. It goes to the next connection only where TLS sessions are resumed,
   since either lets a server tell that two connections are one client's.
-- **All rates are low on this evening**: a trip between sockets that aren't connected took 230 µs (4,250 to 4,660 a second), 100 when the README was written. The kernel had 69,800 records of UDP sockets that nobody had open (`sysctl net.inet.udp.pcbcount`; `netstat` showed 50). That the one is from the other is likely, but wasn't shown,
+- **All rates are low on this evening, and it was the kernel: see 22:50, above.** a trip between sockets that aren't connected took 230 µs (4,250 to 4,660 a second), 100 when the README was written. The kernel had 69,800 records of UDP sockets that nobody had open (`sysctl net.inet.udp.pcbcount`; `netstat` showed 50). That the one is from the other is likely, but wasn't shown,
   nor who left them: not these clients, nor the tests of Bytes, swurl, and swerf. On the 27th web-transport-quinn made 368 and 440, webtransport-go 619. To be measured again after a restart.
 
 ## 2026-12-28: with Rust 1.101 and current packages (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4.6)

@@ -9,7 +9,7 @@ extension TransferWorker {
         let block = plan.blockByteCount, uses64Bits = plan.uses64BitCounters, ticks = MachTicks()
         let capacity = max(min(Self.batchByteCount / block, 256), 4)
         // (All of its room from the start: a stream that comes fast enough fills any less, and whether one does is up to the scheduler.)
-        var batch = DatagramBatch(capacity: capacity, maximumCapacity: capacity, slotByteCount: block, receivesTimes: true)
+        var batch = DatagramBatch(capacity: capacity, maximumCapacity: capacity, slotByteCount: block, telling: .time)
         var statistics = streams.map { _ in DatagramStatistics() }
         var byteCounts = [Int](repeating: 0, count: streams.count)
         var restartCount: UInt32 = 0

@@ -98,6 +98,8 @@ struct MemoryStage: IndexedBlockStage, BlockReadingStage {
     var expected: [UInt8]?
     /// Where `verify` records each block it sees, in the order it sees them.
     var order: BlockOrder?
+    /// Hears of every byte that's read on (``willRead(from:to:)``), told in stretches of 10,000.
+    var told: (@Sendable (Range<Int>) -> Void)?
 
     init(bytes: [UInt8], blocks: [BlockJob], failingOffset: Int = -1, mapped: Bool = false, mask: UInt8? = nil, expected: [UInt8]? = nil) {
         let stored = mask.map { mask in bytes.map { $0 ^ mask } } ?? bytes
@@ -130,6 +132,13 @@ struct MemoryStage: IndexedBlockStage, BlockReadingStage {
         precondition(job.fileOffset >= 0 && job.fileOffset + job.storedSize <= bytes.count, "a block past the mapping")
         // Within the storage (checked above), which the stage keeps while the engine runs.
         return unsafe UnsafeRawBufferPointer(start: mapping.base + job.fileOffset, count: job.storedSize)
+    }
+
+    func willRead(from offset: Int, to end: Int) -> Int {
+        guard let told else { return end }
+        let next = min(end, offset + 10_000)
+        told(offset..<next)
+        return next
     }
 
     @unsafe

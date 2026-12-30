@@ -16,6 +16,9 @@ public enum DecodedOutput: Sendable, Hashable, CaseIterable {
 }
 
 public extension SystemResources {
+    /// What the cores do together, in cores of the fastest level: ``cores(matching:)``'s other way round.
+    var capacity: Double { coreLevels.reduce(0) { $0 + Double($1.count) * $1.speed } }
+
     /// Bytes a second one stream of large writes takes from a core where the disk keeps up (8.2–8.5 GB/s on an M3
     /// Ultra), in the same units as decoding rates: that machine's performance core.
     internal static let coreWriteRate = 8.5e9

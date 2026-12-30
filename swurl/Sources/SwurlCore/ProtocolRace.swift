@@ -55,14 +55,15 @@ package struct ProtocolRace {
     ///   - hasTCP: Whether there's TCP to turn to.
     ///   - happyEyeballsDelay: How long one address is tried alone. TCP waits half of it, as curl's does.
     ///   - time: Now.
+    ///   - isQUICDoubtful: Whether QUIC lately got no word from the server where TCP did (``BlockedDatagrams``): TCP waits for nothing then, and QUIC wins if it answers first.
     ///   - deadline: When it must be over; `.max` for never. Nothing holds TCP back for more than half of what's left: something must remain
     ///     for what comes after it.
-    package init(addressCount: Int, hasTCP: Bool, happyEyeballsDelay: UInt64, at time: UInt64, deadline: UInt64) {
+    package init(addressCount: Int, hasTCP: Bool, happyEyeballsDelay: UInt64, isQUICDoubtful: Bool = false, at time: UInt64, deadline: UInt64) {
         self.deadline = deadline
         let wanted = hasTCP ? happyEyeballsDelay / 2 : happyEyeballsDelay
         delay = deadline == .max ? wanted : min(wanted, (max(deadline, time) &- time) / 2)
         plain = hasTCP ? .waiting : .none
-        plainStart = time.addingReportingOverflow(delay).overflow ? .max : time &+ delay
+        plainStart = isQUICDoubtful ? time : time.addingReportingOverflow(delay).overflow ? .max : time &+ delay
         waitingCount = addressCount
         nextStart = time
         lastStart = time

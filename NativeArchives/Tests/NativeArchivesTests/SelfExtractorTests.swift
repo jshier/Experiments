@@ -68,6 +68,51 @@ import Testing
         }
     }
 
+    /// A ZIP after anything is one, whatever the file's name, and only a whole one whose directory and first entry are where its end record says.
+    @Test func zipAfterOtherBytes() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let zip = try Self.zip(in: directory.url)
+        let script = Array("#!/usr/bin/env python3\n".utf8), shell = Array("#!/bin/sh\nexec java -jar \"$0\" \"$@\"\n".utf8)
+        let elf = [0x7F] + Array("ELF".utf8) + [UInt8](repeating: 0x37, count: 5_000), machO: [UInt8] = [0xCF, 0xFA, 0xED, 0xFE] + [UInt8](repeating: 0, count: 9_000)
+        func format(_ name: String, _ bytes: [UInt8]) throws -> (ArchiveFormat?, FilePath) {
+            let url = directory.url.appending(path: name), path = FilePath(url.path(percentEncoded: false))
+            try Data(bytes).write(to: url)
+            return try (ArchiveFormat(detecting: path), path)
+        }
+        // Offsets that count the bytes before the archive, as Python's zipapp writes them, and offsets that don't.
+        let end = zip.count - 22, start = Int(zip[end + 16]) | Int(zip[end + 17]) << 8
+        var counted = zip
+        for (place, value) in [(end + 16, start + script.count), (start + 42, script.count)] { counted.replaceSubrange(place..<(place + 2), with: little(value, 2)) }
+        var commented = zip
+        commented.replaceSubrange((zip.count - 2)..., with: little(5, 2) + Array("hello".utf8))
+        let archives: [(String, [UInt8])] = [
+            ("z.pyz", script + counted), ("y.pyz", script + zip), ("app.jar", shell + zip), ("app", shell + zip), ("tool", elf + zip), ("tool.run", machO + zip), ("a.sfx", script + zip),
+            ("notes.txt", Array("Some text.\n".utf8) + commented), ("setup.scr", Self.windowsProgram(overlay: zip)),
+        ]
+        for (name, bytes) in archives {
+            let (found, path) = try format(name, bytes)
+            #expect(found == .zip, "\(name)")
+            let archive = try Archive.open(path)
+            defer { archive.close() }
+            #expect(try await archive.catalog().map(\.path.description) == ["one.txt"], "\(name)")
+            #expect(try await archive.verify().isEmpty, "\(name)")
+        }
+        // Not one: nothing in it, text about one, one inside other data, one cut or without its beginning, an empty one, an end record alone.
+        let empty = Array("PK\u{5}\u{6}".utf8) + [UInt8](repeating: 0, count: 18)
+        var elsewhere = zip
+        elsewhere[end + 16] &+= 1
+        let others: [(String, [UInt8])] = [
+            ("a.txt", Array("A ZIP ends with PK\u{5}\u{6} and 18 bytes, as a text says.".utf8)), ("b.bin", script + zip + [0]), ("c.bin", script + zip.dropLast()), ("d.bin", script + zip.dropFirst(4)),
+            ("e.txt", script + empty), ("f.txt", script), ("g", elf), ("h", machO + empty), ("i.py", Array("x".utf8)), ("j.txt", []), ("k.bin", script + elsewhere),
+            ("l.bin", script + zip[start...]),
+        ]
+        for (name, bytes) in others { #expect(try format(name, bytes).0 == nil, "\(name)") }
+        // What a file is by its own bytes or name stays what it is.
+        #expect(try format("m.gz", [0x1F, 0x8B, 8, 0, 0, 0] + zip).0 == .compressedFile)
+        #expect(try format("n.tar", script + zip).0 == .tar)
+    }
+
     @Test func rarAndZip() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

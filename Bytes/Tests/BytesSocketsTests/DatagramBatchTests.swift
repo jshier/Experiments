@@ -34,6 +34,61 @@ struct DatagramBatchTests {
         }
     }
 
+    /// One socket that's connected to nobody, and several others: each datagram gets to whom it's for, and says who sent it.
+    @Test(arguments: [true, false], [true, false]) func names(isV6: Bool, usesBatches: Bool) throws {
+        func made() throws -> (descriptor: Int32, address: SocketAddress) {
+            let descriptor = try #require(Descriptors.openSocket(isV6 ? AF_INET6 : AF_INET, SOCK_DGRAM))
+            #expect(SocketAddress.loopback(v6: isV6, port: 0).bind(descriptor))
+            return (descriptor, .loopback(v6: isV6, port: UInt16(SocketAddress.described(descriptor, peer: false).port)))
+        }
+        func wait(_ descriptor: Int32) {
+            var entry = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            #expect(poll(&entry, 1, 10000) == 1)
+        }
+        let hub = try made(), others = try (0..<3).map { _ in try made() }
+        defer { for each in others + [hub] { close(each.descriptor) } }
+        var outgoing = DatagramBatch(capacity: 3, maximumCapacity: 6, slotByteCount: 100, usesBatches: usesBatches)
+        var incoming = DatagramBatch(capacity: 3, maximumCapacity: 6, slotByteCount: 100, telling: .source, usesBatches: usesBatches)
+        for round in 0..<3 as Range<UInt8> {
+            for (index, other) in others.enumerated() {
+                for datagram in 0..<3 as Range<UInt8> { Self.write([round, UInt8(index), datagram], to: &outgoing) }
+                #expect(outgoing.send(to: hub.descriptor, at: other.address) == 0 && outgoing.isEmpty)
+                // Back from there, to an address that's named just once.
+                var heard = 0
+                while heard < 3 {
+                    wait(other.descriptor)
+                    let count = incoming.receive(from: other.descriptor)
+                    #expect(count > 0)
+                    incoming.takeAllNamed { datagram, source in
+                        let isHubs = hub.address.isNamed(source), isOwn = other.address.isNamed(source)
+                        let isOtherFamilys = SocketAddress.loopback(v6: !isV6, port: hub.address.port).isNamed(source)
+                        #expect([UInt8](copying: datagram) == [round, UInt8(index), UInt8(heard)] && isHubs && !isOwn && !isOtherFamilys)
+                        heard += 1
+                    }
+                }
+                Self.write([UInt8(index)], to: &outgoing)
+                #expect(outgoing.send(to: other.descriptor, at: hub.address) == 0)
+            }
+            var seen: Set<Int> = []
+            while seen.count < others.count {
+                wait(hub.descriptor)
+                #expect(incoming.receive(from: hub.descriptor) > 0)
+                incoming.takeAllNamed { datagram, source in
+                    var senders: [Int] = []
+                    for index in others.indices where others[index].address.isNamed(source) { senders.append(index) }
+                    #expect(senders == [Int(datagram.byte(at: 0))])
+                    seen.insert(Int(datagram.byte(at: 0)))
+                }
+            }
+        }
+        // Without a name, a socket that isn't connected sends nothing, though it did a moment ago.
+        Self.write([1], to: &outgoing)
+        Self.write([2], to: &outgoing)
+        #expect(outgoing.send(to: hub.descriptor) == EDESTADDRREQ && outgoing.count == 2)
+        let isNobodys = hub.address.isNamed(RawSpan())
+        #expect(!isNobodys)
+    }
+
     private static func write(_ datagram: [UInt8], to batch: inout DatagramBatch) {
         let isWritten = batch.append { room in
             room.copyBytes(from: datagram.span.bytes, toByteOffset: 0)
@@ -87,7 +142,7 @@ struct DatagramBatchTests {
             #expect(isWritten)
         }
         #expect(outgoing.send(to: sockets.sender) == 0)
-        var incoming = DatagramBatch(capacity: 2, maximumCapacity: 8, slotByteCount: 100, receivesTimes: true), last = start, next: UInt8 = 0
+        var incoming = DatagramBatch(capacity: 2, maximumCapacity: 8, slotByteCount: 100, telling: .time), last = start, next: UInt8 = 0
         while next < 20, sockets.waitForMore(), incoming.receive(from: sockets.receiver) > 0 {
             incoming.takeAll { datagram, arrival in
                 let time = ticks.nanoseconds(arrival)
@@ -104,7 +159,7 @@ struct DatagramBatchTests {
     @Test(arguments: [true, false]) func `no arrival times`(usesBatches: Bool) {
         let with = Sockets(), without = Sockets()
         #expect(DatagramBatch.enableArrivalTimes(with.receiver))
-        var incoming = DatagramBatch(capacity: 4, maximumCapacity: 4, slotByteCount: 100, receivesTimes: true, usesBatches: usesBatches)
+        var incoming = DatagramBatch(capacity: 4, maximumCapacity: 4, slotByteCount: 100, telling: .time, usesBatches: usesBatches)
         for (sockets, hasTimes) in [(with, usesBatches), (without, false), (with, usesBatches)] {
             var outgoing = DatagramBatch(capacity: 3, maximumCapacity: 3, slotByteCount: 100), seen = 0
             for size in [1, 50, 100] { Self.write(SampleBytes.random(size, seed: UInt64(size)), to: &outgoing) }
@@ -168,7 +223,7 @@ struct DatagramBatchTests {
         #expect(DatagramBatch.enableArrivalTimes(sockets.receiver))
         var spares = SpareBuffers(), sent = 0, received: [[UInt8]] = []
         var outgoing = DatagramBatch(capacity: 2, maximumCapacity: 8, slotByteCount: 1452, usesBatches: usesBatches)
-        var incoming = DatagramBatch(capacity: 2, maximumCapacity: 8, slotByteCount: 1452, receivesTimes: true, usesBatches: usesBatches)
+        var incoming = DatagramBatch(capacity: 2, maximumCapacity: 8, slotByteCount: 1452, telling: .time, usesBatches: usesBatches)
         let areGiven = outgoing.giveMemory(to: &spares) && incoming.giveMemory(to: &spares)
         #expect(areGiven && !outgoing.hasMemory && !incoming.hasMemory && spares.count == 2)
         while sent < datagrams.count {

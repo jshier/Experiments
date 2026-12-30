@@ -379,14 +379,17 @@ struct ArchiverTests {
         #expect(await expander.waitForStart(of: Self.zip))
         #expect(await expander.waitForStart(of: Self.xip))
 
-        // Each expansion's cancel trigger is invoked: no action is sent on the rows' behalf.
+        // Each expansion's cancel trigger is invoked: no action is sent on the rows' behalf. They end one at a time, in the order released.
+        expander.holdCancelled()
         await store.send(.quitRequested) {
             $0.expansions[0].isCancelling = true
             $0.expansions[1].isCancelling = true
         }
+        expander.releaseCancelled(UUID(1))
         await store.receive(\.expansions, timeout: .seconds(5)) {
             $0.expansions.removeFirst()
         }
+        expander.releaseCancelled(UUID(2))
         await store.receive(\.expansions, timeout: .seconds(5)) {
             $0.expansions = []
         }
@@ -1215,7 +1218,8 @@ final class ScriptedExpander: ArchiveExpander {
             return outcome
         }
         // The stream ends when the task is cancelled: clean up, as the live expander does.
-        await script.until { !$0.holdsCancelled || $0.released[id] != nil }
+        // (In a task of its own: in a cancelled one `until` returns at once, and nothing would be held.)
+        await Task { await script.until { !$0.holdsCancelled || $0.released[id] != nil } }.value
         return script.update {
             $0.cancelled.append(archive)
             return $0.released[id] ?? .cancelled

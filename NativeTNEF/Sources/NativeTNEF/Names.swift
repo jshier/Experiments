@@ -62,26 +62,8 @@ enum Names {
     }
 
     private static func appendUTF16(_ raw: RawSpan, to utf8: inout [UInt8]) {
-        var offset = 0
-        while offset + 2 <= raw.byteCount {
-            var value = UInt32(raw.le16(at: offset))
-            offset += 2
-            if value == 0 { break }
-            if value & 0xF800 == 0xD800 {
-                let low = offset + 2 <= raw.byteCount ? UInt32(raw.le16(at: offset)) : 0
-                if value < 0xDC00, low & 0xFC00 == 0xDC00 {
-                    value = 0x10000 + (value - 0xD800) << 10 + (low - 0xDC00)
-                    offset += 2
-                } else {
-                    value = 0xFFFD
-                }
-            }
-            append(Unicode.Scalar(value) ?? "\u{FFFD}", to: &utf8)
-        }
-    }
-
-    private static func append(_ scalar: Unicode.Scalar, to utf8: inout [UInt8]) {
-        UTF8.encode(scalar) { utf8.append($0) }
+        let end = UTF16Text.firstIndex(of: 0, in: raw, .littleEndian).map { $0 * 2 } ?? raw.byteCount
+        UTF16Text.appendUTF8(of: raw.extracting(0..<end), .littleEndian, to: &utf8)
     }
 
     /// Appends an 8-bit string in a Windows code page. Returns `false` where it can't be read as that, and was read as 1252.

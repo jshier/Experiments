@@ -472,9 +472,8 @@ struct TarWalker: ~Copyable {
             }
             entryBytes.append(copying: header.name)
         }
-        var (pathOffset, pathCount) = Self.normalized(entryBytes, 0, entryBytes.count)
         let isDirectoryName = entryBytes.last == 0x2F
-        if isDirectoryName, pathCount > 0, entryBytes[pathOffset + pathCount - 1] == 0x2F { pathCount -= 1 }
+        let (pathOffset, pathCount) = Self.normalized(&entryBytes, 0, entryBytes.count)
         // The link target, after the path.
         let linkOffset = entryBytes.count
         if let link = pending.linkPath {
@@ -483,6 +482,8 @@ struct TarWalker: ~Copyable {
             entryBytes.append(copying: header.linkName)
         }
         let linkCount = entryBytes.count - linkOffset
+        // A hard link's is a path too. (Here, where nothing else holds the bytes: later, changing them would copy them.)
+        let hardLinkTarget = type == "1" ? Self.normalized(&entryBytes, linkOffset, linkCount) : (offset: linkOffset, count: 0)
 
         let entryType: AAEntryType = switch type {
         // A v7 directory: a regular file's type with a name ending in `/` (as bsdtar reads it).
@@ -535,8 +536,7 @@ struct TarWalker: ~Copyable {
         entry.creationTime = pending.creationTime
         switch entryType {
         case .regularFile where type == "1":
-            let (offset, count) = Self.normalized(entryBytes, linkOffset, linkCount)
-            entry.hardLinkTarget = AAHeaderRange(offset: offset, count: count)
+            entry.hardLinkTarget = AAHeaderRange(offset: hardLinkTarget.offset, count: hardLinkTarget.count)
         case .regularFile:
             entry.data = AAHeaderRange(offset: 0, count: size)
             entry.blobByteCount = size
@@ -593,9 +593,10 @@ struct TarWalker: ~Copyable {
     /// The sink has an entry that hasn't ended: its body's end ends it.
     var entryOpen = false
 
-    /// `bytes[offset..<offset + count]` without leading `/` and `./` (bsdtar strips them, saying so; Disk refuses `..`):
-    /// its new offset and count.
-    static func normalized(_ bytes: [UInt8], _ offset: Int, _ count: Int) -> (offset: Int, count: Int) {
+    /// `bytes[offset..<offset + count]` without leading `/` (bsdtar strips them, saying so) and without empty and `.`
+    /// components (`tar cf x.tar dir/.` writes `dir/./a`), a trailing `/` with them: its new offset and count. Disk refuses `..`.
+    /// (The leading ones, which many archives have in every name, are only passed over.)
+    static func normalized(_ bytes: inout [UInt8], _ offset: Int, _ count: Int) -> (offset: Int, count: Int) {
         var offset = offset, count = count
         while count > 0 {
             if bytes[offset] == 0x2F {
@@ -608,8 +609,8 @@ struct TarWalker: ~Copyable {
                 break
             }
         }
-        if count == 1, bytes[offset] == 0x2E { count = 0 }
-        return (offset, count)
+        if count > 0, bytes[offset + count - 1] == 0x2F { count -= 1 }
+        return (offset, EntryPath.dropEmptyComponents(of: &bytes, in: offset..<(offset + count)) - offset)
     }
 
     /// Whether `path` is an AppleDouble entry's (its last component starts with `._`); if so, the path it belongs to (that

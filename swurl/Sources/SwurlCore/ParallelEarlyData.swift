@@ -52,6 +52,7 @@ extension ParallelClient {
         // (Everything may have been given up.)
         guard !connection.isLost else { return }
         guard isOwned, job.earlyFailure == nil else {
+            if job.earlyFailure != nil { socket.socketKeeper = nil }
             close(connection)
             if isOwned, let failure = job.earlyFailure {
                 transfer.retryDeadline = socket.setupDeadline
@@ -61,6 +62,7 @@ extension ParallelClient {
         }
         transfer.connection = connection
         transfer.reader.expectations.dropsTooEarly = job.isEarlyDataAccepted
+        if let silence = limits.silence { didConnect(to: socket.route, true, silence) }
         watchReading(connection, true)
         if socket.isMultiplexed { sendSoon(connection) } else { didSend(transfer) }
         // The answer may have come with the handshake's end, and then nothing in the socket tells of it.

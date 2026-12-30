@@ -22,6 +22,21 @@ To update this file: run every set (`mise run compare` and `mise run compare xco
 add a dated section on top with `summary.md`'s two tables (old against new; new against the others, in the README's
 form). Times are means; at the loads these run under, compare rows within one run, not across runs.
 
+## 2026-12-29: Xcode's archives on the M1 Max (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 at the start)
+
+`Scripts/compare-cli xcode`: the installed 1.5.0 against this tree's release build (also 1.5.0 (12); TCA26 `da4df76`, the other dependencies already at their newest). Three runs each, one of Apple's tools; mean ± σ in seconds, 10 GB written a run, archives in the page cache. Output: `~/Scratch/unwrap-compare.noindex/2026-12-29-2144`.
+
+| Archive | 1.5.0 | Now | Time | Instructions | Cycles | CPU s | Peak MB | Apple's tool |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Xcode 27.3 beta 2 `.xip` (2.08 GB) | 27.24 ± 0.28 | 26.32 ± 0.36 | −3% | 1,415 → 1,342 G (−5%) | 509 → 504 G | 173 → 172 | 707 → 704 | `xip --expand` 68.8 (2.6×), 1,188 MB |
+| Xcode 27.3 beta 2 `.aea` (2.17 GB) | 20.15 ± 0.07 | 18.25 ± 0.31 | **−9%** | 1,027 → 952 G (−7%) | 374 → 382 G | 127 → 130 | 2,652 → 2,654 | `aa extract` 46.8 (2.6×), 474 MB |
+| Xcode 27.3 RC `.aea` (2.17 GB) | 20.25 ± 0.50 | 18.48 ± 0.29 | **−9%** | 1,028 → 954 G (−7%) | 373 → 381 G | 126 → 130 | 2,648 → 2,648 | `aa extract` 46.9 (2.5×), 474 MB |
+
+- The same Xcode as `.aea` takes 31% less time than as `.xip` (1.5.0: 26%).
+- The `.aea`s take less time but 2% more cycles and 3% more CPU time: more of the work overlaps, it isn't cheaper. Which change did it wasn't measured apart.
+- **An `.aea` needs 2.65 GB at its peak**, 5.6 times what `aa` does, and as before. This Mac has 64 GB; the budget follows the machine's memory.
+- Not comparable with the sections below: those are an M3 Ultra's (24P+8E), where the RC's `.xip` took 10.99 s and its `.aea` 8.55 s.
+
 ## 2026-12-22, night: 1.5.0, against 1.4.0 and every other tool
 
 `~/Scratch/unwrap-compare.noindex/2026-12-22-1.5.0`. Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3–7, archives in the page cache.

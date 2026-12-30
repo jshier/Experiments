@@ -38,7 +38,7 @@ extension QUICClientConnection {
     /// The server doesn't take it, and hasn't read any: nothing more goes out until there are 1-RTT keys, and then all of it from the start.
     mutating func refuseEarlyData() {
         isEarly = false
-        finalEarlyByteCount = Int(sent)
+        finalEarlyByteCount = UInt32(clamping: sent)
         spaces[2].dropSendKeys()
         recovery.bytesInFlight &-= spaces[2].forgetSent()
         (sent, sendLimit, blockedLimit) = (0, 0, .max)
@@ -56,7 +56,7 @@ extension QUICClientConnection {
         guard !remembered.isEmpty else { return }
         if tls.isEarlyDataAccepted {
             guard peerParameters.keepsLimits(of: remembered.value) else { throw .protocolError(.protocolViolation) }
-            finalEarlyByteCount = Int(sent)
+            finalEarlyByteCount = UInt32(clamping: sent)
             isEarlyDataAccepted = true
         }
         remembered.release()

@@ -55,13 +55,17 @@ enum MessageTables {
     /// (streams that are flushed often have small ones, with any amount of input behind them), or if it's the first, there's
     /// input for a large one. Such a table is even with a plain one at about 2 KB of input and 8 KB of output (RESULTS.md, 2026-12-28).
     ///
+    /// Little room says that the block is small only where the stream ends with it. A caller that decodes in steps has little
+    /// at the end of each, where a block begins as often as not (zlib's of 32,767 literals just before every 32 KB), and
+    /// would get the plain table for all of the next: so with input for a large one behind a large one, room doesn't count.
+    ///
     /// - Parameters:
     ///   - input: The bytes of input left.
     ///   - room: The bytes of output room left.
     ///   - last: The bytes the stream's last block had, `Int.max` for the first.
     @inline(__always)
     static func isWorthPairs(input: Int, room: Int, last: Int) -> Bool {
-        min(room, last) >= 8192 && input >= (last == .max ? 2048 : 256)
+        last >= 8192 && (room >= 8192 ? input >= (last == .max ? 2048 : 256) : last != .max && input >= 2048)
     }
 
     /// The code length of `literal`, from a table with entries for two symbols.

@@ -69,6 +69,43 @@ struct SocketReadinessTests {
 
     @Test func `what isn't a descriptor`() { #expect(SocketReadiness(10_000) == nil && errno == EBADF) }
 
+    /// One without a descriptor hears what it's told, and has times and calls like any other.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `told by others`() async throws {
+        var (calls, onCall) = Self.calls()
+        let readiness = try #require(SocketReadiness(onCall: onCall)), others = try (0..<3).map { _ in try #require(SocketReadiness { _ in }) }
+        #expect(await readiness.waitUntilReadable(until: Self.past) == .timedOut)
+        // To a task that waits, or before it does; once for however much came.
+        async let outcome = readiness.waitUntilReadable()
+        readiness.tell()
+        #expect(await outcome == .ready)
+        for _ in 0..<2 { readiness.tell() }
+        #expect(await readiness.waitUntilReadable() == .ready)
+        #expect(await readiness.waitUntilReadable(until: Self.past) == .timedOut)
+        // By a call, if that's asked for: one for each time it is. What's been told since the last look says so at once.
+        #expect(readiness.watchReading())
+        readiness.tell()
+        #expect(await calls.next() == .time)
+        #expect(!readiness.watchReading() && readiness.watchReading())
+        readiness.tell()
+        #expect(await calls.next() == .time)
+        // There's no telling when there's room to send: a moment later.
+        readiness.watchWriting()
+        #expect(await calls.next() == .time)
+        // Its place is another's after its end, who hears nothing of the former's.
+        for other in others { other.end() }
+        readiness.end()
+        readiness.tell()
+        var (laterCalls, onLaterCall) = Self.calls()
+        let later = try #require(SocketReadiness(onCall: onLaterCall))
+        readiness.tell()
+        #expect(await readiness.waitUntilReadable() == .ready)
+        #expect(await later.waitUntilReadable(until: Self.past) == .timedOut)
+        #expect(later.watchReading())
+        later.tell()
+        #expect(await laterCalls.next() == .time)
+        later.end()
+    }
+
     /// The other side says no more: reading never waits again, but sending does.
     @Test(.ownThreads(timeLimit: .seconds(30))) func `half closed`() async throws {
         let pair = try Pair(), readiness = try #require(SocketReadiness(pair.own))

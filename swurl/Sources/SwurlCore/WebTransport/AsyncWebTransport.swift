@@ -55,6 +55,8 @@ public final class AsyncWebTransport: Sendable {
 
     /// Whether its TLS session is an earlier connection's.
     public var isResumed: Bool { core.withLock { $0.client.isResumed } }
+    /// Whether its socket is a new one, was handed on by an earlier connection, or is shared.
+    public var socketUse: DatagramSocketUse { core.withLock { $0.client.socketUse } }
 
     /// The most bytes a datagram may have now: it follows what the path carries.
     public var maximumDatagramByteCount: Int { core.withLock { $0.client.maximumDatagramByteCount } }
@@ -498,9 +500,15 @@ private final class Core: @unchecked Sendable {
     private var isOver = false
 
     init(_ client: consuming WebTransportClient) throws(WebTransportFailure) {
-        let holder = CoreHolder()
-        guard let readiness = SocketReadiness(client.transport.descriptor, onCall: { _ in holder.core?.turnIfFree() }) else {
+        let holder = CoreHolder(), onCall: @Sendable (SocketReadiness.Call) -> Void = { _ in holder.core?.turnIfFree() }, line = client.transport.line
+        // (Of a socket that others have, too, its line says when something came.)
+        guard let readiness = line == nil ? SocketReadiness(client.transport.descriptor, onCall: onCall) : SocketReadiness(onCall: onCall) else {
             throw .transfer(.unwatchable(errno))
+        }
+        guard line?.wait(telling: { readiness.tell() }) ?? true else {
+            let error = errno
+            readiness.end()
+            throw .transfer(.unwatchable(error))
         }
         self.readiness = readiness
         isDraining = client.isDraining

@@ -44,6 +44,8 @@ final class ConnectionMaker: @unchecked Sendable {
         /// What ends its making, where that's to be possible; and whether nobody waits for it any more.
         var abort: HandshakeAbort?, isUnwanted = false
         var isEarlyDataAccepted = false, earlyFailure: Client.ExchangeFailure?
+        /// Whether its owner is none of the client's, and only says how it's to be made.
+        var isForNobody = false
         /// Transfers that wait for it, hoping to share it.
         var waiting: [ParallelTransfer] = []
 

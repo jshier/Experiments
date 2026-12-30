@@ -1,5 +1,5 @@
 import Benchmark
-import BytesAsync
+import BytesBenchmarkCores
 import BytesTestSupport
 import Disk
 import Foundation
@@ -94,17 +94,19 @@ enum PackageFixtures {
 
 func packageBenchmarks() {
     let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal]
-    let cores = CountedCores.eightAndTwo.resources
-    for (format, count) in PackageFixtures.Format.allCases.flatMap({ format in [1_000, 10_000].map { (format, $0) } }) {
+    let rows = PackageFixtures.Format.allCases.flatMap { format in
+        [1_000, 10_000].flatMap { count in [MeasuredCores.one, .eightAndTwo].map { (format, count, $0) } }
+    }
+    for (format, count, cores) in rows {
         Benchmark(
             // No spaces: these rows have malloc thresholds (package-benchmark#373).
-            "Package-\(format.rawValue)-\(count)files",
+            "Package-\(format.rawValue)-\(count)files\(cores.suffix)",
             configuration: .init(
                 metrics: metrics,
                 warmupIterations: 1,
                 maxDuration: .seconds(3),
                 maxIterations: 3,
-                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: 13)])],
                 setup: {
                     _ = try PackageFixtures.file(format, files: count)
                     Fixtures.removeOutput()
@@ -113,7 +115,7 @@ func packageBenchmarks() {
             )
         ) { (benchmark: Benchmark) async throws in
             let path = try PackageFixtures.file(format, files: count)
-            let options = AEAExtractionOptions(resources: cores)
+            let options = AEAExtractionOptions(resources: cores.resources)
             let package = format == .deb ? try DebianPackage(path: path) : nil
             let archive = package == nil ? try StreamArchive(path: path) : nil
             defer {

@@ -318,11 +318,11 @@ enum RAR5Key {
     /// cut in half loses its first half).
     static func passwordBytes(_ password: String) -> [UInt8] {
         var units = RAR3Key.passwordUnits(password)
-        // Transcoded straight into room for the longest result (3 bytes a unit), so nothing reallocates and no `String`
+        // Converted straight into room for the longest result (3 bytes a unit), so nothing reallocates and no `String`
         // copy is made; a lone surrogate becomes U+FFFD, as `String(decoding:as:)` makes it. The units cleared after.
         var bytes: [UInt8] = []
         bytes.reserveCapacity(units.count * 3)
-        _ = transcode(units.makeIterator(), from: UTF16.self, to: UTF8.self, stoppingOnError: false) { bytes.append($0) }
+        UTF16Text.appendUTF8(of: units.span.bytes, .native, to: &bytes)
         secureZero(&units)
         return bytes
     }

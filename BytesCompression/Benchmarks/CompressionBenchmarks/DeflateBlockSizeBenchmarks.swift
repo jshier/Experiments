@@ -49,6 +49,47 @@ private func decodeMessage(_ decoder: inout DeflateMessageDecoder, _ input: [UIn
     }
 }
 
+/// 4 MB as a photo's filtered rows are, mostly small differences, which make blocks of nothing but literals: decoded as BytesImage does, in steps of `room`
+/// bytes behind the last 32 KB. Steps end anywhere in a block, and the table for its rest is to be as good as if they didn't.
+private final class SteppedFixture {
+    static let original: [UInt8] = {
+        var generator = SplitMix64(seed: 5)
+        return (0..<(4 << 20)).map { _ in
+            let bits = generator.next()
+            let size = UInt8(truncatingIfNeeded: min(bits & 0xFF, (bits >> 8) & 0xFF, (bits >> 16) & 0xFF) >> 2)
+            return bits >> 63 == 0 ? size : 0 &- size
+        }
+    }()
+
+    let compressed = Zlib.compress(original, windowBits: -15, level: 6)
+    var decoder = DeflateDecoder(format: .raw)
+    var buffer: [UInt8]
+
+    init(room: Int) { buffer = [UInt8](repeating: 0, count: 32768 + room) }
+
+    /// The checksum of what's decoded, or without `isChecked` its size.
+    func decode(isChecked: Bool = false) -> Int { Self.decode(compressed, with: &decoder, through: &buffer, isChecked: isChecked) }
+
+    private static func decode(_ compressed: [UInt8], with decoder: inout DeflateDecoder, through buffer: inout [UInt8], isChecked: Bool) -> Int {
+        decoder.reset()
+        var (consumed, history, produced) = (0, 0, 0)
+        var crc = CRC32()
+        while true {
+            let progress = buffer.withUnsafeMutableBytes { bytes in
+                var room = MutableRawSpan(_unsafeBytes: bytes)
+                return try! decoder.decompress(compressed.span.bytes.extracting(droppingFirst: consumed), into: &room, historyCount: history)
+            }
+            if isChecked { crc.update(buffer.span.bytes.extracting(history..<(history + progress.produced))) }
+            consumed += progress.consumed
+            produced += progress.produced
+            let end = history + progress.produced
+            guard progress.status == .needsOutput else { return isChecked ? Int(crc.value) : produced }
+            history = 32768
+            buffer.withUnsafeMutableBytes { $0.baseAddress!.copyMemory(from: $0.baseAddress! + end - 32768, byteCount: 32768) }
+        }
+    }
+}
+
 func registerDeflateBlockSizeBenchmarks() {
     func add(_ name: String, configuration: Benchmark.Configuration, _ make: @escaping @Sendable () -> (original: [UInt8], compressed: [UInt8])) {
         let fixture = Lazy {
@@ -70,6 +111,21 @@ func registerDeflateBlockSizeBenchmarks() {
         }
         register("Inflate \(name): libdeflate", configuration: configuration, fixture, check: { $0.decodedAll($1) }) { f in
             libdeflate.value.decompress(f.compressed, into: &f.output)
+        }
+    }
+    for room in [64 << 10, 192 << 10] {
+        let fixture = Lazy { SteppedFixture(room: room) }
+        let configuration = Benchmark.Configuration(
+            metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], warmupIterations: 1, maxDuration: .milliseconds(500), maxIterations: 30,
+            thresholds: [.instructions: .init(relative: [.p90: 0.5]), .mallocCountTotal: .init(absolute: [.p90: 0])]
+        )
+        Benchmark("Counts:Inflate_literals_in_steps_of_\(room >> 10)_KB", configuration: configuration) { benchmark in
+            let fixture = fixture.value
+            for _ in benchmark.scaledIterations {
+                blackHole(fixture.decode())
+            }
+        } setup: {
+            precondition(fixture.value.decode(isChecked: true) == Int(CRC32.checksum(SteppedFixture.original.span.bytes)))
         }
     }
     for size in [256, 1 << 10, 4 << 10, 16 << 10] {

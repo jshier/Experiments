@@ -141,6 +141,85 @@ import Testing
         #expect(harness.log.contains("1 reset frame FLOW_CONTROL_ERROR") && harness.log.contains("3 end") && harness.log.last == "7 end")
     }
 
+    /// `count` pieces of a response come and are read, one each `time` nanoseconds.
+    private static func read(_ harness: inout ClientHarness, _ stream: HTTP2StreamID, _ byteCount: Int, count: Int, every time: UInt64, now: inout UInt64) {
+        for _ in 0..<count {
+            now += time
+            harness.receive(Server.data(stream.rawValue, String(repeating: "a", count: byteCount)))
+            harness.connection.didConsume(byteCount, on: stream, now: now)
+            harness.flush()
+        }
+    }
+
+    private static func following() -> ClientHarness {
+        var options = HTTP2ClientOptions()
+        (options.opensWindowsOnArrival, options.windowsFollowPath, options.streamWindowSize) = (false, true, 1_000_000)
+        return ClientHarness(options: options)
+    }
+
+    /// A long response has all of its window until its rate stands still, and then what a round trip brings and half as much again, which the SETTINGS measured. The next one has all of
+    /// its window at first, whatever was found out.
+    @Test func windowFollowsThePath() throws {
+        var harness = Self.following(), now: UInt64 = 1_000_000_000
+        #expect(harness.connection.wantsTime == true)
+        harness.connection.measureRoundTrip(now: now)
+        #expect(harness.connection.wantsTime == false)
+        let first = try harness.request()
+        harness.flush()
+        #expect(try harness.sentFrames().first!.contains("4=1000000"))
+        now += 100_000_000
+        harness.receive(Server.preface + Server.headers([":status": "200"]))
+        #expect(harness.connection.wantsTime == true)
+        harness.connection.measureRoundTrip(now: now)
+        harness.sent.removeAll()
+        // 20,000 bytes in 10 ms are 200,000 in a round trip. It's measured from an eighth of the window on (140,000), and known 400 ms later (940,000): until then half a window is told of
+        // as it always is.
+        Self.read(&harness, first, 10_000, count: 94, every: 5_000_000, now: &now)
+        #expect(try ClientHarness.frames(harness.sent) == ["PING false 1", "WINDOW_UPDATE 1 500000"])
+        harness.sent.removeAll()
+        // 300,000 are its target: it's told of 75,000 more once no more than 225,000 are outstanding.
+        Self.read(&harness, first, 10_000, count: 50, every: 5_000_000, now: &now)
+        let updates = try ClientHarness.frames(harness.sent)
+        #expect(updates.allSatisfy { $0 == "WINDOW_UPDATE 1 80000" } && (2...3).contains(updates.count), "\(updates)")
+        let second = try harness.request()
+        harness.receive(Server.headers(3, [":status": "200"]))
+        harness.sendsReplies = false
+        // (No byte more than its window, and all of that.)
+        for _ in 0..<100 { harness.receive(Server.data(3, String(repeating: "a", count: 10_000))) }
+        harness.endData()
+        #expect(harness.log.last == "3 data 1000000 bytes")
+        harness.receive(Server.data(3, "a"))
+        #expect(harness.log.last == "3 reset frame FLOW_CONTROL_ERROR" && harness.connection.failure == nil && second.rawValue == 3)
+    }
+
+    /// Without a time, or an answer to go by, a window is told of in halves; a PING that comes back sooner than the SETTINGS did counts, and an answer nobody asked for doesn't.
+    @Test func roundTripsAreMeasured() throws {
+        var harness = Self.following(), now: UInt64 = 1_000_000_000
+        harness.connection.measureRoundTrip(now: now)
+        let stream = try harness.request()
+        harness.receive(Server.settings + Server.headers([":status": "200"]))
+        harness.sent.removeAll()
+        Self.read(&harness, stream, 10_000, count: 200, every: 5_000_000, now: &now)
+        #expect(try ClientHarness.frames(harness.sent).filter { !$0.hasPrefix("SETTINGS") } == [String](repeating: "WINDOW_UPDATE 1 500000", count: 4))
+        // The SETTINGS' answer took a second. Then a PING goes out, whose answer takes 100 ms.
+        harness.receive(Server.settingsAcknowledgment)
+        harness.connection.measureRoundTrip(now: now)
+        harness.sent.removeAll()
+        Self.read(&harness, stream, 10_000, count: 20, every: 5_000_000, now: &now)
+        #expect(try ClientHarness.frames(harness.sent) == ["PING false 1"])
+        #expect(harness.connection.wantsTime == true)
+        harness.connection.measureRoundTrip(now: now)
+        now += 100_000_000
+        harness.receive(frame(6, flags: 1, [0, 0, 0, 0, 0, 0, 0, 1]))
+        #expect(harness.connection.wantsTime == true)
+        harness.connection.measureRoundTrip(now: now)
+        harness.receive(frame(6, flags: 1, [0, 0, 0, 0, 0, 0, 0, 1]))
+        #expect(harness.connection.wantsTime == false && harness.connection.failure == nil)
+        harness.sent.removeAll()
+        Self.read(&harness, stream, 10_000, count: 200, every: 5_000_000, now: &now)
+        #expect(try ClientHarness.frames(harness.sent).last == "WINDOW_UPDATE 1 80000")
+    }
+
     /// What's read of an ordinary response isn't the caller's to count.
     @Test func otherStreamsOpenAsBefore() throws {
         var harness = ClientHarness()

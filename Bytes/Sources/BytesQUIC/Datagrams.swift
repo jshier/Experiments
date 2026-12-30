@@ -20,7 +20,7 @@ public extension QUICClientConnection {
     /// and is too large is dropped, and counted. It's never more than fits the buffer last given to ``nextDatagram(into:now:)``.
     var maximumDatagramPayload: Int? {
         guard state == .established, peerParameters.maximumDatagramFrameSize > 0 else { return nil }
-        let count = maximumDatagramPayload(in: min(pathSize.current, bufferByteCount))
+        let count = maximumDatagramPayload(in: min(pathSize.current, Int(bufferByteCount)))
         return count >= 0 ? count : nil
     }
 

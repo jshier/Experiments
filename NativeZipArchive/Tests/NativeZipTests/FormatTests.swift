@@ -5,6 +5,9 @@ import DiskTestSupport
 import Foundation
 import NativeZip
 import Testing
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
 
 // Archives from other tools (TestData/nativezip-formats, made by Fixtures/formats/make-fixtures.sh through
 // `Tools/test-data fetch`): every compression method and encryption scheme NativeZip reads, prepended data,
@@ -105,6 +108,36 @@ private let largeFixtures = [
         let wrong = try await archive.verify(password: "wrong!")
         #expect(wrong.count == 1)
     }
+
+    #if canImport(CommonCrypto)
+    /// Every key size's check, with a verifier derived by CommonCrypto, and one with each of its bits wrong.
+    @Test(arguments: [128, 192, 256]) func checksPasswordsOfEveryKeySize(bits: Int) throws {
+        var bytes = try [UInt8](Data(contentsOf: TestData.file(set: "nativezip-formats", name: "bsdtar-aes256.zip")))
+        let header = try Int(fixture("bsdtar-aes256.zip").entries[0].localHeaderOffset)
+        // The key's size in both headers' extra field (0x9901: its size, a version, `AE`, then that).
+        for index in 0..<(bytes.count - 8) where bytes[index..<(index + 4)].elementsEqual([0x01, 0x99, 7, 0]) { bytes[index + 8] = UInt8(bits / 64 - 1) }
+        let salt = header + 30 + Int(bytes[header + 26]) + Int(bytes[header + 28]), verifier = salt + bits / 16
+        var derived = [UInt8](repeating: 0, count: bits / 4 + 2)
+        let saltBytes = Array(bytes[salt..<verifier])
+        #expect(CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), "secret", 6, saltBytes, saltBytes.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), 1000, &derived, derived.count) == 0)
+        bytes.replaceSubrange(verifier..<(verifier + 2), with: derived.suffix(2))
+        let directory = try TemporaryDirectory(prefix: "NativeZipTests")
+        defer { directory.remove() }
+        let url = directory.url.appending(path: "keys.zip")
+        for flipped in [nil] + (0..<16).map(Optional.some) {
+            var archived = bytes
+            if let flipped { archived[verifier + flipped / 8] ^= 1 << (flipped % 8) }
+            try Data(archived).write(to: url)
+            let archive = try ZipArchive(url: url)
+            guard case .aes(bits, _)? = archive.entries[0].encryption else {
+                Issue.record("not AES-\(bits)")
+                return
+            }
+            #expect(archive.passwordMatches("secret", for: archive.entries[0]) == (flipped == nil), "\(flipped ?? -1)")
+            #expect(!archive.passwordMatches("secrets", for: archive.entries[0]))
+        }
+    }
+    #endif
 
     @Test func detectsTamperedAESData() async throws {
         var bytes = try [UInt8](Data(contentsOf: TestData.file(set: "nativezip-formats", name: "bsdtar-aes256.zip")))

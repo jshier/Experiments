@@ -56,6 +56,15 @@ func check(_ isRight: Bool, _ what: String) {
     exit(2)
 }
 
+extension AsyncWebSocket {
+    // (In a function within the program itself the compiler warns, wrongly, that nothing is awaited at the end.)
+    func trip(_ message: [UInt8], _ times: Int = 1) async throws {
+        async let sent: Void = { for _ in 0..<times { try await send(message.span.bytes, as: .binary) } }()
+        for _ in 0..<times { try await check(receive() != nil, "the server closed a connection") }
+        try await sent
+    }
+}
+
 let webSocketOptions = {
     var options = WebSocketClientOptions()
     options.context = ConnectionContext()
@@ -273,18 +282,13 @@ case "blocking", "blocking-tls":
     show("after 1 MB")
 
 case "tasks", "tasks-tls":
-    func trip(_ socket: AsyncWebSocket, _ message: [UInt8], _ times: Int = 1) async throws {
-        async let sending: Void = { for _ in 0..<times { try await socket.send(message.span.bytes, as: .binary) } }()
-        for _ in 0..<times { try await check(socket.receive() != nil, "the server closed a connection") }
-        try await sending
-    }
     let first = try await AsyncWebSocket.connect(to: url, webSocketOptions)
-    try await trip(first, small)
+    try await first.trip(small)
     baseline = footprint()
     let held = heldByteCount()
     var all: [AsyncWebSocket] = []
     for _ in 0..<count { try await all.append(AsyncWebSocket.connect(to: url, webSocketOptions)) }
-    for socket in all { try await trip(socket, small) }
+    for socket in all { try await socket.trip(small) }
     show("idle")
     func showHeld(_ state: String) async throws {
         // (Five seconds of silence, and one for the thread that looks.)
@@ -293,8 +297,8 @@ case "tasks", "tasks-tls":
     }
     try await showHeld("held at rest")
     // (Not the footprint: it depends on how many have rested while the others were still at it.)
-    for socket in all { try await trip(socket, burst.message, burst.count) }
-    for socket in all { try await trip(socket, small) }
+    for socket in all { try await socket.trip(burst.message, burst.count) }
+    for socket in all { try await socket.trip(small) }
     try await showHeld("held after 1 MB")
 
 case "webtransport":

@@ -383,14 +383,10 @@ public struct X509NameAttribute: ~Escapable {
             }
             return String(scalars)
         case .bmpString:
-            var reader = BigEndianBytesReader(value)
-            guard value.byteCount % 2 == 0, let units = try? reader.read(UInt16.self, count: value.byteCount / 2) else { return nil }
-            var scalars = String.UnicodeScalarView()
-            for result in UTF16.decode(units) {
-                guard let scalar = result else { return nil }
-                scalars.append(scalar)
-            }
-            return String(scalars)
+            var utf8: [UInt8] = []
+            // Whole units, and no surrogate without its other half.
+            guard value.byteCount % 2 == 0, UTF16Text.appendUTF8(of: value, .bigEndian, to: &utf8) == 0 else { return nil }
+            return String(decoding: utf8, as: UTF8.self)
         case .universalString:
             var reader = BigEndianBytesReader(value)
             guard value.byteCount % 4 == 0, let codes = try? reader.read(UInt32.self, count: value.byteCount / 4) else { return nil }
@@ -403,23 +399,6 @@ public struct X509NameAttribute: ~Escapable {
         default:
             return nil
         }
-    }
-}
-
-extension UTF16 {
-    /// Decodes UTF-16 code units into scalars, nil for each error.
-    static func decode(_ units: [UInt16]) -> [Unicode.Scalar?] {
-        var decoder = UTF16()
-        var iterator = units.makeIterator()
-        var result: [Unicode.Scalar?] = []
-        loop: while true {
-            switch decoder.decode(&iterator) {
-            case let .scalarValue(scalar): result.append(scalar)
-            case .emptyInput: break loop
-            case .error: result.append(nil); break loop
-            }
-        }
-        return result
     }
 }
 

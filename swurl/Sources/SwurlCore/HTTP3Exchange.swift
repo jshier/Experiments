@@ -378,19 +378,22 @@ extension Client {
             _ address: SocketAddress, _ route: Route, _ configuration: TLSClientConfiguration, _ options: TransferOptions, _ context: ConnectionContext, takesKeptSocket: Bool = false
         ) {
             let keeper = context.socketKeeper(for: route, to: address, options.connection), kept = takesKeptSocket ? keeper?.take() : nil
+            // (Without a place on one, it gets a socket of its own.)
+            let line = context.line(for: route, to: address, options.connection)
             keptRoundTrip = kept?.roundTrip
             func open() -> Int32? { QUICSession.open(address, from: route.localEnd, options.connection) }
-            guard let descriptor = kept?.descriptor ?? open() ?? (context.makesRoom(after: errno) ? open() : nil) else { return nil }
-            // (Its end closes the socket.)
-            let connection = Connection(descriptor: descriptor, isNonblocking: true, route: route)
+            guard let descriptor = line?.socket.descriptor ?? kept?.descriptor ?? open() ?? (context.makesRoom(after: errno) ? open() : nil) else { return nil }
+            // (Its end closes the socket, or leaves it.)
+            let connection = Connection(descriptor: descriptor, isNonblocking: true, route: route, line: line)
             connection.socketKeeper = keeper
+            if kept != nil { connection.socketUse = .handedOn } else if line != nil { connection.socketUse = options.connection.datagramSockets }
             self.connection = connection
             var configuration = configuration
             connection.prepareToResume(&configuration, options.tls, context)
             connection.sessionKeeper?.origin = SessionOrigin(address)
             webTransport = options.webTransport
             session = QUICSession(descriptor: descriptor, isLoopback: address.isLoopback, configuration, options.webTransport?.quic ?? Self.quicConfiguration(options),
-                                  keeping: connection.sessionKeeper)
+                                  keeping: connection.sessionKeeper, on: line)
         }
 
         /// With ``ParallelLimits/bodyWindow``, that for each stream. The connection's is given again only once half of it is consumed: with every other stream held
@@ -398,13 +401,17 @@ extension Client {
         private static func quicConfiguration(_ options: TransferOptions) -> QUICConfiguration {
             var configuration = QUICConfiguration()
             guard options.bodyWindow > 0 else { return configuration }
-            configuration.streamReceiveWindow = options.bodyWindow
+            (configuration.streamReceiveWindow, configuration.windowsFollowPath) = (options.bodyWindow, true)
             configuration.connectionReceiveWindow = 2 * (ParallelConnection.maximumStreamCount + 1) * options.bodyWindow
             return configuration
         }
 
         /// A server that has answered is told that it's not wanted.
-        deinit { if connection != nil, session.quic.hasReceivedPacket { session.finish() } }
+        deinit {
+            guard let connection else { return }
+            connection.hasGoneSilent = session.hasGoneSilent
+            if session.quic.hasReceivedPacket { session.finish() }
+        }
 
         /// The connection with HTTP/3 on it, once the handshake is complete.
         func win() throws(HTTP3ConnectFailure) -> Connection {
@@ -414,6 +421,25 @@ extension Client {
             connection.http3 = state
             self.connection = nil
             return connection
+        }
+    }
+
+    /// Attempts that TCP was faster than, kept until TLS is up over it, two round trips later. Nothing is waited for: whether datagrams come through at all is seen by then, and a server that
+    /// was only slower isn't taken for one that's never heard (``BlockedDatagrams``). (Nothing had come from any when TCP won.)
+    final class QUICWitness {
+        private let attempts: [QUICAttempt], isDoubtful: Bool, route: Route, blocked: BlockedDatagrams
+
+        init(_ attempts: [QUICAttempt], isDoubtful: Bool, _ route: Route, _ blocked: BlockedDatagrams) {
+            (self.attempts, self.isDoubtful, self.route, self.blocked) = (attempts, isDoubtful, route, blocked)
+        }
+
+        func judge() {
+            // (How the attempt itself does no longer matters.)
+            for attempt in attempts { _ = try? attempt.session.step(until: .none, waits: false) }
+            if attempts.contains(where: { $0.session.firstHeard != nil }) { blocked.remove(route) } else if !isDoubtful {
+                // (Remembered already, that isn't put off: one day QUIC is to have its start again.)
+                blocked.add(route)
+            }
         }
     }
 
@@ -433,9 +459,13 @@ extension Client {
         let configuration: TLSClientConfiguration
         do { configuration = try quicConfiguration(for: route, options) } catch { throw .transfer(error) }
         var waiting = ConnectionRace.interleaved(addresses)[...]
+        // (Whom TCP doesn't stand by has nothing to turn to, and learns nothing.)
+        let isDoubtful = plain != nil && context.blockedDatagrams.contains(route)
         var race = ProtocolRace(addressCount: waiting.count, hasTCP: plain != nil, happyEyeballsDelay: options.connection.happyEyeballsDelay?.wholeNanoseconds ?? .max,
-                                at: now(), deadline: deadline.time)
+                                isQUICDoubtful: isDoubtful, at: now(), deadline: deadline.time)
         var attempts: [QUICAttempt] = [], tcp = ConnectionRace(to: addresses, options: options.connection)
+        /// Whether a server has said anything over QUIC.
+        var hasHeard = false
         var isConnecting = false, last = HTTP3ConnectFailure.system(ECONNREFUSED)
         /// The address that was tried on a kept socket.
         var keptAddress: SocketAddress?
@@ -472,7 +502,9 @@ extension Client {
                 continue
             case .useTCP:
                 guard let plain else { preconditionFailure("TCP won without having been asked") }
-                return tcp.takeConnection(for: plain, deadline: deadline)
+                let connection = tcp.takeConnection(for: plain, deadline: deadline)
+                if hasHeard { context.blockedDatagrams.remove(route) } else { connection.witness = QUICWitness(attempts, isDoubtful: isDoubtful, route, context.blockedDatagrams) }
+                return connection
             case .giveUp: throw plainFailure ?? last
             case let .wait(until): wake = until
             }
@@ -481,12 +513,16 @@ extension Client {
             var hasNews = false
             for index in attempts.indices.reversed() {
                 do {
-                    if try advance(attempts[index].session, route, options) { return try attempts[index].win() }
+                    if try advance(attempts[index].session, route, options) {
+                        if isDoubtful { context.blockedDatagrams.remove(route) }
+                        return try attempts[index].win()
+                    }
                 } catch {
                     // A server that's there and isn't trusted isn't a reason to ask another.
                     if case .untrusted = error { throw error }
                     last = error
                     let attempt = attempts.remove(at: index)
+                    if attempt.session.firstHeard != nil { hasHeard = true }
                     if attempt.keptRoundTrip != nil, attempt.session.firstHeard == nil, case .system = error { race.didFailKeptSocket(at: now()) } else {
                         if attempt.keptRoundTrip != nil { race.didHearKeptSocket() }
                         race.didFailQUIC(at: now())
@@ -494,7 +530,10 @@ extension Client {
                     hasNews = true
                 }
             }
-            if let heard = attempts.compactMap(\.session.firstHeard).min() { race.didHear(at: heard) }
+            if let heard = attempts.compactMap(\.session.firstHeard).min() {
+                race.didHear(at: heard)
+                hasHeard = true
+            }
             if attempts.contains(where: { $0.keptRoundTrip != nil && $0.session.firstHeard != nil }) { race.didHearKeptSocket() }
             // (Nothing new is started while a server answers.)
             let isAnswering = race.isAnswering(at: time)
@@ -516,17 +555,22 @@ extension Client {
             }
             guard !hasNews else { continue }
 
-            var entries = attempts.map { pollfd(fd: $0.session.descriptor, events: $0.session.pollEvents, revents: 0) }
+            var entries: [pollfd] = [], limit = Swift.min(wake, deadline.time)
+            for attempt in attempts {
+                // (Something has come since it was looked at, if there's nothing to wait for.)
+                if let own = attempt.session.beginWaiting() { entries += [own.0, own.1] } else { limit = 0 }
+                limit = Swift.min(limit, attempt.session.isQuiet ? Swift.min(attempt.session.wakeTime, attempt.session.waitLimit) : 0)
+            }
+            let ownCount = entries.count
             entries += tcp.attempts.map { pollfd(fd: $0, events: Int16(POLLOUT), revents: 0) }
             // (The race knows its own.)
             if let abort { entries.append(abort.pollEntry) }
-            var limit = Swift.min(wake, deadline.time)
-            for attempt in attempts { limit = Swift.min(limit, attempt.session.isQuiet ? attempt.session.wakeTime : 0) }
             if isConnecting, !isAnswering { limit = Swift.min(limit, tcp.wakeTime) }
             // Unsafe: `poll` reads and writes the entries. Safe: it's given their count.
-            let ready = entries.withUnsafeMutableBufferPointer { unsafe poll($0.baseAddress, nfds_t($0.count), Deadline(time: limit).pollTimeout) }
-            if ready < 0, errno != EINTR { throw .system(errno) }
-            if ready > 0 { tcp.take(entries.dropFirst(attempts.count)) }
+            let ready = entries.withUnsafeMutableBufferPointer { unsafe poll($0.baseAddress, nfds_t($0.count), Deadline(time: limit).pollTimeout) }, error = errno
+            for attempt in attempts { attempt.session.endWaiting() }
+            if ready < 0, error != EINTR { throw .system(error) }
+            if ready > 0 { tcp.take(entries.dropFirst(ownCount)) }
         }
     }
 

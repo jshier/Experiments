@@ -202,13 +202,27 @@ public struct UTCDateTime: Hashable, Comparable, Sendable, CustomStringConvertib
         (a.year, a.month, a.day, a.hour, a.minute, a.second) < (b.year, b.month, b.day, b.hour, b.minute, b.second)
     }
 
-    /// ISO 8601, `2026-11-19T08:05:09Z` (years before 0 with a minus sign, at least four digits).
-    public var description: String {
-        func padded(_ value: Int, _ width: Int) -> String {
-            let digits = String(value.magnitude)
-            return String(repeating: "0", count: max(0, width - digits.count)) + digits
+    /// ISO 8601, `2026-11-19T08:05:09Z` (years before 0 with a minus sign, always four digits).
+    public var description: String { withText { String(copying: $0) } }
+
+    /// Gives `body` the time as ``description`` has it, without a string.
+    ///
+    /// - Parameter body: What reads the text, which is made on the stack for the call.
+    /// - Returns: What `body` returns.
+    public func withText<Result>(_ body: (UTF8Span) -> Result) -> Result {
+        // Two digits, the first one in the low byte.
+        func digits(_ value: Int) -> UInt64 {
+            let value = UInt64(truncatingIfNeeded: value), tens = (value &* 103) &>> 10
+            return 0x3030 | tens | (value &- tens &* 10) &<< 8
         }
-        let sign = year < 0 ? "-" : ""
-        return "\(sign)\(padded(year, 4))-\(padded(month, 2))-\(padded(day, 2))T\(padded(hour, 2)):\(padded(minute, 2)):\(padded(second, 2))Z"
+        // `YYYY-MM-`, `DDTHH:MM`, `:SSZ`, and before them the sign: the text starts there or after it.
+        let year = Int(year.magnitude), century = year / 100
+        let date = digits(century) | digits(year &- century &* 100) &<< 16 | digits(month) &<< 40 | 0x2D00_002D_0000_0000
+        let time = digits(day) | digits(hour) &<< 24 | digits(minute) &<< 48 | 0x0000_3A00_0054_0000
+        let end = UInt64(0x5A00_003A) | digits(second) &<< 8
+        let words: InlineArray<4, UInt64> = [(0x2D &<< 56).littleEndian, date.littleEndian, time.littleEndian, end.littleEndian]
+        let start = self.year < 0 ? 7 : 8
+        // Unsafe: UTF-8 taken as valid. Safe: it's ASCII, all of it.
+        return unsafe body(UTF8Span(unchecked: Span<UInt8>(viewing: words.span.bytes.extracting(start..<28)), isKnownASCII: true))
     }
 }

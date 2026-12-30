@@ -2,7 +2,139 @@
 
 `mise run compare` makes the first tables, `mise run libraries` the second, and `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2026-12-29: windows that follow the path (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; other builds beside it, load 10 to 180)
+
+A body's window is all of `bodyBufferSize` (1 MB), as it was. Once a long body's rate stands still, its server is told of less than was consumed, until 1.5 times what the path holds is outstanding, 256 KB at least (`ReceiveWindow`, Bytes). A small answer beside a download then waits a third as long on the poor path,
+and bodies that fit the window take as long as before. Several downloads at once still queue the sum of what each may send. nginx's own `http3_stream_buffer_size` of 64 KB hides the matter, and costs HTTP/3 most of its rate: 6 to 7 Mbit/s on the far path, where 1 MB has 41.
+
+A small answer beside a large body on one connection, median, and the body's Mbit/s; far's and near's a run of 40, poor's eight seeds of 15, with ranges over the runs. "Windows that grow" began at 256 KB, and were dropped for what they did to short bodies:
+
+| Path | Protocol | Whole window | Windows that grow | Now |
+|---|---|--:|--:|--:|
+| poor (20 Mbit/s, 70 ms, 1% lost) | HTTP/2 | 584–599 ms, 12.4 | 182–188 ms, 11.4 | **172–198 ms, 11.3** |
+| | HTTP/3 | 397–546 ms, 9.6 | 149–163 ms, 9.6 | **153–174 ms, 9.7** |
+| far (50 Mbit/s, 70 ms) | HTTP/2 | 169 ms, 49.7 | 83–86 ms, 46.9 | **84–91 ms, 49.7** |
+| | HTTP/3 | 87 ms, 40 | 81–82 ms, 45 | **79–82 ms, 49** (two of seven runs 34 and 39) |
+| near (100 Mbit/s, 20 ms) | HTTP/2 | 84 ms, 99.5 | 25 ms, 97.6 | **25 ms, 99.1** (80 beside a build) |
+| | HTTP/3 | 43 ms, 99.3 | 26 ms, 98.5 | **24 ms, 95.1** (77 beside a build) |
+
+Bodies of 1 MB and 300 KB in turn on a warm connection, median of 20 (`./choices --scenario megabyte --scenario third`):
+
+| Path | Protocol | 1 MB: whole window | Now | 300 KB: whole window | Now |
+|---|---|--:|--:|--:|--:|
+| far | HTTP/2 | 239 ms | 239 | 120 ms | 120 |
+| | HTTP/3 | 332 ms | 334–363 | 146 ms | 146–149 |
+| fast (200 Mbit/s, 70 ms) | HTTP/2 | 113 ms | 113 | 83 ms | 83 |
+| | HTTP/3 | 163 ms | 164–165 | 83 ms | 83 |
+
+(Another harness had 289 to 360 ms for 1 MB over HTTP/2 with windows that grow, where the whole one took 72 to 104: 70 ms there and back, no limit to the rate.)
+
+The first 10 MB of a download, nothing beside it, medians of three runs of 3:
+
+| | Whole window | Now |
+|---|--:|--:|
+| far, HTTP/2 | 47.2 Mbit/s | 47.6 |
+| far, HTTP/3 | 29.1 | 30.3 |
+| fast, HTTP/2 | 60.3 | 74.0 |
+| fast, HTTP/3 | 54.8 | 69.8 |
+| loopback, HTTP/2, instructions a request | 43,070 K | 39,455 K |
+| loopback, HTTP/3 | 59,812 K | 59,141 K |
+
+(All but the poor path was measured before the last change, that of the quiet body below, which touches nothing that isn't quiet for that long. The programs count what still comes after the 10 MB, too: less of it with less outstanding. Runs differ by 10 to 20% on far and fast.)
+
+1.5 × rather than 2 × was chosen with the windows that grew (poor, 16 seeds, two interleaved rounds each): 190 and 189 ms against 202 and 201 over HTTP/2, 142 and 145 against 170 and 167 over HTTP/3, the bodies' rates the same within 4%.
+
+A body that stays open and quiet (events) mustn't have the next one keep its target. Beginning anew after eight quiet round trips cost the poor path's HTTP/3 20 ms (177–226 against 157–174): what waits behind lost packets is quiet for as long. It's two seconds.
+
+The command keeps its full windows: it has one body, mostly, and nobody waits beside it. WebTransport and WebSockets keep theirs too, from the same reasoning, not measured.
+
+## 2026-12-29: `AsyncClient` for an app and its one backend (`Writeups/AsyncClient-One-Backend-Plan-2026-12-29.md`)
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `./choices` against `./servers`' nginx, 2 KB of JSON a request, on a quiet machine: here (loopback), near (20 ms there and back, 100 Mbit/s, by a relay), far (70 ms, 50 Mbit/s), and poor (70 ms, 20 Mbit/s, 1 of 100 packets lost). Medians, ms.
+
+| | HTTP/1.1, 2 connections | 8 connections | HTTP/2 | HTTP/3, `.own` | `.handedOn` | `.sharedPerServer` | `.sharedByAll` |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| here, one after the other | 0.068 | 0.067 | 0.073 | 0.081 | 0.081 | 0.085 | 0.129 |
+| CPU each, µs | 27 | 25 | 31 | 32 | 31 | 37 | 68 |
+| here, 100 at a time, each | 0.041 | 0.028 | 0.023 | 0.019 | 0.020 | 0.020 | 0.021 |
+| CPU each, µs | 27 | 26 | 16 | 15 | 15 | 16 | 20 |
+| near, 20 at once, connected | 207 | 63 | 24 | 24 | 24 | 24 | 25 |
+| near, new client, first answer | 62 | 62 | 63 | 43 | 44 | 43 | 43 |
+| near, new client, 20 at once | 246 | 105 | 102 | 85 | 85 | 85 | 85 |
+| near, beside a download | 71 | 71 | 84 | 44 | 43 | 43 | 43 |
+| far, new client, 20 at once | 854 | 356 | 353 | 286 | 286 | 286 | 286 |
+| far, beside a download | 122 | 122 | 87 | 86 | 86 | 86 | 86 |
+| poor, 20 at once, connected | 716 | 218 | 90 | 153 | 151 | 153 | 90 |
+| poor, new client, first answer | 214 | 213 | 213 | 145 | 145 | 145 | 145 |
+| poor, beside a download | 142 | 139 | 601 | 416 | 439 | 483 | 439 |
+
+With sessions known and early data allowed the first answer comes in 41 ms over HTTP/2 and 22 ms over HTTP/3 (near), 142 and 73 (far), 143 and 77 (poor).
+
+**The choice: one client, HTTP/2, HTTP/3 where the backend has it, `.own` sockets**, now `TransferOptions.api(http3:)`. How the UDP socket is come by makes no difference to anybody who waits, and `.sharedByAll` costs twice the CPU. HTTP/1.1 is as good only for one request at a time.
+Its one win is the last row: on a network that loses packets, small requests beside a large download are better off on a connection of their own, whatever is spoken there. An app that downloads much there should give that a client of its own.
+
+**Corrected later that day** (`../Writeups/Survey-2026-12-29.md`): the rows for the poor network say less than they seem to.
+
+- **20 at once, 153 against 90 ms, is chance.** The relay loses the same packets every time (one fixed seed). With others each way has runs of about 90 and of about 150 ms, `.sharedByAll` and HTTP/2 too; which is better isn't known.
+- **Beside a download, 416 and 601 ms are our receive window**: 1 MB (`bodyBufferSize`) waits in the slow link before the small answer. With 256 KB: 145 to 171 over HTTP/3 and 178 to 210 over HTTP/2, but less than half the download's speed on the far network. HTTP/3 shows it only as `./servers` gives nginx a buffer of 1 MB; with its default it's 78 to 103. So a client of its own for downloads treats the symptom; a window that follows the path is the cure: built since, above.
+
+What was missing, before and after:
+
+| | before | after | URLSession |
+|---|--:|--:|--:|
+| the network goes silent, near: the next answer, HTTP/3 | none in 20 s | 0.54 s | 6.93 s |
+| the same, HTTP/3 on a shared socket | not measured | 0.55 s | |
+| HTTP/2 | not measured | 0.69 s | 18.06 s |
+| HTTP/1.1, 8 connections | not measured | 0.69 s | |
+| first answer, near, HTTP/2 | | 65 ms | 73 ms |
+| HTTP/3 | | 47 ms | 56 ms |
+| CPU for it, HTTP/2 and HTTP/3 | | 1.7 and 2.9 ms | 8.5 and 10.3 ms |
+| UDP blocked, HTTP/3 preferred: the second new client's first answer | 166 ms | 65 ms | 335 ms |
+
+- The silent rows are of two samples each, and came out the same in every run since 0.55 s (far 0.65 s, over TCP 0.85 s). **Earlier runs had some of 1.6 s, and that was the measurement**: `./servers` had nginx load its configuration anew for each run, and for a while its old workers still got some of the packets of new QUIC connections. It's loaded only when it changed now.
+- **A dead path cost 11 s with shared sockets**: the connection made in place of the one in doubt began on the same port, which was what the network had forgotten. A connection in doubt has the next one begin on another socket now, unless somebody else on it has heard something since.
+- **Not measured**: TCP before. The first relay swallowed what it had acknowledged, so that was a server that hangs, which isn't doubted, not a dead path. Nothing of ours ended the wait there but the request's own limits.
+- **Early data over HTTP/3 to nginx could hang on a network that loses packets**, in each run of 40 to 100 connections on the poor path, until the idle timeout ended it. Its ServerHello, 1,178 bytes with the hybrid key, takes two packets. If the second is lost, nginx (1.31.11) halves its window, to 2,400 bytes in its log,
+  with 2,838 in flight, the certificate and the answer to the early data, which nobody can acknowledge without the ServerHello; and it doesn't send that again before there's room. Its pings, which ignore the window, only add to what's in flight. Without early data it didn't happen in 2,400 connections. A handshake with early data that hasn't ended a second, or eight round trips, after the server's first
+  word is given up now, and the request made again without early data: 40 of 40 answers where runs had died before (`EndlessHandshakeBulkTests`).
+- **What the watching costs**: 1.4 K instructions a request over HTTP/1.1, 1.3 K over HTTP/2 (under 1%), 0.3 K over HTTP/3. The command doesn't watch.
+- **`.api`'s limit of a minute's silence had its price**: at 100 requests at a time over HTTP/2, 200 K instructions each instead of 125 K, as with any speed set all of them are looked at in every turn, and requests don't wait to leave together (which of the two cost what wasn't told apart). A least speed does neither now, and is looked at once a second: 126 to 127 K (HTTP/3: 159 against 156), and one after the other nothing that could be told from the noise.
+- **`Allocations:Response` takes 5,132 K instructions**, 5,530 K before, against a limit of 5,485 K, which is 5,132 K now. Both ends were built anew: commit 5d5003c, where the limit is from, still has 5,485. By the disassembly, what was added since is spread thin: one to three instructions in most functions of `ResponseReader`, some twenty in its
+  largest, and a few in `ByteBuffer`'s (its mark of how far it was ever filled). What each costs when it runs wasn't told apart. `ResponseReader.receive(_:handler:info:)`, called for each field, was mostly the call: it's inlined, and only fields with a known name go on to `observe`.
+
+**After an independent review** (the same day): five defects in the first version that its tests had passed over, each with a test that fails without its fix. A request that was moved before its head had all left never ended. With `maximumIdleCount = 0` a new connection could be closed under its request. `.api`'s least speed ended
+uploads that went slowly but steadily, as it counted what the system had taken. Requests that came during a doubt waited for the other connection though the old one had recovered. And a cancelled connection, or a failed TLS handshake, marked UDP as blocked for five minutes. A POST on a connection that was in doubt is never made again now.
+
+Not measured: an app's real network, and a Mac that sleeps (the clock was only tested by setting it).
+
+## 2026-12-28: One UDP socket for many connections (`Writeups/Socket-Strategies-Plan-2026-12-28.md`, steps 2 and 3)
+
+`ConnectionOptions.datagramSockets` has `.sharedPerServer` and `.sharedByAll` now, for every client that speaks QUIC but WebSockets'. All four ways measured with our own client, blocking and for tasks: `WebTransportComparison/RESULTS.md`, 23:45. **`.own` stays the default**: sharing for each server is as good as handing on for sessions in turn, costs threads up to twice the CPU
+with several connections at once, and saves descriptors (1 for 1,000 sessions) and 4% of the memory. An own connection costs what it did: `Tools/check Bytes swurl` passed with every threshold and gate as it was (98 and 103 in Bytes, 5 here).
+
+An independent review found seven defects that ten tests of whole connections had passed over: an error behind a datagram that nobody was told of (in two places), a server's last words lost when a neighbour's send failed, sockets kept for longer than five seconds, on paths that didn't work, and without a limit, and a pipe kept for every thread that had ever waited.
+`SocketLineTests` has a test for each that can be shown without a connection; three fixes were taken out once to see theirs fail. 65 tests of sockets and WebTransport ran under Thread Sanitizer without a warning.
+
+**Every run of `mise run test` left 80 UDP records in the kernel for good**, by connecting to `::1` over IPv6 where only 127.0.0.1 was listened at: macOS never frees a connected IPv6 UDP socket that was refused (`LESSONS.md`). That's what the 69,800 records were made of, or most of them. The servers listen at both now, or the tests ask for `-4`: 2 a run.
+
+## 2026-12-28: A socket of its own again, or handed on by name (`Writeups/Socket-Strategies-Plan-2026-12-28.md`)
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, right after a restart. `ConnectionOptions.datagramSockets` chooses: `.own`, the default, or `.handedOn`, for the blocking client, the WebTransport clients, and now `-Z`'s `ParallelClient` and `AsyncClient` too.
+It used to be handed on wherever TLS sessions are resumed. `socketUse` of a WebTransport client says what it got.
+
+| Sessions/s in turn (CPU, µs), Rust's server | own | handed on |
+|---|--:|--:|
+| blocking, full handshakes | 1,085 (238) | 1,120 (228) |
+| blocking, resumed | 1,116 (208) | 1,161 (199) |
+| for tasks, full handshakes | 989 (345) | 1,018 (323) |
+| for tasks, resumed | 1,032 (308) | 1,052 (292) |
+
+- **2 to 4% more sessions, and 4 to 6% less CPU**, and nothing beyond what runs differ by with 8 servers in turn or 16 sessions at a time (`WebTransportComparison/RESULTS.md`, "Own, shared, or handed on"). For that every connection would come from one port, by which those on the way can link them; so it's not the default.
+- Making, connecting, and closing a socket takes 1.6 + 4.1 + 2.1 µs. The three to four times below were a kernel with 69,800 records of closed sockets.
+
 ## 2026-12-28: A socket kept for the next connection (`Writeups/Three-Gaps-Plan-2026-12-28.md`, section 3)
+
+**All of this is what it was worth in a kernel with 69,800 records of closed UDP sockets.** After a restart making, connecting, and closing one takes 8 µs instead of 4.3 ms, and handing it on makes 2 to 5% more sessions a second: since then it's done only when asked for (above).
 
 Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. **On a quiet machine: 119 to 121 sessions a second before, 390 to 700 now with a server in Rust, 125 to 127 and 403 to 699 with Go's, with TLS sessions resumed, as is swurl's default.** Without (`keepsSessions`) no socket is kept, and it's 124 and 131. (`WebTransportComparison/RESULTS.md` has the other clients, both ways.)
 The table below is from before that, with other work beside it (load average 5 to 70): only what's in it may be compared, and ours resumed there while the others didn't.
@@ -24,7 +156,7 @@ A WebTransport session on a connection of its own spent 1.6 ms in `socket`, 1.7 
 - An earlier series of 9 rounds, without the other clients: 3.5 times (1.5 to 5.7) with the server in Rust, 3.6 (2.0 to 4.5) with Go's.
 - "Before" was built from a copy of the tree of 19:53, "after" from the live one, in which others were changing Bytes and BytesCompression. That it's the socket was shown by one program that could do both, before anything was built: 3.5 times with it, 0.96 without.
 - **Who closes first matters**: quinn's server closes the connection itself once a session is over, in 4 of 44 sessions before we did. Taken for a failure, that made a new socket each time; it counts as a good end now if we had said that we're done.
-- **Not for `-Z` and `AsyncClient`**: a socket that an `EventQueue` watched is closed as before. Early data always goes from a new socket.
+- **Not for `-Z` and `AsyncClient`** (until later that evening): a socket that an `EventQueue` watched is closed as before. Early data always goes from a new socket.
 - **A kept socket that gets no answer** costs 150 ms, or twice the earlier connection's round trip if that's longer, then there's a second handshake beside the first.
 - **Gates**: `./footprint`: a WebTransport connection takes what it did, 89 KB idle against 89, and 167 against 166 a tenth of a second after 256 KB (means of 8 runs each, in turn, every kind at once). That second row goes over its limit of 180 now and then on a busy
   machine, with (195) and without the change (183); by itself it's at 132 with both. All kinds at once, up to seven of nine ran into their 20 s, with the unchanged sources too: 3,600 connections with 1 MB each were more than the kernel had memory for (`netstat -m`: 14.9 million requests denied). It runs three at a time now: 20 of 20 rows pass, three times in turn, in 34 s, nothing denied (WebTransport 80 KB idle, 130 after 256 KB).

@@ -27,8 +27,12 @@ pub fn transport() -> TransportConfig {
     t
 }
 
+/// How many were made.
+pub static SOCKETS: AtomicU64 = AtomicU64::new(0);
+
 /// A UDP socket with 7 MB of buffers (`kern.ipc.maxsockbuf` is 8 MB with its overhead).
 pub fn socket(address: std::net::SocketAddr) -> std::net::UdpSocket {
+    SOCKETS.fetch_add(1, Ordering::Relaxed);
     let s = socket2::Socket::new(socket2::Domain::for_address(address), socket2::Type::DGRAM, Some(socket2::Protocol::UDP)).unwrap();
     s.set_recv_buffer_size(SOCKET).unwrap();
     s.set_send_buffer_size(SOCKET).unwrap();

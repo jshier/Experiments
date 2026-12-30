@@ -27,12 +27,26 @@ Each warms up on the session that's then measured, with a tenth of the work (an 
 
 | Scenario | |
 |---|---|
-| `setup` | sessions one after another, each on a new connection, from the start to the answer to CONNECT; full handshakes, no resumption (Chrome does as it likes). The clients in Rust and Go have one socket for all; ours takes a new one for each unless it resumes |
-| `setup-resumed` | the same with TLS sessions kept and resumed, each library's own way of keeping them; no early data. Ours, which does this by default, then leaves its socket to the next connection too. `compare` tells how many handshakes were full after all |
+| `setup` | sessions one after another, each on a new connection, from the start to the answer to CONNECT; full handshakes, no resumption (Chrome does as it likes). The clients in Rust and Go have one socket for all; ours takes a new one for each |
+| `setup-resumed` | the same with TLS sessions kept and resumed, each library's own way of keeping them; no early data. `compare` tells how many handshakes were full after all |
 | `datagram-trip`, `stream-trip`, `message-trip` | 32 B to `/echo` and back, one after another: a datagram (sent again after 100 ms, and counted as lost), a new two-way stream each, one stream |
 | `streams` | 1 KB echoed on a new stream each, 100 at a time |
 | `download`, `upload` | `--count` bytes in all from `/source` or to `/sink`, over `--parallel` streams |
 | `datagrams-in`, `datagrams-out` | 1,000 B each; those that came, until the last of them |
+
+`compare --sockets` has other scenarios, and runs everybody in each way they have to come by UDP sockets (`--sockets`): **own**, a new one for each connection, closed with it; **shared**, one that all have at the same time (the clients in Rust and Go; their default); **handed on**, that of a connection that has ended (ours). Ours shares in two ways: one socket with each server, connected (**shared**), or one with all, which isn't (**shared by all**). `--clients '^ours'` compares the four in one program.
+Only ours connects its sockets, in all ways but the last. The others' own come with all that their library has for a socket: quinn's with an endpoint, its task, and its receive buffer. The Rust ones close theirs some time after the session, when quinn is done with it.
+
+| Scenario | What it's there to show |
+|---|---|
+| `setup`, `setup-resumed` | sessions in turn: what a socket costs each |
+| `setup-parallel` | the same, 16 at a time: whoever hands on has fewer to hand on, and whoever shares has everything come through one |
+| `setup-servers` | in turn with 8 servers (`--servers`), full handshakes: a kept socket is of use only to the same server, and a shared one to all |
+| `open-many` | 1,000 sessions that stay open, 16 being made at a time, a datagram there and back on each: memory and descriptors. Not our client that waits: it would need a thread for each |
+| `download-sessions` | 8 sessions download at once: one socket's buffer and lock, or eight |
+| `trip-beside-load` | a datagram there and back, while another session downloads: whether it waits behind the other's data |
+
+Handshakes are full in all but `setup-resumed`. A server that goes away isn't among them: a connected socket hears of it, but only once it sends, and the others' aren't connected in either way.
 
 Rust is built with fat LTO, one codegen unit, and `target-cpu=native`, with quinn's `sendmsg_x` batches (`fast-apple-datapath`), and without mimalloc, as neither library has benchmarks that ask for it.
 web-transport-quinn has its default cryptography (rind), wtransport its own (ring).
@@ -42,7 +56,9 @@ webtransport-go blocks while 32 wait; Chrome's `write()` is awaited, with `outgo
 
 ## Servers
 
-    wt-server PORT CERTIFICATE        wt-server-go [--log] PORT CERTIFICATE
+    wt-server PORT CERTIFICATE [SERVERS]        wt-server-go [--log] PORT CERTIFICATE [SERVERS]
+
+With a number of servers, that many in one process, at the port and those after it.
 
 | Path | |
 |---|---|
@@ -57,7 +73,8 @@ quic-go's queues are fixed at 128 and 32 datagrams. The clients in Rust and Go h
 
 ## What the system does to it
 
-On macOS 27.3.1 a datagram gets to a UDP socket that isn't connected to its sender several times slower than to one that is, whatever the buffers (`C/udp-ceiling.c`, which `compare` runs first):
-on an M1 Max about 24,000 a second against 250,000, and a trip of 100 µs against 18. Both servers and all clients but Chrome have sockets that aren't connected, so
-**their wall times are mostly the kernel's: compare CPU, instructions, and cycles**. A client that connects its socket, as Chrome does, downloads ten times faster; uploads and trips
-still wait for the server's socket. "Server, cores" is the server's CPU time by the wall's over the client's whole run, its start and warm-up included.
+On macOS 27.3.1 a UDP socket that isn't connected to its sender is slower than one that is, whatever the buffers (`C/udp-ceiling.c`, which `compare` runs first): on an M1 Max some 43,000 trips a second against 49,000 to 54,000, and 158,000 datagrams of 1,452 B against 241,000.
+Both servers and all clients but ours and Chrome have sockets that aren't connected. So wall times are partly the kernel's: look at CPU, instructions, and cycles too.
+
+**Look at the UDP records before believing a rate** (`compare` tells them first and last; `Tools/machine`): until 2026-12-28 this said "several times slower", from a kernel that had 69,800 records of closed sockets after a week. A restart cured it; what had left them isn't known.
+ "Server, cores" is the server's CPU time by the wall's over the client's whole run, its start and warm-up included.

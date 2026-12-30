@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesQUIC
 internal import BytesSockets
 internal import Darwin
 internal import HTTP2
@@ -46,12 +47,16 @@ public final class ParallelClient {
     private var nextTick: UInt64 = 0
     /// Whether any has a time limit, which is looked at after every turn.
     package private(set) var hasDeadlines = false
-    /// Whether any is held to a speed, or to a least one.
+    /// Those made for nobody in this turn: who waits for one is yet to be placed, so they aren't closed for being idle.
+    private var newConnections: [ParallelConnection] = []
+    /// Whether any is held to a speed, which is looked at in every turn.
     package private(set) var hasPacing = false
+    /// When those are looked at that mustn't be too slow; `.max` without any.
+    private var slownessTime = UInt64.max
     /// Those waiting for a server's 100 (Continue).
     private var expectingCount = 0
 
-    private var connections: [ParallelConnection] = []
+    private(set) var connections: [ParallelConnection] = []
     /// Those over QUIC, which have timers.
     private var quicConnections: [ParallelConnection] = []
     /// Those over TLS that wait for a batch, until their ``ParallelConnection/burstTime``.
@@ -62,7 +67,7 @@ public final class ParallelClient {
     private var turnNumber = 0
     /// By descriptor.
     private var connectionsByDescriptor: [ParallelConnection?] = []
-    private var jobs: [ConnectionMaker.Job] = []
+    private(set) var jobs: [ConnectionMaker.Job] = []
     package var connectingCount: Int { jobs.count }
     /// Where nobody waits for a connection to share: the server speaks HTTP/1.1, or can't be reached. (The last so many: at another the first is waited for again.)
     private var unsharedRoutes: [Route] = []
@@ -80,15 +85,18 @@ public final class ParallelClient {
     /// Those of their sources that said that they have more, once there's one that may.
     private var wakes: BodyWakes?
 
+    /// When a connection is to be looked at for its silence, and after which pause another is made in place of one that's in doubt (ParallelSilence.swift).
+    var silenceTime = UInt64.max, connectingPauses: [ConnectingPause] = []
+
     /// Steps of an upload before the others have theirs.
     static let sendsPerTurn = 8
     private static let tickInterval: UInt64 = 500_000_000
-    /// What the time is, for how long a connection has been idle.
+    /// What the time is, for how long a connection has been idle: it goes on while the machine sleeps, after which most of them are gone.
     private let clock: () -> UInt64
 
     /// - Parameter client: Its cookies are read and kept; its connections aren't used.
     /// - Returns: `nil` when the process has no descriptor left.
-    public convenience init?(_ client: Client, _ limits: ParallelLimits) { self.init(client, limits, clock: now) }
+    public convenience init?(_ client: Client, _ limits: ParallelLimits) { self.init(client, limits) { SessionStore.time } }
 
     /// - Parameter clock: What the time is, for a test that sets it.
     package init?(_ client: Client, _ limits: ParallelLimits, clock: @escaping () -> UInt64) {
@@ -101,6 +109,10 @@ public final class ParallelClient {
     }
 
     deinit {
+        // (A line has the queue woken, which is closed now.)
+        for connection in quicConnections { connection.connection.line?.waitInThread() }
+        // (Those made for a request went with it. A handshake may take minutes, and its thread and socket with it.)
+        for job in jobs where job.isForNobody { job.abort?.abort() }
         wakes?.close()
         maker.close()
     }
@@ -161,6 +173,11 @@ public final class ParallelClient {
             for transfer in placing { if let obstacle = place(transfer) { wait(transfer, for: obstacle) } }
             placing.removeAll(keepingCapacity: true)
         }
+        // (Those they were made for have had the choice.)
+        if !newConnections.isEmpty {
+            newConnections.removeAll(keepingCapacity: true)
+            closeIdleConnections()
+        }
         // (QUIC always has something to say, if only that something came: it says it along with the requests that follow those that ended.)
         if !quicConnections.isEmpty, !ended.isEmpty, !settlesInGroups { return }
         while let connection = senders.popLast() {
@@ -196,7 +213,10 @@ public final class ParallelClient {
         } catch { return end(transfer, .failed(.transfer(error))) }
         if limits.bodyWindow > 0 { transfer.course.setBodyWindow(limits.bodyWindow) }
         if !transfer.course.deadline.isNone { hasDeadlines = true }
-        if transfer.pacing != nil { hasPacing = true }
+        if transfer.pacing != nil {
+            if transfer.isPaced { hasPacing = true }
+            if transfer.course.options.pacing.endsSlowOnes { slownessTime = Swift.min(slownessTime, now() &+ 1_000_000_000) }
+        }
         unplaced.append(transfer)
     }
 
@@ -213,13 +233,15 @@ public final class ParallelClient {
             // (A second at most: that's how often a speed is looked at.)
             deadline = deadline.earlier(Deadline(after: 1_000_000_000, from: now()))
             hasPacing = false
-            for transfer in running where transfer.course.options.pacing.isActive {
+            for transfer in running where transfer.course.options.pacing.holdsBack {
                 hasPacing = true
                 if transfer.connection != nil, let time = transfer.resumeTime { deadline = deadline.earlier(Deadline(time: time)) }
             }
         }
+        if slownessTime != .max { deadline = deadline.earlier(Deadline(time: slownessTime)) }
         if limits.maximumIdleAge > 0 { deadline = deadline.earlier(idleDeadline) }
         for connection in quicConnections { deadline = deadline.earlier(Deadline(time: connection.wakeTime)) }
+        if limits.silence != nil { deadline = deadline.earlier(Deadline(time: silenceTime)) }
         for connection in gatheringConnections { deadline = deadline.earlier(Deadline(time: connection.burstTime)) }
         if hasDeadlines || expectingCount > 0 {
             hasDeadlines = false
@@ -255,7 +277,11 @@ public final class ParallelClient {
         if !quicConnections.isEmpty {
             let time = now()
             // (Those that have just received something have seen to it.)
-            for connection in quicConnections where !connection.isWaitingToSend && connection.wakeTime <= time { receiveHTTP3(on: connection, isReadable: false) }
+            // (A line tells once that there's something, until all is taken: that's never passed over.)
+            for connection in quicConnections {
+                let hasNews = connection.isReadingWatched && connection.connection.line?.hasNews ?? false
+                if hasNews || !connection.isWaitingToSend && connection.wakeTime <= time { receiveHTTP3(on: connection, isReadable: hasNews) }
+            }
         }
         if !gatheringConnections.isEmpty { endGatherings() }
         // New connections last: one of theirs may have the descriptor of one closed above, which events may still have named.
@@ -271,11 +297,19 @@ public final class ParallelClient {
         }
         if hasDeadlines || expectingCount > 0 { checkTimes() }
         if hasPacing { checkSpeeds() }
+        if slownessTime != .max { checkSlowness() }
+        if let silence = limits.silence, silenceTime != .max { lookAtSilence(silence) }
+    }
+
+    /// Something came from a connection's server.
+    func didHear(on connection: ParallelConnection) {
+        connection.hasHeard = true
+        if connection.isInDoubt { endDoubt(of: connection) }
     }
 
     /// Has a transfer do nothing for as long as it's been too fast.
     func pace(_ transfer: ParallelTransfer, on connection: ParallelConnection) {
-        guard let pacing = transfer.pacing, transfer.outcome == nil, transfer.resumeTime == nil else { return }
+        guard let pacing = transfer.pacing, pacing.options.holdsBack, transfer.outcome == nil, transfer.resumeTime == nil else { return }
         let time = now(), delay = pacing.delay(downloaded: transfer.info.downloaded, uploaded: transfer.info.uploaded, now: time)
         guard delay > 0 else { return }
         transfer.resumeTime = time &+ delay
@@ -301,7 +335,7 @@ public final class ParallelClient {
     func isHeldBack(_ transfer: ParallelTransfer?) -> Bool { limits.bodyWindow > 0 && transfer?.isHeldBack == true }
 
     /// Whether nothing on a connection ends unless somebody reads.
-    @inline(never) private func isAllHeldBack(_ connection: ParallelConnection) -> Bool { limits.bodyWindow > 0 && !connection.isIdle && connection.transfers.allSatisfy(\.isHeldBack) }
+    @inline(never) func isAllHeldBack(_ connection: ParallelConnection) -> Bool { limits.bodyWindow > 0 && !connection.isIdle && connection.transfers.allSatisfy(\.isHeldBack) }
 
     /// Notes that a connection's transfer is held back now: its host may have another, over HTTP/1.1, and over HTTP/3, with all of them held back, those that waited for a stream.
     @inline(never) func didHoldBack(on connection: ParallelConnection) {
@@ -332,14 +366,32 @@ public final class ParallelClient {
         }
     }
 
+    /// Ends those that have been too slow. All of them are looked at for it, so that's once a second: that's how often a speed is taken, too.
+    @inline(never) private func checkSlowness() {
+        let time = now()
+        guard time >= slownessTime else { return }
+        slownessTime = .max
+        for transfer in running where transfer.course.options.pacing.endsSlowOnes && transfer.outcome == nil {
+            slownessTime = time &+ 1_000_000_000
+            // (Without a connection there's no speed to look at, as in curl.)
+            guard transfer.connection != nil, !transfer.isHeldBack, transfer.pacing != nil else { continue }
+            if transfer.pacing!.isTooSlow(byteCount: transfer.info.downloaded &+ uploadedByteCount(of: transfer), now: time) { end(transfer, .failed(.transfer(transfer.pacing!.slownessError))) }
+        }
+    }
+
+    /// How much of its request has gone out, for its speed. As curl counts, that's what was handed on, to the system or to QUIC, which may hold a small upload whole and take minutes over it.
+    /// So for a client that watches what arrives, it's what has.
+    private func uploadedByteCount(of transfer: ParallelTransfer) -> Int {
+        guard limits.silence != nil, let connection = transfer.connection else { return transfer.info.uploaded }
+        if let http3 = connection.connection.http3 { return transfer.pacing!.arrival.didArrive(transfer.quicStream.flatMap { http3.session.quic.acknowledgedByteCount(of: $0) }) }
+        let sent = connection.connection.sentByteCount, unacknowledged = TransmissionState(of: connection.connection.descriptor)?.unacknowledgedByteCount ?? 0
+        return transfer.pacing!.arrival.didArrive(sent &- unacknowledged, of: sent, uploaded: transfer.info.uploaded,
+                                                  isAllGone: connection.connection.isMultiplexed && !connection.unsaid.contains { $0 === transfer })
+    }
+
     private func checkSpeeds() {
         let time = now()
-        // (Without a connection there's no speed to look at, as in curl.)
-        for transfer in running where transfer.pacing != nil && transfer.outcome == nil && transfer.connection != nil {
-            if !transfer.isHeldBack, transfer.pacing!.isTooSlow(byteCount: transfer.info.downloaded &+ transfer.info.uploaded, now: time) {
-                end(transfer, .failed(.transfer(transfer.pacing!.slownessError)))
-                continue
-            }
+        for transfer in running where transfer.isPaced && transfer.outcome == nil && transfer.connection != nil {
             guard let resumeTime = transfer.resumeTime, time >= resumeTime else { continue }
             transfer.resumeTime = nil
             guard let connection = transfer.connection else { continue }
@@ -411,8 +463,7 @@ public final class ParallelClient {
         guard let outcome = transfer.outcome else { return }
         transfer.outcome = nil
         let connection = transfer.connection, hasBody = transfer.body != nil
-        transfer.dropBodyKeepingOrder(on: connection)
-        setSending(transfer, .done)
+        endSending(transfer)
         do throws(TransferError) {
             switch outcome {
             case let .failed(failure):
@@ -422,7 +473,9 @@ public final class ParallelClient {
                 leave(transfer, connection, keeps: false, isWhole: false)
                 // (Cookies that came before the failure are kept all the same.)
                 if transfer.reader.finalStatus > 0 { storeCookies(of: transfer) }
-                try client.resend(after: failure, transfer.course.options, transfer.course.writer, on: transfer.use, consumedStream: transfer.consumedStream, &transfer.resends,
+                // (One that was silent may have been given the request, and only its answer be lost: not every request is made again then, as it is for curl on a kept connection.)
+                let use = transfer.use == .kept && transfer.wasDoubted ? .shared : transfer.use
+                try client.resend(after: failure, transfer.course.options, transfer.course.writer, on: use, consumedStream: transfer.consumedStream, &transfer.resends,
                                   transfer.reader, transfer.info)
                 if case .unprocessed = failure, !isCounted { transfer.resends = resends }
                 transfer.restartPacing()
@@ -484,7 +537,7 @@ public final class ParallelClient {
 
     /// Connections being made for transfers that are over, and for nobody else, aren't made any further.
     private func abortUnwantedJobs() {
-        for job in jobs where job.abort != nil && !job.isUnwanted && job.waiting.isEmpty && job.owner.job !== job {
+        for job in jobs where job.abort != nil && !job.isUnwanted && !job.isForNobody && job.waiting.isEmpty && job.owner.job !== job {
             job.isUnwanted = true
             job.abort!.abort()
             // (Its host has a place more at once; the thread is one of those that make connections until it's done.)
@@ -497,15 +550,26 @@ public final class ParallelClient {
         client.storeCookies(transfer.reader.cookies, from: transfer.course.current, transfer.course.options, transfer.course.writer.trust)
     }
 
+    /// Ends a transfer's sending, wherever it is: before it leaves its connection, whatever comes then.
+    func endSending(_ transfer: ParallelTransfer) {
+        transfer.dropBodyKeepingOrder(on: transfer.connection)
+        setSending(transfer, .done)
+    }
+
     /// Takes a transfer from its connection, which goes on, waits for another, or is closed.
     ///
     /// - Parameter isWhole: Whether the request is all out, and its response there.
-    private func leave(_ transfer: ParallelTransfer, _ connection: ParallelConnection?, keeps: Bool, isWhole: Bool = true) {
+    /// - Precondition: Its sending was ended (``endSending(_:)``): whatever is left of it isn't the next connection's.
+    func leave(_ transfer: ParallelTransfer, _ connection: ParallelConnection?, keeps: Bool, isWhole: Bool = true) {
+        assert(transfer.body == nil, "it still sends")
         transfer.connection = nil
         guard let connection else { return }
         if let http3 = connection.connection.http3 {
             leaveHTTP3Stream(of: transfer, on: connection, isWhole: isWhole)
-            if connection.isIdle, http3.connection.isClosingOrFailed { close(connection) }
+            if connection.isIdle, http3.connection.isClosingOrFailed {
+                connection.connection.socketKeeper = nil
+                close(connection)
+            }
             // (It was perhaps the last that would have made room without a reader.)
             if !connection.waiting.isEmpty, isAllHeldBack(connection) { releaseWaiting(for: connection) }
         } else if let http2 = connection.connection.http2 {
@@ -529,6 +593,8 @@ public final class ParallelClient {
             if connection.connection.http3 == nil { connection.connection.finishReceiving() }
             if limits.countsIdleTime { connection.idleSince = clock() }
         }
+        // (Nobody is on it any more who would hear that it's dead.)
+        if connection.isInDoubt, connection.isIdle, !connection.isLost { close(connection) }
         didFreePlace(on: connection)
         closeIdleConnections()
     }
@@ -623,11 +689,11 @@ public final class ParallelClient {
     }
 
     /// (Not the route from the callers: having one in hand counts each of its arrays. And without a limit nobody ever waits for one.)
-    private func didFreePlace(on connection: ParallelConnection) {
+    func didFreePlace(on connection: ParallelConnection) {
         if limits.maximumConnectionsPerHost > 0 || limits.maximumConnecting > 0, !waitingForHost.isEmpty { didFreePlace(at: connection.connection.route) }
     }
 
-    private var hasHelper: Bool { limits.maximumConnecting == 0 || jobs.count < limits.maximumConnecting }
+    var hasHelper: Bool { limits.maximumConnecting == 0 || jobs.count < limits.maximumConnecting }
 
     /// Finds places for those that waited, as far as there are any.
     private func placeWaiting() {
@@ -698,15 +764,16 @@ public final class ParallelClient {
 
     /// Has a connection made, or waits for one: another's that may be shared, or, with as many as a host may have, any.
     private func connect(_ transfer: ParallelTransfer, _ route: Route) -> Obstacle? {
-        if transfer.course.mayBeShared, !limits.connectsImmediately, !unsharedRoutes.contains(route), let job = jobs.first(where: { !$0.isUnwanted && $0.route == route }) {
+        let mayShare = transfer.course.mayBeShared && !unsharedRoutes.contains(route)
+        // (One that's made for nobody is anybody's: the first who comes has it for sure, whatever the protocol.)
+        if !limits.connectsImmediately, let job = jobs.first(where: { !$0.isUnwanted && (mayShare || $0.isForNobody && $0.waiting.isEmpty) && $0.route == route }) {
             job.waiting.append(transfer)
             return nil
         }
         // (First: nothing is closed to make room for one that can't be made yet.)
         guard hasHelper else { return .fullHelpers }
         if limits.maximumConnectionsPerHost > 0 {
-            // (Nor those a transfer has for itself while it's held back.)
-            var count = connections.count { !isHeldBack($0.transfer) && $0.connection.route.hasSameEnd(as: route) } + jobs.count { $0.securing == nil && !$0.isUnwanted && $0.route.hasSameEnd(as: route) }
+            var count = connectionCount(to: route)
             // (Idle ones it couldn't use, made with other options, make room: more than one, if some were held back and didn't count.)
             while count >= limits.maximumConnectionsPerHost, let idle = connections.first(where: { $0.isIdle && $0.connection.route.hasSameEnd(as: route) }) {
                 close(idle)
@@ -718,8 +785,16 @@ public final class ParallelClient {
         return nil
     }
 
+    /// How many a host has, by what's allowed (``ParallelLimits/maximumConnectionsPerHost``).
+    func connectionCount(to route: Route) -> Int {
+        // (Nor those a transfer has for itself while it's held back, or that may be dead.)
+        connections.count { !$0.isInDoubt && !isHeldBack($0.transfer) && $0.connection.route.hasSameEnd(as: route) }
+            + jobs.count { $0.securing == nil && !$0.isUnwanted && $0.route.hasSameEnd(as: route) }
+    }
+
     func start(_ job: ConnectionMaker.Job) {
-        job.owner.job = job
+        // (Nobody would undo that, once the client has gone.)
+        if !job.isForNobody { job.owner.job = job }
         if limits.endsUnwantedConnecting, job.securing == nil { job.abort = HandshakeAbort() }
         jobs.append(job)
         maker.make(job)
@@ -753,20 +828,27 @@ public final class ParallelClient {
         case let .success(made) where made.isDeferred && !isOwned: break
         case let .success(made):
             let connection = ParallelConnection(made)
+            if let line = made.line, !watch(line) {
+                if isOwned { end(owner, .failed(.transfer(.unwatchable(errno)))) }
+                break
+            }
             if limits.countsIdleTime { connection.idleSince = clock() }
             connections.append(connection)
-            let slot = Int(made.descriptor)
-            if slot >= connectionsByDescriptor.count { connectionsByDescriptor += Array(repeating: nil, count: slot + 1 - connectionsByDescriptor.count) }
-            connectionsByDescriptor[slot] = connection
             connection.isReadingWatched = true
-            made.socketKeeper = nil
-            queue.watchReading(made.descriptor, true)
+            if made.line == nil {
+                let slot = Int(made.descriptor)
+                if slot >= connectionsByDescriptor.count { connectionsByDescriptor += Array(repeating: nil, count: slot + 1 - connectionsByDescriptor.count) }
+                connectionsByDescriptor[slot] = connection
+                queue.watchReading(made.descriptor, true)
+            }
             if made.http3 != nil {
                 quicConnections.append(connection)
                 sendSoon(connection)
             }
             if made.isMultiplexed { unsharedRoutes.removeAll { $0 == job.route } } else { noteUnshared(job.route) }
-            if isOwned { begin(owner, on: connection) }
+            // (First: it's the owner's, and those that come from others find it taken.)
+            if isOwned { begin(owner, on: connection) } else { newConnections.append(connection) }
+            if let silence = limits.silence, !connection.isSecuring { didConnect(to: job.route, true, silence) }
             if connection.isSecuring {
                 // (Those that may share it wait on.)
                 let waiting = made.isMultiplexed ? job.waiting : []
@@ -777,6 +859,7 @@ public final class ParallelClient {
             if !job.waiting.isEmpty { noteUnshared(job.route) }
             if isOwned { end(owner, .failed(.transfer(error))) }
             if error.code == .timedOut { endLate(job) }
+            if let silence = limits.silence { didConnect(to: job.route, false, silence) }
         }
         place(again: job.waiting)
     }
@@ -800,8 +883,13 @@ public final class ParallelClient {
     private func begin(_ transfer: ParallelTransfer, on connection: ParallelConnection) {
         transfer.use = connection.hasAnswered ? .kept : connection.servedCount > 0 ? .shared : .new
         let isReused = transfer.use != .new
+        transfer.wasDoubted = false
+        if let silence = limits.silence { watchSilence(of: connection, silence) }
         connection.servedCount &+= 1
-        if isReused || transfer.info.connected == 0 {
+        // (Its own is the one its job noted. Another may be unused too: prepared, or made for a request that has gone. An earlier hop's number isn't this one's.)
+        let isItsOwn = !isReused && transfer.info.connected != 0 && transfer.info.connectionNumber == connection.connection.number
+        transfer.info.isConnectionReused = !isItsOwn
+        if !isItsOwn {
             transfer.info.resolved = now()
             transfer.info.connected = transfer.info.resolved
             Client.describeEnds(of: connection.connection, transfer.course.options, &transfer.info)
@@ -844,9 +932,13 @@ public final class ParallelClient {
 
     func close(_ connection: ParallelConnection) {
         connection.isLost = true
-        // (A new connection may have its descriptor before the next wait.)
-        queue.forget(connection.connection.descriptor)
-        connectionsByDescriptor[Int(connection.connection.descriptor)] = nil
+        if let line = connection.connection.line { line.waitInThread() } else {
+            // (A new connection may have its descriptor before the next wait.)
+            queue.forget(connection.connection.descriptor)
+            // (Closing ends what's watched, but whoever has this one next keeps it open.)
+            if connection.connection.socketKeeper != nil { queue.release(connection.connection.descriptor) }
+            connectionsByDescriptor[Int(connection.connection.descriptor)] = nil
+        }
         connections.removeAll { $0 === connection }
         gatheringConnections.removeAll { $0 === connection }
         didFreePlace(on: connection)
@@ -867,13 +959,18 @@ public final class ParallelClient {
     private func closeIdleConnections() {
         let limit = limits.maximumIdleCount ?? Swift.max(limits.maximumCount, 5)
         guard connections.count > limit else { return }
-        while connections.count(where: { $0.isIdle }) > limit, let oldest = connections.lazy.filter(\.isIdle).min(by: { $0.idleSince < $1.idleSince }) { close(oldest) }
+        while connections.count(where: { $0.isIdle }) > limit,
+              let oldest = connections.lazy.filter({ connection in connection.isIdle && !self.newConnections.contains { $0 === connection } }).min(by: { $0.idleSince < $1.idleSince }) { close(oldest) }
     }
 
     /// Closes those that have been idle for too long.
     private func closeOldConnections() {
         let time = clock()
-        for connection in connections where connection.isIdle && time >= connection.idleSince &+ limits.maximumIdleAge { close(connection) }
+        for connection in connections where connection.isIdle {
+            // (QUIC's own clock stands still while the machine sleeps; its server's doesn't.)
+            let age = Swift.min(limits.maximumIdleAge, connection.connection.http3?.session.quic.idleTimeout ?? .max)
+            if time >= connection.idleSince &+ age { close(connection) }
+        }
     }
 
     /// When the next one will have been.
@@ -889,6 +986,7 @@ public final class ParallelClient {
     func lose(_ connection: ParallelConnection, _ failure: (ParallelTransfer) -> Client.ExchangeFailure) {
         guard !connection.isLost else { return }
         let transfers = connection.transfers
+        connection.connection.socketKeeper = nil
         close(connection)
         for transfer in transfers { end(transfer, .failed(failure(transfer))) }
     }
@@ -907,6 +1005,8 @@ public final class ParallelClient {
         }
         guard connection.isWritingWatched != isWatched, !connection.isLost else { return }
         connection.isWritingWatched = isWatched
+        // (One of many tries again in a while: ``QUICSession/nextTime(keepsAlive:)``.)
+        guard connection.connection.line == nil else { return }
         queue.watchWriting(connection.connection.descriptor, isWatched)
     }
 
@@ -917,7 +1017,17 @@ public final class ParallelClient {
         connection.isReadingWatched = isWatched
         // (Watched anew, any byte counts.)
         connection.lowWaterMark = 1
+        if let line = connection.connection.line {
+            // (A helper's thread waits for it itself. If it can't be watched again, its times still come.)
+            if isWatched { _ = watch(line) } else { line.waitInThread() }
+            return
+        }
         queue.watchReading(connection.connection.descriptor, isWatched)
+    }
+
+    /// Has the loop woken when something comes on a line.
+    private func watch(_ line: SocketLine) -> Bool {
+        line.wait { [waker] in waker.wake() }
     }
 
     // MARK: Batches
@@ -967,7 +1077,7 @@ public final class ParallelClient {
     }
 
     private func stillExpected(_ transfer: ParallelTransfer) -> Int {
-        transfer.outcome == nil && transfer.pacing == nil && transfer.body == nil && !isHeldBack(transfer) ? transfer.info.stillExpected : 0
+        transfer.outcome == nil && !transfer.isPaced && transfer.body == nil && !isHeldBack(transfer) ? transfer.info.stillExpected : 0
     }
 
     private func setMark(_ mark: Int, on connection: ParallelConnection) {

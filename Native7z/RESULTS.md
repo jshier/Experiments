@@ -8,6 +8,16 @@ its experimental ones, and extraction through Disk. M1 Max, macOS 27.2, Xcode 27
 cores), so walls moved 2x between identical runs. Instructions, CPU time, mallocs, and the comparisons with 7-Zip's
 output are what this record stands on; the times are to be taken again on an idle machine.
 
+## 2026-12-29: a folder of DEFLATE or bzip2 on several cores (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5)
+
+Neither can be cut into runs up front, so one folder was one core's work. A large one's compressor goes through BytesCompressionAsync's engine now (`Lanes.swift`), with as many tasks as the other folders leave idle (`DecodingShares`); filters behind it stay in the folder's worker. `unwrap`, 212 MB in one
+folder: DEFLATE `test` 0.226 → 0.101 s and `extract` 0.242 → 0.123; bzip2 0.987 → 0.178 and 0.974 → 0.202. The table with memory and the other formats: `../BytesCompression/RESULTS.md`.
+
+- Damage: blocks are handed out up to about a megabyte before it, and the engine doesn't say what a coder says. So a folder that fails is decoded again by its worker alone, and the failures are what they were.
+- Not split: folders behind AES, a set's volumes that cut the stream, and 7-Zip-zstd's Zstandard (one frame).
+- The first build gained nothing, and every test passed: a compressor that's the folder's *last* coder wasn't replaced by its feed, so each folder failed at once and was decoded alone. Tests count now what was given up (`onLanes`).
+- Seen, and as before: an extraction loses the rest of a chunk (up to 4 MB) from the damage on, where `test` finds the intact files in it (41 against 62 of 95 files in a stream cut at two thirds).
+
 ## 2026-12-25: everything 7-Zip writes, timed against it (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3–5)
 
 `./compare` on `TestData/native7z-speed` (`make-speed.sh`): every coder and filter, plain and behind 7zAES. `large-` is three files (64 MB of text, 48 MB of programs, 16 MB of random bytes) in one

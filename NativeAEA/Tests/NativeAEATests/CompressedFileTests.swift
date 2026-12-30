@@ -221,6 +221,23 @@ import Testing
         return copy
     }
 
+    /// A file cut short after it was opened: an error, also where several tasks decode it from a mapping, whose pages past the file's end would fault.
+    @Test func cutAfterOpening() async throws {
+        let directory = try TemporaryDirectory(prefix: "CompressedFileTests")
+        defer { directory.remove() }
+        // (Hardly compressed: large enough for several tasks.)
+        var generator = SplitMix64(seed: 44)
+        let bytes = (0..<1_500_000).map { _ in UInt8(truncatingIfNeeded: generator.next()) & 0x3F }
+        let path = try Self.compressed(bytes, .gzip, name: "cut", in: directory.url)
+        var options = AEAReadOptions()
+        options.decodeThreads = 8
+        let file = try CompressedFile(path: path)
+        defer { file.close() }
+        #expect(try await file.verify(options: options) == bytes.count)
+        #expect(truncate(path.string, 300_000) == 0)
+        await #expect(throws: AEAError.self) { _ = try await file.verify(options: options) }
+    }
+
     /// What isn't a streaming compressed file is refused when opened: other contents, a `.lzma` with an invalid
     /// properties byte or cut short.
     @Test func otherFilesAreRefused() throws {

@@ -34,3 +34,19 @@ one core reads, L1	GB/s	131.2
 one core reads, L2	GB/s	113.1
 one core reads, memory	GB/s	79.3
 all cores read, memory	GB/s	254 (28 threads)
+macOS	version	27.3 (26C62)
+enter the kernel (getppid)	ns	-
+open + close a file	µs	-
+read 4 KB, cached	ns	-
+create, close, and unlink a file	µs	-
+first write to a page	ns	-
+a UDP socket: make, connect, close	µs	-
+send 1,200 B by UDP	ns	-
+the same, each of 32 at once	ns	-
+TCP connect + accept, loopback	µs	-
+wake a thread and be woken	µs	-
+start a process and wait	µs	-
+UDP trips, connected, loopback	per s	-
+UDP trips, unconnected, loopback	per s	-
+TCP trips, loopback	per s	-
+one TCP connection, loopback	GB/s	-

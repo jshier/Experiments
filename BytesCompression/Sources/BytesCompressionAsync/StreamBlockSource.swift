@@ -5,7 +5,8 @@ public import Synchronization
 
 /// One compressed stream (a `.tar.gz`, a `.cpgz`, a `.bz2`, a `.xz`) decoded in order into a pool's buffers, as an
 /// ``OrderedBlockSource``: the blocks a walker (NativeAEA's cpio and tar walkers) reads and writers retain, like
-/// ``ParallelBlockDecoder``'s. A single stream can't be split among decoders (each byte depends on the ones before), so
+/// ``ParallelBlockDecoder``'s. For the streams that aren't split among decoders (``ParallelStreamSource`` splits a large DEFLATE stream
+/// whose input can be read anywhere, and makes one of these for any other):
 /// one task reads the stage's input, decodes it with a ``ChunkedDecompressor`` (which keeps a DEFLATE window in its own
 /// buffers, apart from the pool's carry region), and copies the output into pool buffers, each filled to
 /// ``BlockBufferPool/blockCapacity`` (the last may be shorter): every block but the last is full, as the walkers'

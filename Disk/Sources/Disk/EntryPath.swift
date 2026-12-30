@@ -153,6 +153,40 @@ public struct EntryPath: ~Escapable {
 
     // MARK: Cleaning
 
+    /// Drops a name's empty and `.` components where it lies, a leading and a trailing `/` with them: tar's, cpio's, and LHA's names,
+    /// which are the same item without them (`d/./a`, `d//a`). `..` stays, for ``init(validating:)-(RawSpan)`` to refuse. Nothing is
+    /// allocated, and a valid path isn't touched.
+    ///
+    /// - Parameters:
+    ///   - bytes: What holds the name.
+    ///   - range: The name in `bytes`.
+    /// - Returns: Where the name ends now: it starts where it did. (What's after it, up to `range.upperBound`, is left over.)
+    public static func dropEmptyComponents(of bytes: inout [UInt8], in range: Range<Int>) -> Int {
+        if isValid(bytes.span.bytes.extracting(range)) { return range.upperBound }
+        var write = range.lowerBound, read = range.lowerBound
+        while read < range.upperBound {
+            var next = read
+            while next < range.upperBound, bytes[next] != 0x2F {
+                next += 1
+            }
+            let length = next - read
+            if length > 0, !(length == 1 && bytes[read] == 0x2E) {
+                if write > range.lowerBound {
+                    bytes[write] = 0x2F
+                    write += 1
+                }
+                if write != read {
+                    for index in 0..<length {
+                        bytes[write + index] = bytes[read + index]
+                    }
+                }
+                write += length
+            }
+            read = next + 1
+        }
+        return write
+    }
+
     /// What ``sanitize(_:into:)`` did.
     public struct Sanitized: Sendable, Equatable {
         /// Bytes written to the output.

@@ -243,7 +243,7 @@ extension HTTP2ClientConnection {
             if !ack {
                 try reply(17)
                 append(17) { writer throws(BytesError) in try HTTP2FrameWriter.writePing(opaqueData, ack: true, to: &writer) }
-            }
+            } else if opaqueData == Self.measuringPing { didAnswer(bySettings: false) }
             return .proceed
         case let .windowUpdate(stream, increment):
             try countIdleFrame()
@@ -273,6 +273,7 @@ extension HTTP2ClientConnection {
             // Of SETTINGS sent. One more is no more allowed than a CONTINUATION of nothing.
             guard unacknowledgedSettings > 0 else { throw .connection(.protocolError) }
             unacknowledgedSettings &-= 1
+            didAnswer(bySettings: true)
             return
         }
         let old = peerSettings
@@ -451,6 +452,15 @@ extension HTTP2ClientConnection {
 
     /// Forgets a stream closed at both ends, or by the server.
     mutating func remove(at slot: Int) {
+        if options.windowsFollowPath { return removeWithWindow(at: slot) }
+        streams.swapAt(slot, streams.count &- 1)
+        streams.removeLast()
+    }
+
+    /// (All of it out of line: a call before the rest had every other connection's streams pay for its frame.)
+    @inline(never)
+    private mutating func removeWithWindow(at slot: Int) {
+        receiveWindow.didEnd(UInt64(streams[slot].id))
         streams.swapAt(slot, streams.count &- 1)
         streams.removeLast()
     }

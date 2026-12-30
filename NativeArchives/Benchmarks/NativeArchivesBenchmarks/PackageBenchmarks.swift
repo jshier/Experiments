@@ -1,4 +1,5 @@
 import Benchmark
+import BytesBenchmarkCores
 import BytesTestSupport
 import Disk
 import Foundation
@@ -24,8 +25,8 @@ func packageBenchmarks() {
         ) { (benchmark: Benchmark) async throws in
             let archive = try await Archive.open(at: FilePath(path.path))
             defer { archive.close() }
-            // One writer and one decoder: the counts then don't depend on the machine or on who wakes first.
-            var options = ArchiveOptions()
+            // A machine of one core, one writer and one decoder: the counts then don't depend on the machine or on who wakes first.
+            var options = ArchiveOptions(resources: MeasuredCores.one.resources)
             options.disk.writers = 1
             options.read.decodeThreads = 1
             benchmark.startMeasurement()

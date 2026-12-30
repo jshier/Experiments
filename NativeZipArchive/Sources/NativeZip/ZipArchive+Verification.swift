@@ -16,6 +16,7 @@ public extension ZipArchive {
     ///   - entries: The entries to check; all of the archive's by default.
     ///   - maxConcurrency: The most entries to decompress at once: every core by default.
     ///   - password: The password, for encrypted entries.
+    ///   - resources: The machine that a large entry's decoders are chosen for: one that's most of what's left is decoded by several tasks.
     /// - Returns: The entries that failed and why (the errors of ``contents(of:using:password:_:)-77zt7``), in the
     ///   order given, each with the path it would be extracted to (`archive` is this archive's ``path``). Empty means
     ///   every entry is intact.
@@ -25,11 +26,24 @@ public extension ZipArchive {
     func verify(
         _ entries: [ZipEntry]? = nil,
         maxConcurrency: Int = SystemResources.current.cores,
-        password: String? = nil
+        password: String? = nil,
+        resources: SystemResources = .current
+    ) async throws(ZipError) -> [ZipExtractionFailure] {
+        try await verify(entries, maxConcurrency: maxConcurrency, password: password, resources: resources, onSplit: nil)
+    }
+
+    /// The same, calling `onSplit` when several tasks begin to decode an entry, with its size (for tests: nothing else shows it).
+    @concurrent
+    package func verify(
+        _ entries: [ZipEntry]? = nil, maxConcurrency: Int, password: String? = nil, resources: SystemResources, onSplit: (@Sendable (_ size: UInt64) -> Void)?
     ) async throws(ZipError) -> [ZipExtractionFailure] {
         // Directories have nothing to check. (`checkEach` sizes the workers and orders the entries by their sizes.)
         let selected = entries ?? self.entries
-        let checks = EntryChecks(archive: self, entries: selected, password: password.map(SecretBytes.init(utf8Of:)), readsWhole: selected.count >= self.entries.count)
+        let checks = EntryChecks(
+            archive: self, entries: selected, password: password.map(SecretBytes.init(utf8Of:)), readsWhole: selected.count >= self.entries.count,
+            resources: resources, decoders: maxConcurrency, onSplit: onSplit
+        )
+        checks.shares.add(selected.reduce(0) { $0 &+ $1.decodingWork })
         guard let failures = await checkEach(checks, workers: maxConcurrency) else {
             throw .cancelled
         }
@@ -44,6 +58,32 @@ public extension ZipArchive {
     @inline(never)
     fileprivate func check(_ entries: [ZipEntry], at index: Int, with decoder: inout ZipDecoder) throws(ZipError) {
         try contents(of: entries[index], using: &decoder) { _ in }
+    }
+
+    /// The same of a large one, whose bytes are taken off what's left as they come.
+    @inline(never)
+    fileprivate func check(_ entries: [ZipEntry], at index: Int, with decoder: inout ZipDecoder, _ part: inout DecodingShares.Part) throws(ZipError) {
+        try contents(of: entries[index], using: &decoder) { part.add($0.byteCount) }
+    }
+
+    /// Decodes an entry with several tasks and checks it.
+    ///
+    /// - Returns: `false` if it can't be split: nothing was read.
+    fileprivate nonisolated(nonsending) func checkInLanes(
+        _ entry: ZipEntry, _ part: inout DecodingShares.Part, on system: SystemResources, readsWhole: Bool, onSplit: (@Sendable (UInt64) -> Void)?
+    ) async throws(ZipError) -> Bool {
+        let file: MappedFile, payload: Range<Int>
+        if volumes != nil {
+            let place = try locatePayload(of: entry)
+            guard !place.isCut else { return false }
+            (file, payload) = (place.file, place.range)
+        } else {
+            (file, payload) = try (self.file, payloadRange(of: entry))
+        }
+        guard let source = Self.laneSource(for: entry, payload, in: file, lanes: part.lanes, on: system, into: .memory, readsWhole: readsWhole) else { return false }
+        onSplit?(entry.uncompressedSize)
+        try await Self.read(entry, from: source, &part, failure: { $0 }) { _ throws(ZipError) in }
+        return true
     }
 
     /// Whether `password` passes `entry`'s password check: the traditional cipher's check byte, or AES's
@@ -94,6 +134,10 @@ private struct EntryChecks: ItemChecker {
     /// The password's UTF-8, which every worker's decoder shares.
     let password: SecretBytes?
     let readsWhole: Bool
+    let resources: SystemResources
+    let decoders: Int
+    let onSplit: (@Sendable (UInt64) -> Void)?
+    let shares = DecodingShares()
 
     var itemCount: Int { entries.count }
 
@@ -108,7 +152,15 @@ private struct EntryChecks: ItemChecker {
 
     nonisolated(nonsending) func check(_ item: Int, with decoder: inout ZipDecoder) async -> ItemCheck<ZipError> {
         do throws(ZipError) {
-            try archive.check(entries, at: item, with: &decoder)
+            let work = entries[item].decodingWork
+            if work >= DecodingShares.leastByteCount {
+                var part = shares.begin(work, on: resources, atMost: decoders)
+                if part.lanes > 1, try await archive.checkInLanes(entries[item], &part, on: resources, readsWhole: readsWhole, onSplit: onSplit) { return .intact }
+                try archive.check(entries, at: item, with: &decoder, &part)
+            } else {
+                shares.begin(work, batched: &decoder.begunWork)
+                try archive.check(entries, at: item, with: &decoder)
+            }
             return .intact
         } catch {
             // A decoder stopped by the task's cancellation didn't check its entry (none throws `.cancelled` today; one that

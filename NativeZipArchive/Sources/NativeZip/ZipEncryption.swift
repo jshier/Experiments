@@ -87,6 +87,8 @@ enum WinZipAES {
     static func saltSize(bits: Int) -> Int { bits / 16 }
     static var verifierSize: Int { 2 }
     static var macSize: Int { 10 }
+    /// PBKDF2's, for every key size.
+    static var iterationCount: Int { 1000 }
 
     /// The PBKDF2-HMAC-SHA1 output (1,000 iterations): the encryption key, the authentication key, then the
     /// 2-byte password verifier, at most 66 bytes (for 256-bit keys).
@@ -94,7 +96,7 @@ enum WinZipAES {
         var derived = InlineArray<66, UInt8>(repeating: 0)
         var bytes = derived.mutableBytes
         var used = bytes._mutatingExtracting(0..<(2 * (bits / 8) + verifierSize))
-        PBKDF2.deriveKey(SHA1.self, password: password, salt: salt, iterations: 1000, into: &used)
+        PBKDF2.deriveKey(SHA1.self, password: password, salt: salt, iterations: iterationCount, into: &used)
         // (Beside a thousand iterations, clearing the stack they used costs nothing.)
         eraseDeadStack()
         return derived
@@ -104,11 +106,20 @@ enum WinZipAES {
     static func verify(_ payload: RawSpan, bits: Int, password: RawSpan) -> Bool {
         let saltSize = saltSize(bits: bits)
         guard payload.byteCount >= saltSize + verifierSize else { return false }
-        var derived = deriveKeys(salt: payload.extracting(0..<saltSize), bits: bits, password: password)
-        defer { secureZero(&derived) }
-        let keyBytes = bits / 8
-        return constantTimeEquals(derived.span.bytes.extracting((2 * keyBytes)..<(2 * keyBytes + verifierSize)),
-                                  payload.extracting(saltSize..<(saltSize + verifierSize)))
+        // The verifier follows the two keys, within one of PBKDF2's blocks for every key size: only that block is derived,
+        // not the keys before it. (In a frame of its own, cleared with the stack below it.)
+        let (index, offset) = (2 * (bits / 8)).quotientAndRemainder(dividingBy: SHA1.digestByteCount)
+        return erasingDeadStack {
+            var chain = PBKDF2.Chain<SHA1>(password: password, salt: payload.extracting(0..<saltSize), blockIndex: UInt32(index + 1))
+            defer { chain.wipe() }
+            chain.iterate(iterationCount - 1)
+            var block = InlineArray<20, UInt8>(repeating: 0)
+            defer { secureZero(&block) }
+            var bytes = block.mutableBytes
+            chain.value(into: &bytes)
+            return constantTimeEquals(block.span.bytes.extracting(offset..<(offset + verifierSize)),
+                                      payload.extracting(saltSize..<(saltSize + verifierSize)))
+        }
     }
 
     /// Checks the password and the whole payload's authentication code, and returns a decryptor for the

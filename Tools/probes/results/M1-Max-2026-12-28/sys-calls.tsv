@@ -1,0 +1,46 @@
+call	ns	best_ns	spread_pct
+clock (no system call)	10.3	10.2	3.1
+getppid	111	110	1.1
+fstat	346	342	2.4
+stat	1443	1423	1.2
+open + close	11244	11099	1.6
+pread 4 KB, cached	520	515	3.6
+pread 256 KB, cached	8201	8072	5.2
+pwrite 4 KB, cached	1049	1019	2.4
+create a file + close	59993	58079	6.1
+utimes	11598	11255	30.9
+setxattr 32 B	15190	14743	29.7
+list a directory of 100	51054	48858	21.8
+rename	83644	77168	7.1
+clonefile 256 KB	126716	116781	3.2
+unlink	34802	32065	10.1
+mkdir	57359	47928	11.5
+rmdir	69187	64401	5.6
+mmap + munmap a page	513	498	1.9
+first write to a page	832	726	9.2
+kevent: nothing ready	11446	11302	1.0
+kevent: watch + forget a socket	658	639	3.1
+kevent: a socket is ready	277	276	3.8
+poll: a socket is ready	547	541	2.8
+kevent64: nothing ready, told not to wait	200	197	0.9
+poll: nothing ready	7227	6595	11.5
+recv: nothing there	265	258	2.5
+thread: create + join	20411	19720	5.9
+thread: wake another, be woken	2838	2771	2.6
+process: posix_spawn + wait	1208096	1155446	7.8
+udp: send 1,200 B, connected	3616	3092	4.9
+udp: recv 1,200 B	848	827	2.9
+udp: sendmsg_x, each of 32 × 1,200 B	2909	2486	7.4
+udp: recvmsg_x, each of 32 × 1,200 B	484	477	2.9
+udp: sendto 1,200 B, unconnected	7637	6915	2.3
+udp: socket	1021	817	25.3
+udp: connect	4521	3867	16.0
+udp: close, connected	2094	1196	37.3
+udp: bind, any port	1121	1060	7.2
+setsockopt SO_RCVBUF	332	329	0.6
+getsockname	264	261	1.2
+tcp: socket	1792	1140	18.6
+tcp: connect + accept	80715	73583	3.9
+tcp: close, with a reset	5835	3873	21.1
+unix: socketpair + close both	1389	1335	3.0
+udp: socket + connect + close beside 1,000	11440	6800	21.5

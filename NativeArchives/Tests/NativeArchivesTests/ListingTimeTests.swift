@@ -40,4 +40,32 @@ struct ListingTimeTests {
         }
         #expect(mismatches == [])
     }
+
+    /// `unwrap list -j`'s dates against Foundation's, which they were until 2026-12-29: before 1970, to the end of a second, past the year 9999.
+    @Test func datesInUTCMatchFoundation() {
+        func text(_ time: Timestamp) -> String {
+            var text = ""
+            ListingTime.withUTCText(of: time) { text = String(copying: $0) }
+            return text
+        }
+        // From 1582-10-15 (before it Foundation has the Julian calendar) to the year 60056, a FILETIME's last.
+        let first: Int64 = -12_219_292_800, last: Int64 = 1_833_029_933_770
+        let edges: [UInt32] = [0, 1, 100, 500_000_000, 999_999_000, 999_999_800, 999_999_880, 999_999_881, 999_999_900, 999_999_999]
+        var random = SplitMix64(seed: 0x1508)
+        var times = [first, last, -1, 0, 1, 978_307_199, 978_307_200, 253_402_300_799, 253_402_300_800, 1_700_000_000, Int64(Int32.min)]
+        times += (0..<300).map { _ in first + Int64(random.next() % UInt64(last - first + 1)) }
+        times += (0..<300).map { _ in Int64(random.next() % 8_000_000_000) - 4_000_000_000 }
+        var mismatches: [String] = []
+        for seconds in times {
+            for nanoseconds in edges {
+                let actual = text(Timestamp(seconds: seconds, nanoseconds: nanoseconds))
+                let expected = Date(timeIntervalSince1970: Double(seconds) + Double(nanoseconds) / 1e9).formatted(.iso8601)
+                if actual != expected { mismatches.append("\(seconds).\(nanoseconds): \(actual), expected \(expected)") }
+            }
+        }
+        #expect(mismatches == [])
+        // No time traps.
+        #expect(text(Timestamp(seconds: .max)).hasSuffix("Z") && text(Timestamp(seconds: .min)).hasPrefix("-"))
+        #expect(text(Timestamp(seconds: -12_219_292_801)) == "1582-10-14T23:59:59Z")
+    }
 }

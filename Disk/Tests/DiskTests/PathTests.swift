@@ -52,6 +52,25 @@ import Testing
         }
     }
 
+    /// Every name of up to seven of these bytes, and some longer ones: what's left are its components that aren't empty or `.`.
+    @Test func dropsEmptyComponentsInPlace() {
+        func check(_ name: String) {
+            let expected = name.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+            let before = Array("before/./".utf8), after = Array("/./after".utf8)
+            var bytes = before + name.utf8 + after
+            let end = EntryPath.dropEmptyComponents(of: &bytes, in: before.count..<(before.count + name.utf8.count))
+            #expect(String(decoding: bytes[before.count..<end], as: UTF8.self) == expected, "\(name)")
+            #expect(bytes.starts(with: before) && bytes.suffix(after.count).elementsEqual(after), "\(name)")
+        }
+        var names = [""]
+        for _ in 0..<7 {
+            names.forEach(check)
+            names = names.flatMap { name in ["/", ".", "a"].map { name + $0 } }
+        }
+        names.forEach(check)
+        for name in ["a-longer-folder/./with-a-dot/.hidden//file.txt", "/a/.../..b/../c./.", String(repeating: "./", count: 700) + "x"] { check(name) }
+    }
+
     @Test(arguments: [
         ("/etc/passwd", "etc/passwd", true), ("../../x", "x", true), ("a/./b//c/", "a/b/c", false), ("a/../b", "a/b", true),
         ("..", "", true), ("plain/name", "plain/name", false), ("a\0hidden", "a", false),

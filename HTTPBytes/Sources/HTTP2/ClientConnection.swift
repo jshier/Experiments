@@ -73,7 +73,7 @@ public struct HTTP2ClientConnection: ~Copyable {
         /// At this much of its window or less, DATA may have to open it; -1 where DATA never does.
         var lowWindow: Int
 
-        /// Whether its window opens with what ``HTTP2ClientConnection/didConsume(_:on:)`` counts, not with what arrives.
+        /// Whether its window opens with what ``HTTP2ClientConnection/didConsume(_:on:now:)`` counts, not with what arrives.
         var holdsWindow: Bool { lowWindow < 0 }
     }
 
@@ -89,6 +89,11 @@ public struct HTTP2ClientConnection: ~Copyable {
         var ownByteCount = 0
         var bodyByteCount = 0
         var stream: UInt32 = 0
+    }
+
+    /// How far the measuring of a round trip is.
+    enum Measuring {
+        case off, queued, sent, answered
     }
 
     /// Where in the received bytes ``next(in:consumed:)`` is.
@@ -155,6 +160,12 @@ public struct HTTP2ClientConnection: ~Copyable {
 
     var connectionSendWindow = 65_535
     var connectionReceiveWindow: Int
+    /// How much of the windows that open with what's consumed the server is told of.
+    var receiveWindow = ReceiveWindow()
+    /// The least round trip there was, in nanoseconds, 0 before the first; and when what measures the next one went out.
+    private var leastRoundTrip: UInt64 = 0, measuringTime: UInt64 = 0
+    /// The SETTINGS measure the first one, a PING each other. Only for windows that follow the path.
+    var measuring = Measuring.off, isMeasuredBySettings = true
     /// The largest stream the server will process, from GOAWAY.
     var lastProcessedStream: UInt32?
     /// Whether streams past it are still to be reported.
@@ -188,12 +199,14 @@ public struct HTTP2ClientConnection: ~Copyable {
     public init(options: HTTP2ClientOptions = HTTP2ClientOptions()) {
         precondition(options.streamWindowSize >= 0 && options.streamWindowSize <= Self.maximumWindow, "a window is 0 through 2³¹ − 1")
         precondition(options.opensWindowsOnArrival || options.streamWindowSize > 0, "a window that opens with what's consumed needs something to consume")
+        precondition(!options.windowsFollowPath || !options.opensWindowsOnArrival, "windows that follow the path open with what's consumed")
         precondition(options.tunnelWindowSize > 0 && options.tunnelWindowSize <= Self.maximumWindow, "a tunnel's window is 1 through 2³¹ − 1")
         precondition(options.connectionWindowSize >= 65_535 && options.connectionWindowSize <= Self.maximumWindow,
                      "a connection's window is 65,535 through 2³¹ − 1: it starts there, and only grows")
         precondition(options.maximumFrameSize >= 16_384 && options.maximumFrameSize <= 0xFF_FFFF, "a maximum frame size is 2¹⁴ through 2²⁴ − 1")
         self.options = options
         initialWindowSize = options.streamWindowSize
+        if options.windowsFollowPath { measuring = .queued }
         parser = HTTP2FrameParser(maximumFrameSize: options.maximumFrameSize)
         decoder = HPACKDecoder(maximumTableSize: options.headerTableSize, maximumHeaderListSize: options.maximumHeaderListSize)
         block = HTTP2FieldBlockBuffer(maximumByteCount: 2 * options.maximumHeaderListSize)
@@ -263,7 +276,7 @@ public struct HTTP2ClientConnection: ~Copyable {
     /// Opens a stream for another protocol, with an extended CONNECT (RFC 8441): WebSocket's `websocket`, say. If the response is a 2xx, the stream's
     /// data both ways is the protocol's; any other is a response like any.
     ///
-    /// The server's window for the stream, ``HTTP2ClientOptions/tunnelWindowSize``, opens again as ``didConsume(_:on:)`` says, not as data arrives: a
+    /// The server's window for the stream, ``HTTP2ClientOptions/tunnelWindowSize``, opens again as ``didConsume(_:on:now:)`` says, not as data arrives: a
     /// protocol's messages can wait for whoever reads them, while the connection's other streams go on. (If it's smaller than an ordinary stream's, the first
     /// tunnel lowers SETTINGS_INITIAL_WINDOW_SIZE, and the ordinary streams' windows are made up for one by one.)
     ///
@@ -442,22 +455,66 @@ public struct HTTP2ClientConnection: ~Copyable {
     /// Says that `byteCount` more bytes of a stream's data are done with: a tunnel's (``openTunnel(protocol:scheme:authority:path:fields:)``), or, without
     /// ``HTTP2ClientOptions/opensWindowsOnArrival``, any one's. Once that's half a window, the server gets room for as many again, unless what it has left covers
     /// the rest of the response. For any other stream, and one that's over, nothing.
-    public mutating func didConsume(_ byteCount: Int, on stream: HTTP2StreamID) {
+    ///
+    /// With ``HTTP2ClientOptions/windowsFollowPath`` a long response's server gets less, by the time and the round trip (``wantsTime``).
+    ///
+    /// - Parameter now: The time in nanoseconds, by any clock that only goes on; 0 for unknown: then nothing is measured.
+    public mutating func didConsume(_ byteCount: Int, on stream: HTTP2StreamID, now: UInt64 = 0) {
         precondition(byteCount >= 0, "consumed a negative number of bytes")
         guard failure == nil, let slot = slot(of: stream.rawValue), streams[slot].holdsWindow, !streams[slot].hasReceivedEnd else { return }
-        let window = streams[slot].isTunnel ? options.tunnelWindowSize : options.streamWindowSize, remaining = streams[slot].remainingContent
+        let isTunnel = streams[slot].isTunnel, window = isTunnel ? options.tunnelWindowSize : options.streamWindowSize, remaining = streams[slot].remainingContent
         let consumed = streams[slot].consumed &+ byteCount
         precondition(consumed <= window &- streams[slot].receiveWindow, "consumed more than arrived")
+        let credit = options.windowsFollowPath && !isTunnel ? followingCredit(byteCount, consumed, on: stream, now) : consumed >= window &- window &>> 1 ? consumed : 0
         // (With room for a frame of padding, as where data opens it.)
-        guard consumed >= window &- window &>> 1, remaining < 0 || streams[slot].receiveWindow &- 256 < remaining else {
+        guard credit > 0, remaining < 0 || streams[slot].receiveWindow &- 256 < remaining else {
             streams[slot].consumed = consumed
             return
         }
-        streams[slot].consumed = 0
-        streams[slot].receiveWindow &+= consumed
+        streams[slot].consumed = consumed &- credit
+        streams[slot].receiveWindow &+= credit
         // (Not a reply: only what this end reads brings another.)
-        appendWindowUpdate(consumed, stream: stream.rawValue)
+        appendWindowUpdate(credit, stream: stream.rawValue)
     }
+
+    /// What a response's server is told of where windows follow the path.
+    private mutating func followingCredit(_ byteCount: Int, _ consumed: Int, on stream: HTTP2StreamID, _ now: UInt64) -> Int {
+        let window = options.streamWindowSize
+        let begins = now > 0 && receiveWindow.didConsume(byteCount, withheld: consumed, of: window, on: UInt64(stream.rawValue), now: now, roundTrip: leastRoundTrip)
+        // (With much on its way it takes longer than the way does: that's why the SETTINGS came first. But they may have been unlucky.)
+        if begins, measuring == .off {
+            (measuring, isMeasuredBySettings) = (.queued, false)
+            append(17) { writer throws(BytesError) in try HTTP2FrameWriter.writePing(Self.measuringPing, ack: false, to: &writer) }
+        }
+        return receiveWindow.credit(withheld: consumed, of: window)
+    }
+
+    /// Whether ``measureRoundTrip(now:)`` has something to do. Never without ``HTTP2ClientOptions/windowsFollowPath``.
+    ///
+    /// Round trips are measured to the server itself, whatever proxies are on the way: from this end's SETTINGS, which go out before anything can wait on the path, to their
+    /// acknowledgement; and with a PING when a response turns out to be long. The least of them counts.
+    public var wantsTime: Bool { @inline(__always) get { measuring == .queued || measuring == .answered } }
+
+    /// Says what time it is, in the nanoseconds of ``didConsume(_:on:now:)``: when ``wantsTime`` is set, each time before what's queued is sent, and once what was received is read.
+    public mutating func measureRoundTrip(now: UInt64) {
+        switch measuring {
+        case .queued: (measuring, measuringTime) = (.sent, now)
+        case .answered:
+            let roundTrip = now > measuringTime ? now &- measuringTime : 1
+            leastRoundTrip = leastRoundTrip == 0 ? roundTrip : Swift.min(leastRoundTrip, roundTrip)
+            measuring = .off
+        case .off, .sent: break
+        }
+    }
+
+    /// The answer is here. (Of what went out without anybody saying when, it says nothing.)
+    mutating func didAnswer(bySettings: Bool) {
+        guard measuring != .off, isMeasuredBySettings == bySettings else { return }
+        measuring = measuring == .queued ? .off : .answered
+    }
+
+    /// What a PING has that measures a round trip. (``ping()``'s has 0.)
+    static var measuringPing: UInt64 { 1 }
 
     /// Tells the connection what time it is, which it can't see itself: each tenth of a second since the last call forgives the server a frame that carries
     /// nothing (``HTTP2ClientOptions/maximumIdleFrameCount``). Without it, a connection on which nothing but pings comes would be closed in the end. As often as
@@ -471,6 +528,14 @@ public struct HTTP2ClientConnection: ~Copyable {
         guard failure == nil, let slot = slot(of: stream.rawValue) else { return }
         abandon(at: slot)
         appendResetStream(stream, code)
+    }
+
+    /// Queues a PING, which a server answers at once whatever it's busy with: for whoever wonders whether it's still there. (Any byte from it says so: the answer isn't an
+    /// event. How often one may be sent is the server's to say, and it needn't: some close the connection after a few with nothing in between.)
+    public mutating func ping() {
+        guard failure == nil else { return }
+        idleFrames.count = Swift.max(0, idleFrames.count &- 1)
+        append(17) { writer throws(BytesError) in try HTTP2FrameWriter.writePing(0, ack: false, to: &writer) }
     }
 
     /// Queues GOAWAY, before closing: no new streams (those open go on, if the connection stays).

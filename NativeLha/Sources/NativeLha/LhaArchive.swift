@@ -155,7 +155,7 @@ public struct LhaArchive: Sendable {
                 end = bar
             }
         }
-        let clean = NameDecoder.clean(&names, from: start, to: end)
+        let clean = EntryPath.dropEmptyComponents(of: &names, in: start..<end)
         // A link's target stays after its path, whatever it is.
         if record.kind != .symbolicLink { names.removeSubrange(clean...) }
         record.path = start..<clean

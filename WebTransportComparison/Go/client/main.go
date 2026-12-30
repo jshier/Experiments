@@ -14,6 +14,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +38,8 @@ var (
 	count    = flag.Int64("count", 0, "how many; bytes for download and upload")
 	size     = flag.Int("size", 0, "bytes in each")
 	parallel = flag.Int("parallel", 0, "at a time")
+	sockets  = flag.String("sockets", "shared", "shared by all sessions, or own: one for each")
+	servers  = flag.Int("servers", 1, "how many there are, at the URL's port and those after it")
 )
 
 func or[T comparable](value, otherwise T) T {
@@ -45,13 +49,33 @@ func or[T comparable](value, otherwise T) T {
 	return value
 }
 
-// All sessions' connections on one socket, as quinn's endpoint has them.
+// All sessions' connections on one socket, as quinn's endpoint has them, or each on its own.
 var transport webtransport.Transport
 
-var fullHandshakes atomic.Int64
+var fullHandshakes, socketCount atomic.Int64
 
-func connect(path string) *webtransport.Session {
-	_, s, err := transport.Dial(none, strings.TrimSuffix(*url, "/")+path, nil)
+// For compare, which says what everybody did.
+func tell() {
+	fmt.Fprintf(os.Stderr, "full handshakes: %d\nsockets: %d\n", fullHandshakes.Load(), socketCount.Load())
+}
+
+func newTransport() *quic.Transport {
+	socketCount.Add(1)
+	return &quic.Transport{Conn: measure.Socket("0.0.0.0:0")}
+}
+
+func connect(path string) *webtransport.Session { return connectTo(0, path) }
+
+// The server that many ports after the URL's.
+func connectTo(server int, path string) *webtransport.Session {
+	address := strings.TrimSuffix(*url, "/")
+	if server > 0 {
+		colon := strings.LastIndex(address, ":")
+		port, err := strconv.Atoi(address[colon+1:])
+		must(err)
+		address = fmt.Sprint(address[:colon+1], port+server)
+	}
+	_, s, err := transport.Dial(none, address+path, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
 		os.Exit(1)
@@ -66,18 +90,28 @@ func open(s *webtransport.Session) *webtransport.Stream {
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "wt-go SCENARIO --url https://127.0.0.1:PORT [--count N] [--size B] [--parallel P] [--certificate-hash HEX]")
+	// (Options come before the scenario, after it, or both.)
+	must(flag.CommandLine.Parse(os.Args[1:]))
+	if flag.NArg() == 0 {
+		fmt.Fprintln(os.Stderr, "wt-go SCENARIO --url https://127.0.0.1:PORT [--count N] [--size B] [--parallel P] [--certificate-hash HEX] [--sockets shared|own] [--servers N]")
 		os.Exit(2)
 	}
-	scenario := os.Args[1]
-	must(flag.CommandLine.Parse(os.Args[2:]))
+	scenario := flag.Arg(0)
+	must(flag.CommandLine.Parse(flag.Args()[1:]))
 	// (Without a cache no session is resumed.)
 	var sessions tls.ClientSessionCache
 	if scenario == "setup-resumed" {
 		sessions = tls.NewLRUClientSessionCache(0)
 	}
-	quicTransport := &quic.Transport{Conn: measure.Socket("0.0.0.0:0")}
+	var shared *quic.Transport
+	switch *sockets {
+	case "shared":
+		shared = newTransport()
+	case "own":
+	default:
+		fmt.Fprintln(os.Stderr, "no sockets", *sockets)
+		os.Exit(2)
+	}
 	transport = webtransport.Transport{
 		QUICConfig: measure.Config(),
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ClientSessionCache: sessions, VerifyConnection: func(state tls.ConnectionState) error {
@@ -95,7 +129,16 @@ func main() {
 				return nil, err
 			}
 			tlsConfig.ServerName = strings.Split(address, ":")[0]
-			return quicTransport.DialEarly(ctx, a, tlsConfig, config)
+			if shared != nil {
+				return shared.DialEarly(ctx, a, tlsConfig, config)
+			}
+			own := newTransport()
+			conn, err := own.DialEarly(ctx, a, tlsConfig, config)
+			if err == nil {
+				// (The transport doesn't close a socket it was given.)
+				context.AfterFunc(conn.Context(), func() { own.Close(); own.Conn.Close() })
+			}
+			return conn, err
 		},
 	}
 	run(scenario)
@@ -105,21 +148,84 @@ func run(scenario string) {
 	switch scenario {
 	case "echo":
 		check(connect("/echo"))
-	case "setup", "setup-resumed":
+	case "setup", "setup-resumed", "setup-servers":
 		n := or(*count, 200)
-		for range max(1, min(n/10, 20)) {
-			connect("/echo").CloseWithError(0, "")
+		for i := range max(1, min(n/10, 20)) {
+			connectTo(int(i)%*servers, "/echo").CloseWithError(0, "")
 		}
 		trips := make([]time.Duration, 0, n)
 		m := measure.Start()
-		for range n {
+		for i := range n {
 			since := time.Now()
-			s := connect("/echo")
+			s := connectTo(int(i)%*servers, "/echo")
 			trips = append(trips, time.Since(since))
 			s.CloseWithError(0, "")
 		}
 		m.End(name, scenario, n, time.Time{}, trips, -1)
-		fmt.Fprintf(os.Stderr, "full handshakes: %d\n", fullHandshakes.Load())
+		tell()
+	// `parallel` at a time, each closed before that one's next.
+	case "setup-parallel":
+		n, p := or(*count, 400), or(*parallel, 16)
+		setups(n/10, p)
+		m := measure.Start()
+		trips := setups(n, p)
+		m.End(name, scenario, n, time.Time{}, trips, -1)
+		tell()
+	// All of them open in the end, each with a datagram there and back.
+	case "open-many":
+		n, p := or(*count, 1_000), or(*parallel, 16)
+		connect("/echo").CloseWithError(0, "")
+		var started atomic.Int64
+		var group sync.WaitGroup
+		opened, trips := make([]*webtransport.Session, n), make([]time.Duration, n)
+		m := measure.Start()
+		for range p {
+			group.Go(func() {
+				for i := started.Add(1) - 1; i < n; i = started.Add(1) - 1 {
+					opened[i] = connect("/echo")
+					one, _ := datagramTrips(opened[i], 1, 1, 32)
+					trips[i] = one[0]
+				}
+			})
+		}
+		group.Wait()
+		m.End(name, scenario, n, time.Time{}, trips, -1)
+		runtime.KeepAlive(opened)
+		tell()
+	// `count` bytes in all, over a stream each of `parallel` sessions.
+	case "download-sessions":
+		n, p := or(*count, 256<<20), or(*parallel, 8)
+		var sessions []*webtransport.Session
+		for range p {
+			sessions = append(sessions, connect("/source"))
+		}
+		downloads := func(share int64) {
+			var group sync.WaitGroup
+			for _, s := range sessions {
+				group.Go(func() { transfer(s, true, share, 1) })
+			}
+			group.Wait()
+		}
+		share := n / int64(p)
+		downloads(share / 8)
+		m := measure.Start()
+		downloads(share)
+		m.End(name, scenario, share*int64(p), time.Time{}, nil, -1)
+		tell()
+	// Trips on one session while another downloads.
+	case "trip-beside-load":
+		n, b := or(*count, 2_000), or(*size, 32)
+		s, busy := connect("/echo"), connect("/source")
+		go func() {
+			for {
+				transfer(busy, true, 64<<20, 1)
+			}
+		}()
+		datagramTrips(s, 0, n/10, b)
+		m := measure.Start()
+		trips, lost := datagramTrips(s, n, n, b)
+		m.End(name, scenario, n, time.Time{}, trips, lost)
+		tell()
 	case "datagram-trip":
 		n, b := or(*count, 10_000), or(*size, 32)
 		s := connect("/echo")
@@ -215,6 +321,28 @@ func check(s *webtransport.Session) {
 		return otherwise
 	}
 	fmt.Printf("%s\techo\tstream %s\tdatagram %s\n", name, told(string(back) == "hello", "WRONG"), told(string(d) == "datagram", "LOST"))
+}
+
+func setups(count int64, parallel int) (trips []time.Duration) {
+	var started atomic.Int64
+	var group sync.WaitGroup
+	var lock sync.Mutex
+	for range parallel {
+		group.Go(func() {
+			var own []time.Duration
+			for started.Add(1) <= count {
+				since := time.Now()
+				s := connect("/echo")
+				own = append(own, time.Since(since))
+				s.CloseWithError(0, "")
+			}
+			lock.Lock()
+			defer lock.Unlock()
+			trips = append(trips, own...)
+		})
+	}
+	group.Wait()
+	return trips
 }
 
 func exchange(s *webtransport.Session, payload, room []byte) {

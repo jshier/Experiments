@@ -6,7 +6,7 @@ the decisions behind it (made 2026-11-27 to 2026-12-19) and the inspection featu
 
 ## 1. The layer
 
-- **`Archive`** opens every format (`ArchiveFormat` detects by magic, then extension), and extracts, lists, verifies,
+- **`Archive`** opens every format (`ArchiveFormat` detects by magic, then extension, then a ZIP's end record), and extracts, lists, verifies,
   reads contents, and closes. Credentials are asked for before anything is made (`ArchiveError.credential`).
 - **Inside, a closed enum of readers** (`Archive.Reader`), not a public protocol: a fixed set, `Sendable`, no
   existential at the API. Behaviour sits behind it in a `package` protocol, **`ArchiveReading`**, with one adapter

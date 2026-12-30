@@ -175,6 +175,29 @@ public extension OrderedBlockSource {
             stop(Failure(.cancelled))
         }
     }
+
+    /// Decodes the whole stream (``withDecoding(onCancel:_:)``), handing `body` its blocks' bytes in order, on this task, each valid for the call.
+    ///
+    /// - Parameter failure: Makes a block's failure the caller's.
+    /// - Throws: The lowest failing block's, once those before it were handed out, or `body`'s, which ends the decoding.
+    nonisolated(nonsending) func forEachBlock<E: Error>(
+        failure: (Failure) -> E, _ body: nonisolated(nonsending) (_ bytes: RawSpan) async throws(E) -> Void
+    ) async throws(E) {
+        let pool = pool
+        let thrown: E? = await withDecoding { _ in
+            do throws(E) {
+                while true {
+                    let next: DecodedBlock?
+                    do throws(Failure) { next = try await self.nextBlock() } catch { throw failure(error) }
+                    guard let block = next else { return nil }
+                    try await body(pool.bytes(block.buffer.index, at: 0, count: block.rawSize))
+                }
+            } catch {
+                return error
+            }
+        }
+        if let thrown { throw thrown }
+    }
 }
 
 /// A block to decode: its place in the decoded stream and where its stored bytes are.
@@ -306,6 +329,12 @@ public protocol BlockReadingStage: BlockStage {
     /// Unsafe: the bytes must stay valid while the engine's tasks run.
     @unsafe func storedBytes(of job: BlockJob) -> UnsafeRawBufferPointer?
 
+    /// Says that a stream that ends at `end` will be read from `offset` on, in the memory that ``storedBytes(of:)`` gave: a stage that maps a file can have the disk
+    /// read it before each page is asked for. The default does nothing.
+    ///
+    /// - Returns: Where to call again: nothing changes before.
+    func willRead(from offset: Int, to end: Int) -> Int
+
     /// Checks block `job`'s stored bytes and may transform them into `destination` (`job.storedSize` bytes: the block's
     /// output when it's stored, the context's read buffer otherwise; empty when the context has none), which can be
     /// `stored` itself (in place). Returns whether it wrote `destination`: the bytes decoded from then on. The default
@@ -321,6 +350,9 @@ public protocol BlockReadingStage: BlockStage {
 public extension BlockReadingStage {
     @unsafe @inlinable
     func storedBytes(of job: BlockJob) -> UnsafeRawBufferPointer? { nil }
+
+    @inlinable
+    func willRead(from offset: Int, to end: Int) -> Int { end }
 
     @unsafe @inlinable
     func prepare(_ job: BlockJob, stored: UnsafeRawBufferPointer, into destination: UnsafeMutableRawBufferPointer) throws(Failure) -> Bool {

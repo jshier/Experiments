@@ -33,6 +33,8 @@ let package = Package(
                 .product(name: "BytesFoundation", package: "Bytes"),
                 // Every compression method: DEFLATE and Deflate64, bzip2, LZMA, xz, Zstandard.
                 .product(name: "BytesCompression", package: "BytesCompression"),
+                // A large entry decoded by several tasks.
+                .product(name: "BytesCompressionAsync", package: "BytesCompression"),
                 // WinZip AES: AES, HMAC-SHA1, PBKDF2.
                 .product(name: "BytesCrypto", package: "Bytes"),
                 // The handoff between a large entry's decoding task and its writer (`AsyncHandoff`).
@@ -47,6 +49,8 @@ let package = Package(
             dependencies: [
                 "NativeZip",
                 .product(name: "Disk", package: "Disk"),
+                // Describing a machine (`SystemResources`), for large entries' decoders.
+                .product(name: "BytesAsync", package: "Bytes"),
                 // Reading extracted trees: items, extended attributes, ACLs.
                 .product(name: "DiskTestSupport", package: "Disk"),
                 // `.diskLifetimes`.

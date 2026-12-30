@@ -122,15 +122,45 @@ public final class MappedFile: Sendable {
         )
     }
 
-    /// `file`'s descriptor, for the mapping to keep and close with itself; -1 when it isn't worth one, or enough are kept.
-    private static func keep(_ file: InputFile, count: Int) -> Int32 {
+    /// Maps all of `file`, which stays open and its owner's, and keeps a descriptor of its own to read ahead with (``readAhead(at:within:)``): for a reader that
+    /// would rather have a mapping than read, but opened the file already.
+    ///
+    /// - Throws: ``DiskError/system(_:path:_:)`` with `mmap`'s error, `ENOTSUP` for a split file; ``DiskError/endOfFile(_:)`` if the file has shrunk since it was opened.
+    public convenience init(readingAheadIn file: InputFile) throws(DiskError) {
+        guard !file.isSplit else { throw .system("mmap", path: file.path.string, .notSupported) }
+        let (base, lead): (UnsafeRawPointer?, Int)
+        do throws(Errno) {
+            // Unsafe: the mapping's address. Safe: handed straight to `self.init`, which owns it.
+            unsafe (base, lead) = try Self.map(file.descriptorForMapping, range: 0..<file.count, access: .random)
+        } catch {
+            throw .system("mmap", path: file.path.string, error)
+        }
+        // Unsafe: the mapping just made, `count` bytes after `lead`. Safe: owned from here by `self`.
+        unsafe self.init(base: base, count: file.count, lead: lead, descriptor: Self.keep(file, count: file.count, isShared: true))
+        try Self.checkLength(of: file, atLeast: file.count)
+    }
+
+    /// Checks, after mapping `file`, that it still had the bytes mapped: one cut short since it was opened has pages in its mapping that fault (`SIGBUS`), on APFS too,
+    /// which keeps only what was there when it was mapped.
+    static func checkLength(of file: InputFile, atLeast count: Int) throws(DiskError) {
+        var info = stat()
+        guard Sys.fstat(file.descriptorForMapping, &info) == 0 else { throw .system("stat", path: file.path.string, code: errno) }
+        guard info.st_size >= count else { throw .endOfFile(file.path.string) }
+    }
+
+    /// `file`'s descriptor (or a second one, of a file that's `isShared`), for the mapping to keep and close with itself; -1 when it isn't worth one, or enough are
+    /// kept.
+    private static func keep(_ file: InputFile, count: Int, isShared: Bool = false) -> Int32 {
         #if canImport(Darwin)
         guard count >= AskedStretches.minimumRun else { return -1 }
         guard keptDescriptors.add(1, ordering: .relaxed).newValue <= keptDescriptorLimit else {
             keptDescriptors.subtract(1, ordering: .relaxed)
             return -1
         }
-        return file.releaseDescriptor()
+        guard isShared else { return file.releaseDescriptor() }
+        let descriptor = Sys.duplicate(file.descriptorForMapping)
+        if descriptor < 0 { keptDescriptors.subtract(1, ordering: .relaxed) }
+        return descriptor
         #else
         // Linux's `madvise(MADV_WILLNEED)` starts the reads and returns: a descriptor would add nothing.
         return -1

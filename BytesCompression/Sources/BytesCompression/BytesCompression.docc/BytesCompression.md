@@ -34,6 +34,7 @@ when made and not again.
 - ``DeflateMessageDecoder``
 - ``ParallelDeflateEncoder``
 - ``ParallelDeflateDecoder``
+- ``ParallelInflater``
 - ``GzipHeader``
 
 ### Brotli and Zstandard

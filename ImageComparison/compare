@@ -1,0 +1,110 @@
+#!/bin/bash
+# compare — BytesImage against other PNG decoders, in memory, on one thread unless a name says otherwise.
+#
+# usage: ./compare [--no-build] [--time MS] [--per-kind N | --all] [native] [rgba] [programs]
+#
+#   native       pixels as the file has them (depth and channels; palettes' indexes)
+#   rgba         8-bit RGBA, not premultiplied
+#   programs     whole programs, each decoding one image to a file of raw pixels: Tools/compare-runs
+#                (without a name: all three)
+#   --time MS    how long each decoder decodes each image, over and over (default 8); the best time counts
+#   --per-kind N images of each kind (default 8, spread over its files); --all: all 2,848, for the checksums: --time 0 --all
+#   --no-build   don't build the programs first
+#
+# Every decoder's pixels are compared with libpng's, image by image: exit 1 if any differ (ImageIO's are only told: it converts
+# colors). Tables: millions of pixels a second by kind of image (all its pixels by all the time, and the geometric mean of the kinds),
+# then cycles and instructions a pixel. The raw lines stay in .build/results/.
+#
+# Needs: Tools/test-data fetch image-suite image-decoders; Homebrew's libpng, libspng, imagemagick, vips, ffmpeg; cargo.
+source "$(dirname "$0")/../Tools/lib/common.sh" || exit 2
+cd "$(dirname "$0")" || exit 2
+
+builds=yes time=8 perKind=8 forms=() programs=no
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --no-build) builds=no ;;
+    --time) time="${2:?--time needs milliseconds}"; shift ;;
+    --per-kind) perKind="${2:?--per-kind needs a number}"; shift ;;
+    --all) perKind=1000000 ;;
+    native | rgba) forms+=("$1") ;;
+    programs) programs=yes ;;
+    -h | --help) sed -n '2,19p' compare | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown argument $1 (--help lists them)" ;;
+    esac
+    shift
+done
+if [[ ${#forms[@]} -eq 0 && $programs == no ]]; then forms=(native rgba) programs=yes; fi
+
+suite=../TestData/image-suite decoders=../TestData/image-decoders
+[[ -d $suite && -d $decoders ]] || die "no images or decoders: Tools/test-data fetch image-suite image-decoders"
+mkdir -p .build/bin .build/results
+if [[ $builds == yes ]]; then
+    note "building"
+    flags="$(pkg-config --cflags --libs libpng spng)" || die "Homebrew's libpng and libspng aren't there"
+    frameworks="-framework ImageIO -framework CoreGraphics -framework CoreFoundation -framework Accelerate"
+    clang -O3 -mcpu=native -w -x c -c "$decoders/lodepng.cpp" -o .build/lodepng.o || exit 1
+    # shellcheck disable=SC2086 # Lists of flags.
+    clang -O3 -mcpu=native -w "-I$decoders" $flags C/peers.c .build/lodepng.o -lz $frameworks -o .build/bin/peers || exit 1
+    RUSTFLAGS="-C target-cpu=native" cargo build --quiet --release --target-dir .build/rust --manifest-path Rust/Cargo.toml || exit 1
+    swift build -c release --quiet --package-path Ours || exit 1
+fi
+
+# What the suite doesn't have: 16 bits, interlacing, grays with and without alpha. Made of three photos, once.
+if [[ ! -d .build/made ]]; then
+    note "making images of the types that the suite doesn't have"
+    made="$(mktemp -d .build/made.XXXXXX)" || exit 1
+    mkdir "$made/made_rgb16" "$made/made_rgba16" "$made/made_interlaced" "$made/made_gray" "$made/made_palette"
+    for photo in kodim05 kodim15 kodim23; do
+        source="$suite/photo_kodak/$photo.png"
+        # Enlarging makes values between the 8-bit ones.
+        magick "$source" -depth 16 -resize 1000x -define png:color-type=2 -define png:bit-depth=16 "$made/made_rgb16/$photo.png" || exit 1
+        magick "$source" -depth 16 -resize 1000x \( -size 1000x667 -depth 16 gradient: -resize 1000x \) -compose copy-opacity -composite \
+            -define png:color-type=6 -define png:bit-depth=16 "$made/made_rgba16/$photo.png" || exit 1
+        magick "$source" -interlace PNG -define png:color-type=2 "$made/made_interlaced/$photo.png" || exit 1
+        magick "$source" -colorspace gray -define png:color-type=0 -define png:bit-depth=8 "$made/made_gray/$photo.png" || exit 1
+        magick "$source" -colors 256 -define png:color-type=3 -define png:bit-depth=8 "$made/made_palette/$photo.png" || exit 1
+    done
+    mv "$made" .build/made || exit 1
+fi
+
+# N of each kind, evenly spread; a kind is a folder.
+find "$suite" .build/made -name '*.png' | LC_ALL=C sort | perl -e '
+    use strict; use warnings; my $most = shift; my (%of, @kinds);
+    while (<>) { my ($kind) = m{([^/]+)/[^/]+$}; push @kinds, $kind unless $of{$kind}; push @{$of{$kind}}, $_ }
+    for my $kind (@kinds) { my @all = @{$of{$kind}}; my $n = @all < $most ? @all : $most; print $all[int($_ * @all / $n)] for 0 .. $n - 1 }
+' "$perKind" > .build/images.txt
+rm -f .build/images-part-*
+split -l 30 .build/images.txt .build/images-part-
+
+result=0
+for form in ${forms[@]+"${forms[@]}"}; do
+    note "$form: $(wc -l < .build/images.txt | tr -d ' ') images"
+    lines=".build/results/$form.tsv"
+    : > "$lines"
+    # The programs take turns, 30 images at a time: what else the machine does meets them all.
+    for part in .build/images-part-*; do
+        Ours/.build/release/ours "$form" "$time" "$part" >> "$lines" || exit 1
+        .build/bin/peers "$form" "$time" "$part" >> "$lines" || exit 1
+        .build/rust/release/peers-rust "$form" "$time" "$part" >> "$lines" || exit 1
+    done
+    printf '\n## %s\n\n' "$form"
+    perl table.pl "$lines" || result=1
+done
+
+if [[ $programs == yes ]]; then
+    image="$PWD/$suite/photo_tecnick/RGB_OR_1200x1200_044.png"
+    out="$(mktemp -d)" || exit 1
+    printf '\n## programs (%s to raw pixels in a file)\n\n' "$(basename "$image")"
+    ../Tools/compare-runs --rounds 10 \
+        "BytesImage=$PWD/Ours/.build/release/ours write $image $out/ours" \
+        "vips=vips rawsave $image $out/vips" \
+        "ffmpeg=ffmpeg -v error -y -i $image -f rawvideo -pix_fmt rgb24 $out/ffmpeg" \
+        "magick=magick $image rgb:$out/magick" \
+        "sips=sips -s format bmp $image --out $out/sips.bmp" | column -t -s $'\t'
+    for file in vips ffmpeg magick; do
+        cmp "$out/ours" "$out/$file" || { note "$file wrote other pixels"; result=1; }
+    done
+    rm -f "$out/ours" "$out/vips" "$out/ffmpeg" "$out/magick" "$out/sips.bmp"
+    rmdir "$out"
+fi
+exit $result

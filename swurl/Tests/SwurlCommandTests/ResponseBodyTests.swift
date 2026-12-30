@@ -172,6 +172,42 @@ import Testing
         for body in bodies { #expect(try await Self.count(body) == expected) }
     }
 
+    /// 20 that nobody reads, each with all that its window lets the server send, and a large one that's read, on the same connection: it goes on as if it were alone.
+    @Test(arguments: [Version.http2, .http3]) func largeOneBesideUnread(_ version: Version) async throws {
+        let count = 20, size = 300_000, largeSize = 2 << 20, window = 256 << 10, server = try ScriptedServer()
+        server.start([[.readHead, .send(HTTP2Script.settings)] + (0...count).flatMap { index -> [ScriptedServer.Step] in
+            let stream = UInt32(2 * index + 1)
+            guard index == count else { return [.readStream(stream), .send(HTTP2Script.head(stream) + Self.frames(stream, window))] }
+            // (Half a window more each time it's told of room: that's the least there is.)
+            let piece = HTTP2Script.frame(0, 0, stream, Self.text(16384)), half = [UInt8]([[UInt8]](repeating: piece, count: window / 32768).joined())
+            return [.readStream(stream), .send(HTTP2Script.head(stream) + half + half)]
+                + (0..<(largeSize - window) / (window / 2)).flatMap { _ in [.readWindowUpdate(stream), .send(half)] } + [.send(HTTP2Script.data(stream, ""))]
+        }])
+        let quicServer = try ScriptedQUICServer([[.send([0, 4, 0], on: 3, isFinal: false)] + (0...count).flatMap { index -> [ScriptedQUICServer.Step] in
+            [.waitForStreamEnd(UInt64(4 * index)), .send(Self.answer + Self.data(index == count ? largeSize : size), on: UInt64(4 * index), isFinal: true)]
+        }])
+        var limits = AsyncClientLimits()
+        limits.bodyBufferSize = window
+        let client = AsyncClient(limits: limits), options = Self.options(version)
+        let url = try version == .http3 ? Self.url(quicServer.port, scheme: "https") : Self.url(server.port), expected = version == .http2 ? window : size
+        var bodies: [ResponseBody] = []
+        for _ in 0..<count { try await bodies.append(client.open(url, options).body) }
+        #expect(try await Self.count(client.open(url, options).body) == largeSize)
+        for body in bodies { #expect(try await Self.count(body) == expected) }
+    }
+
+    /// Small ones that nobody has read yet, more than may wait: their servers aren't asked to, and none counts.
+    @Test func smallOnesUnreadOverHTTP3() async throws {
+        let size = 100_000, count = 8, server = try ScriptedQUICServer([[.send([0, 4, 0], on: 3, isFinal: false)] + (0..<count).flatMap { index -> [ScriptedQUICServer.Step] in
+            [.waitForStreamEnd(UInt64(4 * index)), .send(Self.answer + Self.data(size), on: UInt64(4 * index), isFinal: true), .waitForDelivery]
+        }])
+        var limits = AsyncClientLimits(), bodies: [ResponseBody] = []
+        limits.maximumPausedCount = 4
+        let client = AsyncClient(limits: limits), url = try Self.url(server.port, scheme: "https")
+        for _ in 0..<count { try await bodies.append(client.open(url, Self.options(.http3)).body) }
+        for body in bodies { #expect(try await Self.count(body) == size) }
+    }
+
     /// All that a host may have is taken by one that nobody reads: the one connection, or the one stream on it. The next gets a connection of its own, whether it waited for that
     /// already when nobody read any more, or comes later.
     @Test(arguments: [Version.http1, .http3], [false, true]) func besideUnread(_ version: Version, isWaiting: Bool) async throws {

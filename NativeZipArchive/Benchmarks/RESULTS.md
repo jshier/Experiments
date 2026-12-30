@@ -5,6 +5,19 @@ Each step is saved as a named baseline in `.benchmarkBaselines/` and can be re-c
 `../Tools/bench-table . --metric 'Time \(wall clock\)|Instructions|Malloc' <a> <b>`.
 The 2026-11-19 section below compares this machine's numbers with an M1 Max's (baseline `m1max`).
 
+## 2026-12-29: a large entry on several cores (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 13 to 19)
+
+One entry of 212 MB, `unwrap`: DEFLATE `test` 0.230 → 0.110 s, `extract` 0.257 → 0.140 s; bzip2 0.955 → 0.157 and 0.974 → 0.195. Entries are decoded beside each other as before, which costs no extra CPU; one that would leave cores idle when it's begun gets their share (BytesAsync's `DecodingShares`: its part of the bytes that nobody
+has decoded, of the machine's cores by their speed; below 2.5 cores one task). Memory from one budget for the archive. The table with memory and the other formats: `../../BytesCompression/RESULTS.md`.
+
+`WinZipAES.verify` derives the one PBKDF2 block that has the two check bytes: one block in place of four for AES-256, 181 K cycles a block. (Not measured after the change.)
+
+**One task's limits and several tasks' are apart** (`MeasuredCores`; `Tools/README.md`, Benchmarks). `Allocations-Extract-one-file` is 69 for one core, where its limit was (69), and 123 for this Mac's ten, however large the entry is: two mallocs for each task's buffer, one for each task, and the engine's. 2,000 files: 98 and
+211, and 14 to 17 more for each core beyond (446 was the M3 Ultra's 32). `Allocations-Verify-2000`: 4 and 91 (150 there).
+
+**`Allocations-Extract-sdk-ditto` 14,000 → 311** (188 for one core; its limit was 505, on a Mac whose SDK has no quarantine). `ditto` keeps this Mac's SDK's `com.apple.quarantine` in 6,642 `._` files, and each cost two mallocs: a string of the attribute's name, and an array of its own. Names stay bytes now (Disk's `AppleDouble.read`), and
+the attributes of all of them are in one array (`MergedAppleDoubles`). Any ZIP the Finder makes of files with attributes gets that.
+
 ## 2026-12-22: Shrink, Reduce, and Implode (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load: counts are the firm numbers)
 
 Methods 1 through 6 are read, by BytesCompression's `PKZIPDecoder` (its `RESULTS.md` has the decoders' numbers and what the formats turned out to be). Here only the

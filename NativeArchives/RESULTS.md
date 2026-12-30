@@ -11,6 +11,10 @@ swift package --disable-sandbox benchmark baseline update NAME --no-progress
 ../../Tools/slim-baselines . && ../../Tools/bench-table . selection-before selection-after
 ```
 
+## 2026-12-29: `list -j` without `JSONObject` and Foundation's dates (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+10,200 entries, instructions of the whole program: `many.zip` 300 M → 135 M (`list` without `-j`: 121 M), `many.7z` 385 M → 142 M. The same bytes on the 13,317 of 13,331 files that no other change of the day reaches.
+
 ## 2026-12-26: `test` of several archives side by side (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–8)
 
 `unwrap test A B C…` read one archive after another; of small ones, each a single stream, that is one core's work. `ReadingAdmission` now opens as many as there are

@@ -70,6 +70,8 @@ extension Parity {
     ]
 
     static let timedParallel: [Parity] = [
+        Parity("-Z -Y and -y", "-sSZ -Y 1000 -y 1 {0}/a", [[.readRequest, .send(bytes("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")), .waitForClose]]),
+        Parity("-Z -y without an answer", "-sSZ -y 1 {0}/a", [[.readRequest, .waitForClose]]),
         Parity("-Z -m, one of two", "-sSZ -m 0.4 \(shown) {0}/a {1}/b", [[.readRequest, .waitForClose]], one),
         Parity("-Z --retry", "-sSZ --retry 1 --parallel-max 1 -w '%{urlnum} %{num_retries} %{http_code}\\n' {0}/a {0}/b", [answer(http("503 No"), http(), http())]),
         Parity("-Z --retry used up", "--no-progress-meter -Z -f --retry 1 {0}/a", [answer(http("503 No")), answer(http("503 No"))]),

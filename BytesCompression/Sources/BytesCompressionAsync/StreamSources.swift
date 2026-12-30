@@ -44,7 +44,8 @@ extension ParallelStreamSource {
     /// A source for the compressed stream `file` of the stage's input: a ``ParallelStreamSource`` when its units decode
     /// independently (a multi-block `.xz` file, a `.zst` file of several frames, a `.bz2` file of 1 MiB or more,
     /// an `.lz` file of several members, an `.lz4` file of independent blocks, two runs or more) and at least two
-    /// decoders fit the budget, a ``StreamBlockSource`` otherwise. Both hand out the same blocks, in the same
+    /// decoders fit the budget; a ``ParallelInflateSource`` for DEFLATE of 512 KB or more that the stage maps, whose blocks
+    /// several tasks look for; a ``StreamBlockSource`` otherwise. All hand out the same blocks, in the same
     /// pool sizing, with the same contract.
     ///
     /// Reads a little of the stream through the stage first: an `.xz` file's indexes (from its end), a `.zst` file's
@@ -59,6 +60,7 @@ extension ParallelStreamSource {
     ///   - file: The compressed stream's bytes in the stage's input.
     ///   - blockSize: The decoded bytes per block (the walkers' segment size).
     ///   - decoders: Decoder tasks at most (the processors to use).
+    ///   - expectedSize: What the stream may decode to, if a container says so: a guess (DEFLATE's input is cut by it).
     ///   - extraBuffers: How far decoding may run ahead of the consumer, in blocks.
     ///   - heldBuffers: What the consumer's side holds beyond decoding (writers' references).
     ///   - consumerBuffers: What the consumer holds while it waits for its next block.
@@ -70,10 +72,10 @@ extension ParallelStreamSource {
     ///     come down to fit (to the source decoding in order, below two).
     public static func make(
         stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, chosenFor system: SystemResources? = nil,
-        extraBuffers: Int, heldBuffers: Int = 0, consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil
+        expectedSize: Int? = nil, extraBuffers: Int, heldBuffers: Int = 0, consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil
     ) -> any StreamingBlockSource<Stage.Failure> {
-        if let source = parallel(
-            stage: stage, format: format, file: file, blockSize: blockSize, decoders: decoders, chosenFor: system, extraBuffers: extraBuffers,
+        if let source = makeParallel(
+            stage: stage, format: format, file: file, blockSize: blockSize, decoders: decoders, chosenFor: system, expectedSize: expectedSize, extraBuffers: extraBuffers,
             heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
         ) {
             return source
@@ -84,7 +86,25 @@ extension ParallelStreamSource {
         )
     }
 
-    /// ``make(stage:format:file:blockSize:decoders:chosenFor:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``'s
+    /// ``make(stage:format:file:blockSize:decoders:chosenFor:expectedSize:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``'s source if several tasks
+    /// can decode the stream, or `nil`: for a client with a cheaper way to decode it in order.
+    public static func makeParallel(
+        stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, chosenFor system: SystemResources? = nil,
+        expectedSize: Int? = nil, extraBuffers: Int, heldBuffers: Int = 0, consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil
+    ) -> any StreamingBlockSource<Stage.Failure>? {
+        if case let .deflate(container) = format {
+            return ParallelInflateSource.make(
+                stage: stage, format: container, file: file, blockSize: blockSize, decoders: decoders, chosenFor: system, expectedSize: expectedSize,
+                extraBuffers: extraBuffers, heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
+            )
+        }
+        return parallel(
+            stage: stage, format: format, file: file, blockSize: blockSize, decoders: decoders, chosenFor: system, extraBuffers: extraBuffers,
+            heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
+        )
+    }
+
+    /// ``make(stage:format:file:blockSize:decoders:chosenFor:expectedSize:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``'s
     /// parallel source, or `nil` where it chooses the one decoding in order; with `smallUnits`, also for streams it
     /// leaves in order only because they're small (`.bz2` files under 1 MiB, `.xz` blocks and lzip members under 64 KiB):
     /// for tests.
@@ -100,7 +120,9 @@ extension ParallelStreamSource {
             consumerBuffers: consumerBuffers, budget: budget
         )
         let room = (budget ?? defaultBudget) - sizing.byteCount - extraSlots * shape.slotCapacity
-        let perDecoder = shape.slotCapacity + shape.readCapacity + shape.stateSize
+        // (A stream that's mapped is read where it is: no read buffers. Unsafe: only whether it is.)
+        let reads = unsafe mappedInput(stage: stage, file: file) == nil
+        let perDecoder = shape.slotCapacity + (reads ? shape.readCapacity : 0) + shape.stateSize
         // Two at least: one would decode in order, where the checksum waits for the decoding.
         let useful = if let system, case .lz4(_, contentChecksums: true) = shape.plan { max(2, system.contentChecksumDecoders) } else { Int.max }
         let count = min(decoders, useful, shape.units, max(0, room) / perDecoder)

@@ -1,0 +1,52 @@
+figure	unit	M1-Max--2026-12-28
+chip	name	Apple M1 Max
+performance cores	cores	8
+efficiency cores	cores	2
+memory	GB	64
+P-core L1 data cache	KB	128
+P-core L2 (shared by a cluster)	MB	12 (/4)
+clock	GHz	3.22
+instructions started (dispatch)	per cycle	8.1
+integer adds	per cycle	6.0
+vector ops (add.16b)	per cycle	4.0
+L1 loads	per cycle	3.1
+L1 stores	per cycle	2.0
+loads + stores	per cycle	3.8
+instructions in flight (window)	instructions	627
+integer rename registers (adds in flight)	instructions	343
+vector rename registers (add.16b in flight)	instructions	401
+loads in flight	loads	135
+stores in flight	stores	103
+branch mispredict	cycles	17.1
+scalar add	cycles	1 (the calibration)
+scalar mul	cycles	3.0
+vector add (add.16b)	cycles	2.0
+udot.4s	cycles	3.0
+L1 load	cycles	3.0
+L1 load	ns	0.94
+L1 load	working sets	to 128 KB
+L2 load	cycles	16.5-27.1
+L2 load	ns	5.13-8.44
+L2 load	working sets	192 KB to 8192 KB
+memory load	cycles	394-412
+memory load	ns	123-128
+one core reads, L1	GB/s	104.3
+one core reads, L2	GB/s	84.6
+one core reads, memory	GB/s	60.4
+all cores read, memory	GB/s	124 (9 threads)
+macOS	version	27.3.1 (26C91)
+enter the kernel (getppid)	ns	111
+open + close a file	µs	11.2
+read 4 KB, cached	ns	520
+create, close, and unlink a file	µs	94.8
+first write to a page	ns	832
+a UDP socket: make, connect, close	µs	7.6
+send 1,200 B by UDP	ns	3616
+the same, each of 32 at once	ns	2909
+TCP connect + accept, loopback	µs	80.7
+wake a thread and be woken	µs	2.8
+start a process and wait	µs	1208
+UDP trips, connected, loopback	per s	68335
+UDP trips, unconnected, loopback	per s	49972
+TCP trips, loopback	per s	46568
+one TCP connection, loopback	GB/s	9.1

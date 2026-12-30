@@ -39,7 +39,8 @@ struct XARReading: ArchiveReading {
 
     /// Disk's report as the summary: members with their modes, attributes, flags, and times as the TOC gives them.
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
-        var xarOptions = XARExtractionOptions()
+        var xarOptions = XARExtractionOptions(resources: options.resources)
+        xarOptions.decoders = options.decoders
         xarOptions.disk = options.disk
         xarOptions.existingItems = options.existingItems
         xarOptions.restoresOwnership = options.restoresOwnership
@@ -60,7 +61,7 @@ struct XARReading: ArchiveReading {
     /// Every member's data and attributes checked, each failure reported; a cancellation before the last is thrown.
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(XARError) {
-            return try await archive.verify(workers: options.verificationWorkers).map { ArchiveFailure(path: $0.path, error: .xar($0.error)) }
+            return try await archive.verify(workers: options.verificationWorkers, resources: options.resources).map { ArchiveFailure(path: $0.path, error: .xar($0.error)) }
         } catch {
             throw .xar(error)
         }

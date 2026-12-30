@@ -1,7 +1,7 @@
 #!/bin/bash
 # Tools/probe: `summary` reads a saved result set's figures (the committed M3 Ultra set of 2026-12-16), prints "-" for
 # the figures of a set without the core tables, and refuses a missing directory; `core units` and `core mispredict`
-# measure this Mac in a few seconds and print the rows `summary` reads.
+# measure this Mac in a few seconds and print the rows `summary` reads, as does `sys`, which leaves no files behind.
 set -u
 tools="$(cd "$(dirname "$0")/.." && pwd)"
 tool="$tools/probe"
@@ -49,4 +49,18 @@ check "every units row a number" "$(sed 1d "$work/units.tsv" | cut -f2 | grep -c
 check "a mix row" "$(grep -c '^mix ' "$work/units.tsv")" 7
 "$tool" core mispredict --quick > "$work/mis.tsv" 2> /dev/null
 check "core mispredict exits 0" "$?" 0
+# Every call a number, for a set that `summary` and `compare` read; and nothing left in the temporary directory.
+mkdir "$work/tmp" "$work/live"
+cp "$set_dir/machine.tsv" "$work/live/"
+TMPDIR="$work/tmp" "$tool" sys calls --quick > "$work/live/sys-calls.tsv" 2> /dev/null
+check "sys calls exits 0" "$?" 0
+check "every call a number" "$(sed 1d "$work/live/sys-calls.tsv" | cut -f2 | grep -cvE '^[0-9.]+$')" 0
+check "some 45 calls" "$(($(wc -l < "$work/live/sys-calls.tsv") > 40))" 1
+check "nothing left" "$(find "$work/tmp" -name 'probe-sys*' | wc -l | tr -d ' ')" 0
+"$tool" sys loopback --quick > "$work/live/sys-loopback.tsv" 2> /dev/null
+check "sys loopback exits 0" "$?" 0
+check "four kinds, all with trips" "$(sed 1d "$work/live/sys-loopback.tsv" | cut -f2 | grep -cE '^[0-9]+$')" 4
+"$tool" summary "$work/live" > "$work/live.tsv"
+check "summary has every figure of the system" "$(sed -n '/^macOS/,$p' "$work/live.tsv" | awk -F'\t' '$3 == "-"' | wc -l | tr -d ' ')" 0
+check "compare matches the calls" "$("$tool" compare --probe '^sys-calls$' --metric '^ns$' "$work/live" "$work/live" | sed 1d | awk -F'\t' '$NF == "1.00"' | wc -l | tr -d ' ')" "$(($(wc -l < "$work/live/sys-calls.tsv") - 1))"
 check "the penalty is over 5 cycles" "$(awk -F'\t' '$1 == "random (half zero)" { print ($3 > 5) ? "yes" : $3 }' "$work/mis.tsv")" yes

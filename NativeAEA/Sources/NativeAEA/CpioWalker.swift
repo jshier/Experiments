@@ -207,6 +207,8 @@ enum CpioWalker {
         var gatheringAppleDouble = false
         var target: [UInt8] = []
         var appleDoubleBytes: [UInt8] = []
+        // A header whose name has empty or `.` components, copied without them (reused as well).
+        var cleanedHeader: [UInt8] = []
         let appleDoubleLimit = min(sink.maximumMetadataByteCount, sink.maximumAppleDoubleByteCount, TarWalker.maximumGathered)
         // Only a `.xip`'s walk may stop once the sink wants nothing more (``ArchiveSink/isWalkComplete``): its policy
         // never gathers a `._NAME`, so nothing later belongs to an entry already walked. Another cpio's `._NAME` can come
@@ -283,13 +285,13 @@ enum CpioWalker {
                         carry = end - position
                         break
                     }
-                    let headerBytes = pool.bytes(buffer, at: headerStart - start, count: count)
+                    let storedHeader = pool.bytes(buffer, at: headerStart - start, count: count)
                     // The name ends with its NUL, which must be its last byte.
-                    guard headerBytes.byte(at: nameEnd - 1) == 0 else {
+                    guard storedHeader.byte(at: nameEnd - 1) == 0 else {
                         throw .invalidArchive("a cpio name without its NUL")
                     }
                     let nameCount = header.nameSize - 1
-                    if nameCount == 10, headerBytes.extracting(size..<(size + nameCount)).hasPrefix(Byte10(ascii: "TRAILER!!!")) {
+                    if nameCount == 10, storedHeader.extracting(size..<(size + nameCount)).hasPrefix(Byte10(ascii: "TRAILER!!!")) {
                         position = headerStart + count
                         ended = true
                         if isOpen {
@@ -299,10 +301,17 @@ enum CpioWalker {
                         try await flushHeld(&held, order: heldOrder, into: &sink)
                         break
                     }
-                    var entry = try entryHeader(header, type: type, bytes: headerBytes, headerSize: size, linkOffset: dataOffset, policy: policy)
+                    var entry = try entryHeader(header, type: type, bytes: storedHeader, headerSize: size, linkOffset: dataOffset, policy: policy)
+                    // Empty and `.` components inside the name (`find dir/. | cpio -o`). An absolute one is left for Disk to refuse.
+                    let isCleaned = if let path = entry.path, storedHeader.byte(at: size) != 0x2F {
+                        clean(path, of: &entry, header: storedHeader, into: &cleanedHeader)
+                    } else {
+                        false
+                    }
+                    let headerBytes = either(cleanedHeader, storedHeader, isCleaned)
                     let bodyStart = headerStart + count
                     if let memberSize {
-                        let name = headerBytes.extracting(size..<(size + nameCount))
+                        let name = storedHeader.extracting(size..<(size + nameCount))
                         if isOpen {
                             if type == .regularFile, header.fileSize > 0, header.fileSize <= memberSize, name.bytesEqual(openName.span.bytes) {
                                 position = bodyStart
@@ -364,7 +373,7 @@ enum CpioWalker {
                         planned.insert(cluster)
                     }
                     sink.entryStarts(at: headerStart)
-                    try await sink.entry(entry, header: headerBytes, buffer: buffer)
+                    try await sink.entry(entry, header: headerBytes, buffer: isCleaned ? -1 : buffer)
                     if let data = entry.data, !data.isEmpty {
                         inHeader = false
                         dataStart = position
@@ -432,6 +441,25 @@ enum CpioWalker {
             guard let names = held.removeValue(forKey: cluster) else { continue }
             try await giveHeld(names, into: &sink)
         }
+    }
+
+    /// The bytes of `cleaned`, or `stored`: a span of one or the other needs a function to have both's lifetimes.
+    @inline(__always)
+    @_lifetime(borrow cleaned, copy stored)
+    private static func either(_ cleaned: [UInt8], _ stored: RawSpan, _ isCleaned: Bool) -> RawSpan {
+        if isCleaned { return cleaned.span.bytes }
+        return stored
+    }
+
+    /// Copies `header` into `copy` with the name at `path` in it as Disk takes names (`EntryPath.dropEmptyComponents`), and puts the
+    /// name's new length into `entry`, unless it is one already: whether it did.
+    private static func clean(_ path: AAHeaderRange, of entry: inout AAEntryHeader, header: RawSpan, into copy: inout [UInt8]) -> Bool {
+        let range = path.offset..<(path.offset + path.count)
+        if EntryPath.isValid(header.extracting(range)) { return false }
+        copy.removeAll(keepingCapacity: true)
+        copy.append(copying: header)
+        entry.path = AAHeaderRange(offset: path.offset, count: EntryPath.dropEmptyComponents(of: &copy, in: range) - path.offset)
+        return true
     }
 
     /// The Apple Archive form of a cpio entry whose header (and name, and a link's target) is `bytes`.

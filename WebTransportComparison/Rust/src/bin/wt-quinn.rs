@@ -4,7 +4,8 @@ use std::sync::Arc;
 use web_transport_quinn as wt;
 use wt_rivals::scenarios::{self, Client, Receiving, Sending, Session};
 
-struct Quinn { client: wt::Client, url: String }
+/// An endpoint, and so a socket, for all, or a new one for each session.
+struct Quinn { shared: Option<wt::Client>, make: Box<dyn Fn() -> wt::Client + Send + Sync>, url: String }
 
 // (Types of our own: the traits are another crate's.)
 #[derive(Clone)]
@@ -14,8 +15,9 @@ struct Reader(wt::RecvStream);
 
 impl Client for Quinn {
     type Session = Shared;
-    async fn connect(&self, path: &str) -> Result<Shared, String> {
-        self.client.connect(url::Url::parse(&format!("{}{path}", self.url)).unwrap()).await.map(Shared).map_err(|e| format!("{e:?}"))
+    async fn connect(&self, server: u16, path: &str) -> Result<Shared, String> {
+        let client = self.shared.clone().unwrap_or_else(|| (self.make)());
+        client.connect(url::Url::parse(&scenarios::at(&self.url, server, path)).unwrap()).await.map(Shared).map_err(|e| format!("{e:?}"))
     }
 }
 impl Session for Shared {
@@ -41,7 +43,10 @@ fn main() {
         let tls = wt_rivals::tls(wt::crypto::default_provider(), o.hash.clone(), o.resumes());
         let mut config = quinn::ClientConfig::new(Arc::new(wt::crypto::QuicClientConfig::try_from(tls).unwrap()));
         config.transport_config(Arc::new(wt_rivals::transport()));
-        let endpoint = quinn::Endpoint::new(wt::crypto::endpoint_config().unwrap(), None, wt_rivals::socket("0.0.0.0:0".parse().unwrap()), quinn::default_runtime().unwrap()).unwrap();
-        Quinn { client: wt::Client::new(endpoint, config), url: o.url.clone() }
+        let make = move || {
+            let endpoint = quinn::Endpoint::new(wt::crypto::endpoint_config().unwrap(), None, wt_rivals::socket("0.0.0.0:0".parse().unwrap()), quinn::default_runtime().unwrap()).unwrap();
+            wt::Client::new(endpoint, config.clone())
+        };
+        Quinn { shared: (!o.own_sockets).then(&make), make: Box::new(make), url: o.url.clone() }
     })
 }

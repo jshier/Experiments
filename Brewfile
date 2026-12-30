@@ -21,6 +21,13 @@ brew "caddy"       # HTTP/3 in front of Firewalk, for the live tests
 brew "wget"
 brew "xh"          # Rust's reqwest
 
+# Image decoders and programs that ImageComparison compares BytesImage with.
+brew "libpng"
+brew "libspng"
+brew "imagemagick"
+brew "vips"
+brew "ffmpeg"
+
 # Unarchivers and decompressors the archive work compares against (NativeArchives/RESULTS.md): output
 # item by item, then time.
 brew "sevenzip"    # 7zz: 7z, and every other format it reads

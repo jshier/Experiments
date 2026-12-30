@@ -20,7 +20,7 @@ final class HTTP2State {
     init(bodyWindow: Int = 0) {
         var options = HTTP2ClientOptions.asCurl
         holdsWindows = bodyWindow > 0
-        if holdsWindows { (options.opensWindowsOnArrival, options.streamWindowSize) = (false, bodyWindow) }
+        if holdsWindows { (options.opensWindowsOnArrival, options.streamWindowSize, options.windowsFollowPath) = (false, bodyWindow, true) }
         connection = HTTP2ClientConnection(options: options)
     }
 }

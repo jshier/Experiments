@@ -625,6 +625,82 @@ struct InflateStream: ~Copyable {
         }
     }
 
+    /// Why ``runBlocks(_:from:into:at:stoppingFrom:notes:)`` stopped.
+    enum BlockStop {
+        /// Between two blocks, at the bit asked for or after it.
+        case betweenBlocks
+        /// The last block has ended.
+        case finished
+        /// The output is full, or the notes are.
+        case full
+        /// The input ends within a block.
+        case needsInput
+    }
+
+    /// Decodes blocks of a raw stream, from any that begins at `start`, or on from where the last call stopped: for ``ParallelInflater``, which
+    /// begins in a stream's middle.
+    ///
+    /// - Parameters:
+    ///   - end: Where to write next; everything before it is history.
+    ///   - bit: It stops after the first block that ends here or later.
+    ///   - notes: Where to note matches; `nil` if nobody wants to know.
+    mutating func runBlocks(
+        _ input: RawSpan, from start: Int, into output: inout MutableRawSpan, at end: Int, stoppingFrom bit: Int, notes: inout MatchNotes?
+    ) throws(BytesError) -> (position: Int, end: Int, stop: BlockStop) {
+        precondition(format == .raw && variant == .deflate, "Only raw DEFLATE is decoded in pieces")
+        var (position, end) = (start, end)
+        while true {
+            switch stage {
+            case .blockHeader:
+                guard try readBlockHeader(input, at: &position, room: output.byteCount &- end) else { return (position, end, .needsInput) }
+                continue
+            case let .stored(remaining):
+                let byteOffset = position &>> 3
+                let count = min(min(remaining, input.byteCount &- byteOffset), output.byteCount &- end)
+                var writer = try AlignedBytesWriter(&output, atByteOffset: end)
+                try writer.write(input.extracting(byteOffset..<(byteOffset &+ count)))
+                position &+= count &<< 3
+                end &+= count
+                guard count == remaining else {
+                    stage = .stored(remaining: remaining &- count)
+                    return (position, end, end == output.byteCount ? .full : .needsInput)
+                }
+            case let .huffman(fixed):
+                let result = if fixed {
+                    try Self.decodeBlock(
+                        input, from: position, literals: fixedTables.span.extracting(MessageTables.fixedLiterals), rootBits: MessageTables.fixedLiteralRootBits,
+                        distances: fixedTables.span.extracting(MessageTables.fixedDistances), into: &output, at: end, notes: &notes
+                    )
+                } else {
+                    try Self.decodeBlock(
+                        input, from: position, literals: tables.span.extracting(Self.layout.literalRange), rootBits: literalRootBits,
+                        distances: tables.span.extracting(Self.layout.distanceRange), into: &output, at: end, notes: &notes
+                    )
+                }
+                blockByteCount &+= result.end &- end
+                (position, end) = (result.bitPosition, result.end)
+                switch result.stop {
+                case .endOfBlock: lastBlockByteCount = blockByteCount
+                case .outputFull: return (position, end, .full)
+                case .needsInput, .nearEnd: return (position, end, .needsInput)
+                }
+            default: preconditionFailure("Not a stage of a raw stream between its ends")
+            }
+            // A block has ended.
+            stage = .blockHeader
+            if isFinalBlock { return (position, end, .finished) }
+            if position >= bit { return (position, end, .betweenBlocks) }
+        }
+    }
+
+    /// Whether a whole header of a dynamic block is at bit `position`. Its tables are this stream's afterwards.
+    mutating func isDynamicBlock(_ input: RawSpan, at position: Int) -> Bool {
+        guard var bits = try? BitBuffer(input, atBitPosition: position &+ 3, bitOrder: .leastSignificantFirst) else { return false }
+        var span = tables.mutableSpan
+        // (Without pairs, which take longer to make: they're made when it's decoded.)
+        return (try? MessageTables.read(&bits, into: &span, Self.layout, prototypes.span, variant: variant, distanceCodes: 30, makesPairs: false)) ?? nil != nil
+    }
+
     /// Adds decoded bytes to the container's checksum and length.
     ///
     /// - Parameter bytes: Bytes just decoded.
@@ -819,6 +895,24 @@ struct InflateStream: ~Copyable {
         )
     }
 
+    /// ``decodeBlock(_:from:variant:literals:rootBits:distances:into:at:)`` for DEFLATE, with every match noted if anybody wants to know. (Full notes are a full output.)
+    @inline(never)
+    private static func decodeBlock(
+        _ input: RawSpan, from bitPosition: Int, literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
+        into output: inout MutableRawSpan, at end: Int, notes: inout MatchNotes?
+    ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
+        guard notes != nil else {
+            return try decodeBlock(input, from: bitPosition, variant: .deflate, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end)
+        }
+        let result = try decodeSymbolsNoting(
+            input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, notes: &notes!
+        )
+        guard result.stop == .nearEnd else { return result }
+        return try decodeSymbolsCarefullyNoting(
+            input, from: result.bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: result.end, notes: &notes!
+        )
+    }
+
     /// Input the fast loop needs, in bits: an iteration consumes at most 72 bits (two entries of literals, 12 bits each at
     /// most, and a match's 48; for Deflate64 85), so with 32 bytes left it never reads past the end.
     static var fastInputBits: Int { 32 &* 8 }
@@ -848,7 +942,11 @@ struct InflateStream: ~Copyable {
         literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into output: inout MutableRawSpan, at end: Int
     ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
-        try decodeSymbols(input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, deflate64: false)
+        var notes = MatchNotes.none
+        return try decodeSymbols(
+            input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, deflate64: false,
+            notes: &notes, takesNotes: false
+        )
     }
 
     /// ``decodeSymbols(_:from:literals:rootBits:distances:into:at:)`` for Deflate64: its own copy of the loop, so
@@ -859,10 +957,30 @@ struct InflateStream: ~Copyable {
         literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into output: inout MutableRawSpan, at end: Int
     ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
-        try decodeSymbols(input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, deflate64: true)
+        var notes = MatchNotes.none
+        return try decodeSymbols(
+            input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, deflate64: true,
+            notes: &notes, takesNotes: false
+        )
     }
 
-    /// The fast loop, specialized by the two wrappers above on a constant `deflate64`.
+    /// ``decodeSymbols(_:from:literals:rootBits:distances:into:at:)`` with every match noted: a copy of its own, too.
+    @inline(never)
+    private static func decodeSymbolsNoting(
+        _ input: RawSpan, from bitPosition: Int,
+        literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
+        into output: inout MutableRawSpan, at end: Int, notes: inout MatchNotes
+    ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
+        // (A local, as the output is.)
+        var taken = notes
+        defer { notes = taken }
+        return try decodeSymbols(
+            input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, deflate64: false,
+            notes: &taken, takesNotes: true
+        )
+    }
+
+    /// The fast loop, specialized by the three wrappers above on constants, `deflate64` and `takesNotes`.
     ///
     /// libdeflate's `decompress_template.h` on locals, with no bounds checks of its own (2026-11-22): checked
     /// accesses (`BitBuffer`'s refill, the writer's stores and copies) cost 2–3 instructions each, 12–20 a match.
@@ -870,7 +988,7 @@ struct InflateStream: ~Copyable {
     private static func decodeSymbols(
         _ input: RawSpan, from bitPosition: Int,
         literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
-        into output: inout MutableRawSpan, at end: Int, deflate64: Bool
+        into output: inout MutableRawSpan, at end: Int, deflate64: Bool, notes: inout MatchNotes, takesNotes: Bool
     ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
         precondition(rootBits > 0 && rootBits <= MessageTables.pairRootBits && literals.count >= 1 &<< rootBits)
         precondition(distances.count == distanceTableSize)
@@ -903,7 +1021,12 @@ struct InflateStream: ~Copyable {
         rounds: while true {
             let inputLeft = inputBits &- bits.position &- fastInputBits
             guard inputLeft >= 0 else { break rounds }
-            let limit = min(roomLimit, out &+ (deflate64 ? (inputLeft &* 3) &>> 6 : inputLeft &>> 4))
+            var limit = min(roomLimit, out &+ (deflate64 ? (inputLeft &* 3) &>> 6 : inputLeft &>> 4))
+            if takesNotes {
+                // A match makes 3 bytes or more, and an iteration one match at most: so many bytes on, there's room for one more.
+                guard notes.room > 0 else { break rounds }
+                limit = min(limit, out &+ (notes.room &- 1) &* 3)
+            }
             guard out <= limit else { break rounds }
             fast: while out <= limit {
                 // 56 or more bits buffered. A link consumes nothing (its `totalBits` is 0).
@@ -999,6 +1122,8 @@ struct InflateStream: ~Copyable {
                 // Before the output's start. (Checked only here: with the check above, LLVM shifts the bit buffer after it, by
                 // an amount it has masked before it, one cycle more a match in the chain that everything waits for.)
                 guard distance <= out else { throw .invalidValue }
+                // Unsafe: an unchecked store. Safe: the limit above keeps room for this iteration's.
+                if takesNotes { unsafe notes.append(at: out, length: length, distance: distance) }
                 try Self.copyMatch(&buffer, at: out, distance: distance, length: length)
                 out &+= length
             }
@@ -1174,6 +1299,30 @@ struct InflateStream: ~Copyable {
         literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into output: inout MutableRawSpan, at end: Int
     ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
+        var notes = MatchNotes.none
+        return try decodeSymbolsCarefully(
+            input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, notes: &notes, takesNotes: false
+        )
+    }
+
+    /// The same with every match noted. Without room for a note it stops as for a full output.
+    @inline(never)
+    private static func decodeSymbolsCarefullyNoting(
+        _ input: RawSpan, from bitPosition: Int,
+        literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
+        into output: inout MutableRawSpan, at end: Int, notes: inout MatchNotes
+    ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
+        try decodeSymbolsCarefully(
+            input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, notes: &notes, takesNotes: true
+        )
+    }
+
+    @inline(__always)
+    private static func decodeSymbolsCarefully(
+        _ input: RawSpan, from bitPosition: Int,
+        literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
+        into output: inout MutableRawSpan, at end: Int, notes: inout MatchNotes, takesNotes: Bool
+    ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
         precondition(distances.count == distanceTableSize)
         var bits = try BitBuffer(input, atBitPosition: bitPosition, bitOrder: .leastSignificantFirst)
         var writer = try AlignedBytesWriter(&output, atByteOffset: end)
@@ -1215,6 +1364,11 @@ struct InflateStream: ~Copyable {
                 bits.consume(bitCount: distanceEntry.totalBits)
                 guard bits.bitPosition <= inputBits else { return (start, writer.byteCount, .needsInput) }
                 guard writer.remainingByteCount >= length else { return (start, writer.byteCount, .outputFull) }
+                if takesNotes {
+                    guard notes.room > 0 else { return (start, writer.byteCount, .outputFull) }
+                    // Unsafe and safe: there's room. (The copy may throw yet: then the notes don't count either.)
+                    unsafe notes.append(at: writer.byteCount, length: length, distance: distance)
+                }
                 if writer.remainingByteCount >= length &+ AlignedBytesWriter.copyOverrun {
                     try writer.copy(fromDistance: distance, count: length, allowingOverrun: true)
                 } else {

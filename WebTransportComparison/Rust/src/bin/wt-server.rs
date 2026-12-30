@@ -1,4 +1,4 @@
-//! wt-server PORT CERTIFICATE: every path of README.md on 127.0.0.1:PORT, by web-transport-quinn. CERTIFICATE is written: a line with its SHA-256, then the PEM.
+//! wt-server PORT CERTIFICATE [SERVERS]: every path of README.md on 127.0.0.1:PORT, and on as many ports after it as there are to be SERVERS (1), by web-transport-quinn. CERTIFICATE is written: a line with its SHA-256, then the PEM.
 //! RUST_LOG=web_transport_quinn=debug tells each client's SETTINGS.
 use bytes::Bytes;
 use std::sync::Arc;
@@ -12,8 +12,8 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 fn main() {
     if let Ok(filter) = std::env::var("RUST_LOG") { tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init() }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let [port, file] = &arguments[..] else { eprintln!("wt-server PORT CERTIFICATE"); std::process::exit(2) };
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port.parse().unwrap()));
+    let [port, file, more @ ..] = &arguments[..] else { eprintln!("wt-server PORT CERTIFICATE [SERVERS]"); std::process::exit(2) };
+    let (port, servers): (u16, u16) = (port.parse().unwrap(), more.first().map_or(1, |n| n.parse().unwrap()));
 
     // Chrome's rule for `serverCertificateHashes`: ECDSA P-256, valid for less than 14 days.
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
@@ -31,16 +31,22 @@ fn main() {
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut config = crypto::server_config(Arc::new(crypto::QuicServerConfig::try_from(tls).unwrap())).unwrap();
         config.transport_config(Arc::new(shared::transport()));
-        let endpoint = quinn::Endpoint::new(crypto::endpoint_config().unwrap(), Some(config), shared::socket(address), quinn::default_runtime().unwrap()).unwrap();
-        let mut server = web_transport_quinn::Server::new(endpoint);
+        for port in port..port + servers {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let endpoint = quinn::Endpoint::new(crypto::endpoint_config().unwrap(), Some(config.clone()), shared::socket(address), quinn::default_runtime().unwrap()).unwrap();
+            let mut server = web_transport_quinn::Server::new(endpoint);
+            tokio::spawn(async move {
+                while let Some(request) = server.accept().await {
+                    tokio::spawn(async move { if let Err(e) = serve(request).await && std::env::var("RUST_LOG").is_ok() { eprintln!("session: {e:?}") } });
+                }
+            });
+        }
 
         let temporary = format!("{file}.new");
         std::fs::write(&temporary, format!("{}\n{}", shared::hex(&shared::sha256(&provider, certificate.der())), certificate.pem())).unwrap();
         std::fs::rename(&temporary, file).unwrap();
         println!("ready");
-        while let Some(request) = server.accept().await {
-            tokio::spawn(async move { if let Err(e) = serve(request).await && std::env::var("RUST_LOG").is_ok() { eprintln!("session: {e:?}") } });
-        }
+        std::future::pending::<()>().await
     });
 }
 

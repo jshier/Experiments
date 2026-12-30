@@ -44,6 +44,13 @@ let package = Package(
             ],
             swiftSettings: settings
         ),
+        // What an app that asks one server gets, by protocol, connections, and sockets, and a network path with delay, loss, and a rate for it: `../choices`.
+        .executableTarget(
+            name: "ClientChoices",
+            dependencies: [.product(name: "SwurlCore", package: "swurl"), .product(name: "Bytes", package: "Bytes"), .product(name: "HTTPBytes", package: "HTTPBytes")],
+            swiftSettings: settings
+        ),
+        .executableTarget(name: "DelayRelay"),
         // The gates: swurl alone, against a server in the same process.
         .executableTarget(
             name: "SwurlBenchmarks",

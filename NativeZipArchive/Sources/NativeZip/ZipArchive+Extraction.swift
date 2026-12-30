@@ -1,4 +1,5 @@
 internal import Bytes
+public import BytesAsync
 import Disk
 import Foundation
 
@@ -60,8 +61,11 @@ public enum UpdateMode: Sendable {
 /// Settings for one archive's extraction: ``ZipArchive/extract(_:to:options:observer:)`` and
 /// ``ZipExtractor/add(_:entries:into:options:observer:)``.
 public struct ZipExtractionOptions: Sendable {
-    /// Creates options with the defaults below.
-    public init() {}
+    /// Creates options with the defaults below, for a machine with `resources` (this one, unless said).
+    public init(resources: SystemResources = .current) {
+        self.resources = resources
+        disk = ExtractionSettings(resources: resources)
+    }
 
     /// Flatten the archive: write every file into the destination root and skip directory entries.
     public var junkPaths = false
@@ -108,7 +112,13 @@ public struct ZipExtractionOptions: Sendable {
     ///
     /// (The `com.apple.quarantine` attribute everything extracted gets is the destination's: Disk's
     /// `DestinationOptions.quarantine`, for ``ZipArchive/extract(_:into:options:observer:)``.)
-    public var disk = ExtractionSettings()
+    public var disk: ExtractionSettings
+    /// The machine that large entries' decoders are chosen for.
+    public var resources: SystemResources
+    /// The most tasks that decode one large entry (`nil`: as many as keep busy on ``resources``, by its share of what's left to decode).
+    ///
+    /// Entries are decoded beside each other, one by each of `disk`'s writers; one of 4 MB and more is split when that leaves cores idle.
+    public var decoders: Int?
     /// Merge AppleDouble entries into the items they describe instead of extracting them as files: `._NAME` beside
     /// `NAME`, or `__MACOSX/…/._NAME` (what `ditto -c -k` and the Finder's Compress write for extended attributes, Finder
     /// info, resource forks, and ACLs). On by default, as Archive Utility, `ditto -x -k`, and macOS's `unzip` do. An
@@ -128,6 +138,8 @@ public struct ZipExtractionOptions: Sendable {
     /// Called by a writer before it writes one of this archive's files, with the entry's index in the selection (for
     /// tests: delaying one entry forces an order on writers that would otherwise race).
     package var beforeWrite: (@Sendable (_ entry: Int) async -> Void)?
+    /// Called when several tasks begin to decode an entry, with its size (for tests: nothing else shows it).
+    package var onSplit: (@Sendable (_ size: UInt64) -> Void)?
 
     public enum LowercaseNames: Sendable {
         case none, fromUppercaseHosts, all
@@ -422,7 +434,7 @@ public struct ZipExtractor: ~Copyable {
         let prefixCount = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in try setPrefix(prefix) }
         let job = ArchiveJob(
             archive: archive, entries: selected, password: options.password,
-            prefix: prefixCount > 0 ? prefix + "/" : "", beforeWrite: options.beforeWrite
+            prefix: prefixCount > 0 ? prefix + "/" : "", resources: options.resources, decoders: options.decoders, beforeWrite: options.beforeWrite, onSplit: options.onSplit
         )
         let jobIndex = record.jobs.count
         record.jobs.append(job)
@@ -430,6 +442,8 @@ public struct ZipExtractor: ~Copyable {
         // A tag per entry planned: reserved once, not grown (11–14 reallocations for 2,000 entries).
         record.tags.reserveCapacity(record.tags.count + selected.count)
 
+        // What there is to decode, before a writer asks for its share.
+        source.shares.add(selected.reduce(0) { $0 &+ $1.decodingWork })
         // The totals from the central directory, before anything of this archive is queued.
         progress?.addExpected(Self.expectedWork(selected, options: options))
         // Taken off the totals again at the end (`addExpected` with negative counts).
@@ -449,7 +463,7 @@ public struct ZipExtractor: ~Copyable {
                 } else {
                     planned = try await plan(
                         entry, index: index, tag: tag, job: job, prefixCount: prefixCount, options: options,
-                        appleDouble: appleDoubles?.attachments[index]
+                        appleDouble: appleDoubles?.attachments(of: index)
                     )
                 }
             } catch {
@@ -458,6 +472,7 @@ public struct ZipExtractor: ~Copyable {
                 record.failures.append((tag, ZipExtractionFailure(archive: archive.path, entry: entry, path: Self.cleaned(entry.path), error: error)))
                 planned = false
             }
+            if !planned { source.shares.remove(entry.decodingWork) }
             if !planned, progress != nil { unplanned.addEntry(fileBytes: entry.kind == .file ? entry.uncompressedSize : nil) }
         }
         if unplanned.entries > 0 { progress?.addExpected(entries: -unplanned.entries, bytes: -unplanned.bytes) }
@@ -468,7 +483,7 @@ public struct ZipExtractor: ~Copyable {
     /// extracted), and what each described entry gets. `nil` when there are none (the usual archive: one scan of the
     /// names). They're decoded here, during planning, as symbolic links are: small (attributes), except for a
     /// resource fork; one over 64 MB is left as a file.
-    private mutating func readAppleDoubles(_ selected: [ZipEntry], job: ArchiveJob, options: ZipExtractionOptions) -> (merged: Set<Int>, attachments: [Int: AppleDouble])? {
+    private mutating func readAppleDoubles(_ selected: [ZipEntry], job: ArchiveJob, options: ZipExtractionOptions) -> MergedAppleDoubles? {
         // Counted first (the usual archive has none: one scan of the names, nothing allocated), then collected.
         func target(_ entry: ZipEntry) -> (parent: Range<Int>, name: Range<Int>)? {
             guard entry.kind == .file, entry.uncompressedSize >= 26, entry.uncompressedSize <= 64 << 20 else { return nil }
@@ -489,12 +504,12 @@ public struct ZipExtractor: ~Copyable {
         // go on the link, as the archive's other attributes go on their items. By bytes, not canonical equivalence: ditto
         // writes `._NAME` from the item's own name.
         let items = NameTable(selected)
-        var merged: Set<Int> = []
-        merged.reserveCapacity(candidates.count)
-        var attachments: [Int: AppleDouble] = [:]
-        attachments.reserveCapacity(candidates.count)
-        // One buffer for every AppleDouble file: `AppleDouble` copies what it keeps.
+        var result = MergedAppleDoubles()
+        result.merged.reserveCapacity(candidates.count)
+        result.places.reserveCapacity(candidates.count)
+        // One buffer for every AppleDouble file, and one for what it says: `result` copies what it keeps.
         var bytes: [UInt8] = []
+        var appleDouble = AppleDouble()
         for (index, parent, name) in candidates {
             let entry = selected[index]
             guard let item = entry.name.withBytes({ items.index(of: $0.extracting(parent), $0.extracting(name), in: selected) }), item != index,
@@ -510,14 +525,14 @@ public struct ZipExtractor: ~Copyable {
                 bytes.append(copying: chunk)
                 if bytes.count >= 4, bytes.count - chunk.byteCount < 4, !AppleDouble.hasMagic(bytes.span.bytes) { throw .cancelled }
             }) != nil,
-                  let appleDouble = AppleDouble(
+                  appleDouble.read(
                       bytes.span.bytes, skippingQuarantine: destination.options.quarantine != nil, keepsResourceFork: selected[item].kind == .file
                   )
             else { continue }
-            merged.insert(index)
-            if !appleDouble.isEmpty { attachments[item] = appleDouble }
+            result.merged.insert(index)
+            if !appleDouble.isEmpty { result.add(appleDouble, to: item) }
         }
-        return merged.isEmpty ? nil : (merged, attachments)
+        return result.merged.isEmpty ? nil : result
     }
 
     /// Whether `bytes` are all ASCII.
@@ -556,7 +571,7 @@ public struct ZipExtractor: ~Copyable {
     /// - Returns: Whether it was planned (`false`: skipped).
     private mutating func plan(
         _ entry: ZipEntry, index: Int, tag: Int, job: ArchiveJob, prefixCount: Int, options: ZipExtractionOptions,
-        appleDouble: AppleDouble?
+        appleDouble: MergedAppleDoubles.Attachments?
     ) async throws(ZipError) -> Bool {
         // The name, cleaned, after the subdirectory.
         // The name's bytes as stored, unless an option changes them (then a `String`).
@@ -694,7 +709,7 @@ public struct ZipExtractor: ~Copyable {
             let accessControlList = appleDouble.accessControlList
             let token = try await planner.file(
                 entryPath, size: Int(clamping: entry.uncompressedSize), contents: contents, metadata: metadata,
-                attachments: !accessControlList.isEmpty, extendedAttributes: appleDouble.attributes.bytes.span.bytes, tag: tag
+                attachments: !accessControlList.isEmpty, extendedAttributes: appleDouble.extendedAttributes, tag: tag
             )
             // (An entry that failed, collected and not thrown, has nothing to add to.)
             if !accessControlList.isEmpty, token != .none { try planner.addAccessControlList(accessControlList.span.bytes, to: token) }
@@ -725,10 +740,10 @@ public struct ZipExtractor: ~Copyable {
     }
 
     /// Gives a planned folder or link its AppleDouble file's attributes and ACL (Disk sets them after the writers).
-    private static func attach(_ appleDouble: AppleDouble, to token: EntryToken, in planner: inout Planner<ZipContentSource>) throws(DiskError) {
+    private static func attach(_ appleDouble: MergedAppleDoubles.Attachments, to token: EntryToken, in planner: inout Planner<ZipContentSource>) throws(DiskError) {
         // An entry that failed (collected, not thrown) has nothing to add to.
         guard token != .none else { return }
-        if !appleDouble.attributes.bytes.isEmpty { try planner.addExtendedAttributes(appleDouble.attributes.bytes.span.bytes, to: token) }
+        if !appleDouble.extendedAttributes.isEmpty { try planner.addExtendedAttributes(appleDouble.extendedAttributes, to: token) }
         if !appleDouble.accessControlList.isEmpty { try planner.addAccessControlList(appleDouble.accessControlList.span.bytes, to: token) }
     }
 
@@ -843,4 +858,42 @@ struct NameTable {
         }
         return hash
     }
+}
+
+/// The AppleDouble files that are merged into other entries, and what each of those gets: everyone's extended attributes in one array, so that thousands of files cost a few allocations.
+private struct MergedAppleDoubles {
+    /// What one entry gets.
+    struct Attachments {
+        private let bytes: [UInt8]
+        private let range: Range<Int>
+        /// An Apple Archive `ACL` blob, or empty.
+        let accessControlList: [UInt8]
+
+        /// `XAT` blob's bytes, as the planner takes them, or none.
+        var extendedAttributes: RawSpan { bytes.span.bytes.extracting(range) }
+
+        fileprivate init(_ place: Place, in bytes: [UInt8]) {
+            (self.bytes, range, accessControlList) = (bytes, place.range, place.accessControlList)
+        }
+    }
+
+    fileprivate struct Place {
+        var range: Range<Int>
+        var accessControlList: [UInt8]
+    }
+
+    /// The AppleDouble files' entries: not extracted.
+    var merged: Set<Int> = []
+    /// By the entry they describe.
+    fileprivate var places: [Int: Place] = [:]
+    private var bytes: [UInt8] = []
+
+    /// Copies what `appleDouble` says of the entry `item`.
+    mutating func add(_ appleDouble: AppleDouble, to item: Int) {
+        let start = bytes.count
+        bytes.append(contentsOf: appleDouble.attributes.bytes)
+        places[item] = Place(range: start..<bytes.count, accessControlList: appleDouble.accessControlList)
+    }
+
+    func attachments(of item: Int) -> Attachments? { places[item].map { Attachments($0, in: bytes) } }
 }

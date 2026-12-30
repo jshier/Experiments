@@ -3,11 +3,15 @@ public import HTTPBytes
 
 /// A response in one piece, its body in memory: what ``Client/response(to:_:atMost:)`` gives.
 public struct Response: Sendable {
+    /// Where it came from: the last redirect's target, if there were any. Without a user name and password; with the fragment it was given, the redirect's own if there was one, as curl has it.
+    public var url: HTTPURL
     public var status: HTTPStatus
     public var version: HTTPVersion
     /// The head's fields in order, their names as they came. (Those after a chunked body aren't among them.)
     public var fields: HTTPFieldStore
     public var body: [UInt8]
+    /// How it went.
+    public var metrics: TransferMetrics
 }
 
 public extension Client {
@@ -31,8 +35,8 @@ public extension Client {
     func response(to url: HTTPURL, _ options: TransferOptions = TransferOptions(), atMost maximumBodyByteCount: Int) throws(TransferError) -> Response {
         precondition(maximumBodyByteCount >= 0, "A body can't have fewer than 0 bytes")
         var gatherer = ResponseGatherer(), info = TransferInfo()
-        try perform(url, options.gathering(atMost: maximumBodyByteCount), handler: &gatherer, info: &info)
-        guard let response = gatherer.takeResponse() else { throw .emptyReply }
+        let lastURL = try transfer(url, options.gathering(atMost: maximumBodyByteCount), handler: &gatherer, info: &info)
+        guard let response = gatherer.takeResponse(from: lastURL, info) else { throw .emptyReply }
         return response
     }
 }
@@ -54,14 +58,22 @@ struct ResponseGatherer: ~Copyable {
     private var head: ResponseHead?
     private var fields = HTTPFieldStore(), body: [UInt8] = []
     private var hasInvalidField = false
+    /// Whether there's a response's head, of one that nothing follows.
+    var hasHead: Bool { head != nil }
     /// What a body's announced size is believed for: the rest of the room is made as it comes.
     private static let maximumReservedByteCount = 1 << 20
 
-    /// The response, once it's over; `nil` if there was none.
-    mutating func takeResponse() -> Response? {
+    /// The response, once it's over, or its head, once that's there; `nil` if there was none.
+    ///
+    /// - Parameters:
+    ///   - url: Where it's from.
+    ///   - isOver: Whether that's all of it.
+    mutating func takeResponse(from url: HTTPURL, _ info: borrowing TransferInfo, isOver: Bool = true) -> Response? {
         guard let head else { return nil }
         defer { startOver() }
-        return Response(status: head.status, version: head.version, fields: fields, body: body)
+        var url = url
+        url.removeUserInfo()
+        return Response(url: url, status: head.status, version: head.version, fields: fields, body: body, metrics: TransferMetrics(info, isOver: isOver))
     }
 
     private mutating func startOver() {

@@ -31,15 +31,15 @@ func connectOnThread<Made: Sendable, Failure: Error>(
 /// Ends the making of a connection from another thread.
 ///
 /// While addresses are tried, whoever tries them polls ``pollEntry`` along with their sockets, which stay its own. Once there's a connection, which is waited for in
-/// many places, its socket is shut down instead: ``begin(_:of:)``. Only the system's looking up of a name can't be ended.
+/// many places, it's shut down instead: ``begin(_:)``. Only the system's looking up of a name can't be ended.
 package final class HandshakeAbort: @unchecked Sendable {
     // (`@unchecked`: all is used with the lock, and the owner is only kept.)
     private let lock = ThreadLock()
     private var hasAborted = false
     /// A pipe, made when it's first polled, whose writing end ``abort()`` closes.
     private var readingEnd: Int32 = -1, writingEnd: Int32 = -1
-    /// Whoever closes the descriptor, kept while it may be aborted: it's no other's until then.
-    private var owner: AnyObject?, descriptor: Int32 = -1
+    /// Kept while it may be aborted: its descriptor is no other's until then.
+    private var connection: Connection?
 
     package init() {}
 
@@ -66,21 +66,20 @@ package final class HandshakeAbort: @unchecked Sendable {
         return pollfd(fd: readingEnd, events: Int16(POLLIN), revents: 0)
     }
 
-    /// From here on ``abort()`` shuts the socket down, which ends every wait for it.
+    /// From here on ``abort()`` shuts the connection down, which ends every wait for it.
     ///
-    /// - Parameter owner: Closes `descriptor` when it goes, and not before.
     /// - Returns: `false` if it's aborted already.
-    func begin(_ descriptor: Int32, of owner: AnyObject) -> Bool {
+    func begin(_ connection: Connection) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        (self.owner, self.descriptor) = (owner, descriptor)
+        self.connection = connection
         return !hasAborted
     }
 
     func end() {
         lock.lock()
         defer { lock.unlock() }
-        owner = nil
+        connection = nil
     }
 
     /// Has the handshake fail, now or once it begins.
@@ -88,7 +87,7 @@ package final class HandshakeAbort: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         hasAborted = true
-        if owner != nil { shutdown(descriptor, SHUT_RDWR) }
+        connection?.shutDown()
         tell()
     }
 

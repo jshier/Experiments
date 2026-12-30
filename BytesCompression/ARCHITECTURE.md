@@ -212,6 +212,7 @@ The encoders' word loads are one file, `WordReads.swift`.
   entry points are BytesCompressionAsync's `ParallelCodecs.swift`: `compressAll(_:into:on:)` and
   `compressAllConcurrently` for both encoders, `decompressAll(_:into:on:)` and `decompressAllConcurrently` for the
   decoder (whose plan, join, and sequential parts run in a child task of their own).
+- `ParallelInflater` (2026-12-29) decodes a raw stream that has no flushes on several threads, where `ParallelDeflateDecoder` would fall back to one: how, in `../BytesImage/ARCHITECTURE.md`, as images are what it's for so far. It takes the whole input at once and has no containers.
 
 Measured: RESULTS.md, 2026-11-23 (later), and 2026-11-24 (fix plan D).
 

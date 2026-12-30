@@ -1,6 +1,34 @@
 # Which UDP socket a QUIC connection uses: a choice, and comparisons that show what it's worth (planned 2026-12-28)
 
-Status: **planned, nothing built.** To go on after the Mac's restart: start with step 0, which may change what follows. The plan gets its independent review after step 0, with those numbers, before step 1.
+Status: **all built (2026-12-28, 23:50): own, handed on, shared per server, and shared by all**, the last two at the user's word ("build all of the socket handling approaches in Swift and compare"), though step 0 had left them out. As built: `swurl/ARCHITECTURE.md`; what each is worth: `WebTransportComparison/RESULTS.md`, 23:45; `own` stays the default.
+What left the 69,800 records is known now, too: refused IPv6 sockets, from our tests (`LESSONS.md`, "One socket for many connections"). What follows is the plan as it was.
+
+## What step 0 found, and what's built now
+
+A clean kernel: 47 UDP records, as many as sockets. Records of closed sockets stay for a few seconds and go.
+
+| | 22:00, 69,800 stale records | 22:30, after the restart |
+|---|--:|--:|
+| socket + connect + close | 1.6 + 1.7 + 1.0 ms (traced) | 1.6 + 4.1 + 2.1 µs (13 µs to connect beside 5,000 open ones) |
+| trips a second, connected / unconnected | 44,000 to 53,000 / 4,250 to 4,660 | 50,000 to 61,000 / 40,000 to 46,000 |
+| datagrams of 1,452 B a second, connected / unconnected | – | 238,000 to 294,000 / 154,000 to 179,000 |
+| sessions a second, full handshakes, Rust's server | ours 124, quinn 103 | ours 1,029, quinn 683 |
+| the same, Go's server | ours 131, webtransport-go 215 | ours 1,473, webtransport-go 939 |
+
+- **Handing a socket on is worth 2 to 5% in sessions a second** (one program both ways, 6 rounds, resumed: Rust's server 1,071 to 1,097, Go's 1,461 to 1,540), and 4 to 12% of the CPU. It was three times as many in the bad state.
+- **Nobody of ours leaves records**: every client, server, the test suites of swurl, swerf, and Bytes' network modules, `footprint`, and seven ways to leave a socket (unread, shut down, refused, watched, 4 MB unread, killed): all gone seconds later. What did it in seven days is still unknown.
+- **An unconnected socket is 20 to 25% slower for a trip and 1.5 times for a flood**, not five to ten times.
+
+So, by the table in step 0:
+
+1. **The default is `own`.** (First it was to be handed on whenever making a socket took longer than 0.5 ms. The review: that time also counts when the thread was interrupted, and a connection that took a kept socket has none to go by.)
+2. **The setting has `own` and `handedOn`** (step 1), and no `automatic` until there's something to choose. `shared` isn't built yet: a socket costs 8 µs, which it can't save much of.
+3. **What sharing is worth is measured first with those who can do both**: quinn, wtransport, and webtransport-go get `--sockets shared|own` in the scenarios of step 4. Their own sockets aren't connected either, and quinn's come with an endpoint, a task, and a receive buffer each, so it's what sharing is
+   worth *to them*. If it wins somewhere by more than 10%, or in descriptors and memory with 1,000 open, that's shown to the user, who decides on steps 2 and 3.
+4. `Tools/machine` tells the records and warns, `compare` writes them down: so that this isn't measured again unnoticed.
+
+From the review (22:45), besides: early data stays on new sockets (nothing would try again if a kept one got no answer); `EventQueue.release` takes the two filters back by a call each (the first error ends a call); `handedOn` by name waives only that sessions are shared, nothing else; a connection of `ParallelClient` that failed
+leaves no socket; `server-gone` is left out (a connected socket learns of it only by sending, and the others' are never connected); every row says how many sockets were made and how many handshakes were full; the way is in the client's name, or `compare` would merge them.
 
 A QUIC connection can have a socket of its own, take over the one of a connection that has ended, or share one with others at the same time. swurl does the first or the second, by rules nobody can change
 (`SocketStore`, `KeptSockets.swift`). The goal: one setting chooses, for everything in swurl that speaks QUIC; the default is what measures best; and the comparisons have cases where each way wins and loses.

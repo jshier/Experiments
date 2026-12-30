@@ -24,6 +24,7 @@ let package = Package(
                 // The packages' destinations.
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
+                .product(name: "BytesBenchmarkCores", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "NativeArchivesBenchmarks",

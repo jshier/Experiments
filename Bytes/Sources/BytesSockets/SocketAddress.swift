@@ -160,6 +160,24 @@ public struct SocketAddress: Sendable {
     /// Whether both are one machine's, on the same link where the address says which (`fe80::1%en0`). (Not a word of the port.)
     public func isSame(as other: SocketAddress) -> Bool { family == other.family && bytes == other.bytes && scope == other.scope }
 
+    /// Whether a datagram that came from there is this address's: `name` is what ``DatagramBatch/takeAllNamed(_:)`` gives. The port counts, too.
+    public func isNamed(_ name: RawSpan) -> Bool {
+        // Unsafe: the places of the parts in the structure of each family. Safe: the storage is as large as any, and the name's size is checked.
+        withUnsafeBytes(of: storage) { storage in
+            func isSame<Part: FixedWidthInteger & BitwiseCopyable & ConvertibleFromBytes>(_ offset: Int, _: Part.Type) -> Bool {
+                unsafe storage.loadUnaligned(fromByteOffset: offset, as: Part.self) == name.load(fromByteOffset: offset, as: Part.self)
+            }
+            // (Each begins with its size and family, a byte each, and the port.)
+            switch family {
+            case AF_INET: return name.byteCount >= 8 && isSame(1, UInt8.self) && isSame(2, UInt16.self) && isSame(4, UInt32.self)
+            case AF_INET6:
+                return name.byteCount >= 28 && isSame(1, UInt8.self) && isSame(2, UInt16.self) && isSame(8, UInt64.self) && isSame(16, UInt64.self)
+                    && (unsafe storage.loadUnaligned(fromByteOffset: 24, as: UInt32.self) == 0 || isSame(24, UInt32.self))
+            default: return false
+            }
+        }
+    }
+
     /// A Unix-domain socket's path as it is in the structure, up to the zero after it; empty for any other address, and a socket without one.
     private var path: [UInt8] {
         guard family == AF_UNIX else { return [] }
@@ -198,8 +216,13 @@ public struct SocketAddress: Sendable {
             let address = unsafe UnsafeMutableRawPointer(pointer).assumingMemoryBound(to: sockaddr.self)
             return unsafe peer ? getpeername(descriptor, address, &own.byteCount) : getsockname(descriptor, address, &own.byteCount)
         }
-        guard result == 0, let address = IPAddress(bytes: own.bytes.span.bytes) else { return ("", 0) }
-        return (address.description, Int(own.port))
+        return result == 0 ? own.described : ("", 0)
+    }
+
+    /// The address as text, and its port; nothing for one that isn't IPv4's or IPv6's.
+    public var described: (address: String, port: Int) {
+        guard let address = IPAddress(bytes: bytes.span.bytes) else { return ("", 0) }
+        return (address.description, Int(port))
     }
 }
 

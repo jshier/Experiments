@@ -19,6 +19,27 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-29: UTF-16 to UTF-8, and windows that follow the path (`Bytes`, `BytesQUIC`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, others building: instructions are the firm numbers)
+
+`UTF16Text`, by `read(utf16TerminatedBy:)`'s instructions a unit, before and after: ASCII 48.5 → 32.3, accented 195 → 30.6, CJK 330 → 67.7, emoji 337 → 83.1; of 1,000 units, ASCII 23.3 → 5.1, CJK 128 → 8.6. Names of five units cost more (69.5 → 78.6; 12.4 → 13.7 cycles). The three-byte vectors (`tbl`) are
+most of it for CJK: 5.1 instructions a unit to convert, 25.2 without them.
+
+`QUICClientConnection` keeps its 3,648 bytes (3,641 used) with what follows the path (`ReceiveWindow`): 8 bytes in it, 104 more on the heap once a body is long. Three counts became 4 bytes each for that. What it does for a client: `../../swurl/RESULTS.md`.
+
+## 2026-12-29: `Encodable` types written (`BytesJSON`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, others building: instructions and allocations are the firm numbers)
+
+`JSONTextEncoder`, 10,000 posts of 303 bytes, per post, least of 15:
+
+| | Instructions | Cycles | Allocations |
+|---|---:|---:|---:|
+| `JSONTextEncoder` | 18,231 | 3,985 | 2.0 |
+| the same, names in snake case | 24,708 | 5,652 | 2.0 |
+| `.foundation()` (dates, `Data`, `URL`, `Decimal` as `JSONEncoder`) | 21,281 | 4,848 | 4.0 |
+| `JSONEncoder` | 67,492 | 17,754 | 18.4 |
+
+A `@JSONRecord` is still the fast way (it has no containers). What's left of the 18,231 is mostly the standard library's: a keyed container is a box and a call through a witness for each member. Records of what's open cost 88 bytes per array or object
+and 32 per member until its object ends; the stack, 1,088 bytes a level. 200,000 random programs of containers wrote what `JSONEncoder` writes.
+
 ## 2026-12-28: JSON's index in passes over 1 KB (`BytesJSON`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other agents building: cycles and instructions, old and new in turn)
 
 `JSONReader`'s index of a text (`find`), 256 bytes and more: a loop each for strings and what bytes are, numbers and words, nodes and brackets, and the grammar, over 16 blocks at a time, where it was one loop with everything. Cycles for 64 bytes:

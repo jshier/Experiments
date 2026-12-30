@@ -120,8 +120,8 @@ struct TransferCourse: ~Copyable {
             }
         }
         if let alternatives = options.alternatives { chooseAlternative(alternatives) }
-        info.downloaded = 0
-        info.uploaded = 0
+        info.resetCounts()
+        info.isSessionResumed = false
         info.redirectURL.removeAll(keepingCapacity: true)
     }
 
@@ -173,7 +173,7 @@ struct TransferCourse: ~Copyable {
     var isDirect: Bool { options.proxy == nil && options.socks == nil && options.connection.routes.isEmpty && current.zoneID == nil }
 
     /// Whether it's held to a speed, by leaving its connection alone for a while: no other's may be on it.
-    var isAlone: Bool { options.pacing.maximumDownloadRate > 0 || options.pacing.maximumUploadRate > 0 }
+    var isAlone: Bool { options.pacing.holdsBack }
 
     /// Whether requests to ``current`` may turn out to share one connection.
     var mayBeShared: Bool {

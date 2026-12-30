@@ -74,8 +74,15 @@ package final class Connection {
     var http3Tunnel: HTTP3Tunnel?
     /// The session its server was asked to go on with, and where the tickets it gives go.
     var offeredSession: ResumedSession?, sessionKeeper: SessionKeeper?
-    /// Where its socket goes if it ends well, a QUIC connection's: `nil` closes it. Whoever gives the connection up, or has an event queue watch its socket, which only a close ends, clears it.
+    /// Where its socket goes if it ends well, a QUIC connection's: `nil` closes it. Whoever gives the connection up clears it; whoever has an event queue watch its socket ends that first.
     var socketKeeper: SocketKeeper?
+    /// Its part of a socket that others have, too, and whether its server hasn't answered there.
+    let line: SocketLine?
+    var hasGoneSilent = false
+    /// Whether its socket is new, was another connection's, or is others' as well.
+    var socketUse = DatagramSocketUse.own
+    /// What QUIC was doing when TCP won, until TLS is up: by then a server that's to be heard has been.
+    var witness: Client.QUICWitness?
     /// Whether its TLS handshake waits for the first request, to take it along.
     var isDeferred = false
     /// By when that must be done, besides the transfer.
@@ -93,11 +100,15 @@ package final class Connection {
     /// Whether it carries many requests at once, each on a stream.
     var isMultiplexed: Bool { http2 != nil || http3 != nil }
 
+    /// How many bytes the socket was given, whatever was in them (ParallelSilence.swift compares it with what has arrived). Not over QUIC.
+    var sentByteCount = 0
+
     /// The buffer's size at first: a small response, head and body, in one read and one allocation malloc keeps at hand.
     static let initialCapacity = 16 << 10
 
-    init(descriptor: Int32, isNonblocking: Bool, route: Route) {
+    init(descriptor: Int32, isNonblocking: Bool, route: Route, line: SocketLine? = nil) {
         self.route = route
+        self.line = line
         self.descriptor = descriptor
         self.isNonblocking = isNonblocking
         received = ByteBuffer(capacity: Self.initialCapacity)
@@ -106,10 +117,15 @@ package final class Connection {
     deinit {
         if let session = http3?.session {
             session.finish()
+            hasGoneSilent = session.hasGoneSilent
             if session.leavesSocket, let socketKeeper { return socketKeeper.keep(KeptSocket(descriptor: descriptor, roundTrip: session.roundTrip)) }
         }
+        if let line { return line.leave(hasGoneSilent: hasGoneSilent) }
         close(descriptor)
     }
+
+    /// Ends every wait for it, from any thread: whoever waits, or will, is told that it's over.
+    func shutDown() { if let line { line.cancel() } else { shutdown(descriptor, SHUT_RDWR) } }
 
     func makeNonblocking() {
         guard !isNonblocking else { return }
@@ -236,7 +252,9 @@ package final class Connection {
         let body = body.extracting(droppingFirst: offset &- headStart)
         if let tunnel, let proxyTLS { return sendThroughTunnel(tunnel, proxyTLS, head, body) }
         if let http3Tunnel { return http3Tunnel.send(head, body) }
-        return SocketCalls.send(head, body, to: descriptor, sendFlags)
+        let count = SocketCalls.send(head, body, to: descriptor, sendFlags)
+        if count > 0 { sentByteCount &+= count }
+        return count
     }
 
     /// Sends some of both without waiting, by TLS if there is any; -1 with `errno`.
@@ -257,7 +275,10 @@ package final class Connection {
         var length = off_t(count)
         // Unsafe: `sendfile` reads and writes the length. Safe: it's a local of the type it takes.
         let result = unsafe Darwin.sendfile(file, descriptor, off_t(offset), &length, nil, 0)
-        if result == 0 || length > 0 { return Int(length) }
+        if result == 0 || length > 0 {
+            sentByteCount &+= Int(length)
+            return Int(length)
+        }
         return -1
     }
 }

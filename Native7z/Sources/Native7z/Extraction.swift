@@ -122,6 +122,13 @@ public struct SevenZipExtractionOptions: Sendable {
     /// Called once the extraction's or verification's decoders are done, with the most decoder memory their budgets
     /// granted at once (the larger of the folder workers' and the writers'): for tests of ``decoderMemory``.
     package var decoderMemoryHeld: (@Sendable (_ largest: Int) -> Void)?
+    /// Called as several tasks begin to decode a folder's compressor, and when that's left to one after all (for tests: the results don't show it).
+    package var onLanes: (@Sendable (LaneEvent) -> Void)?
+}
+
+/// What ``SevenZipExtractionOptions/onLanes`` is told.
+package enum LaneEvent: Sendable {
+    case split, gaveUp
 }
 
 /// An entry that failed to extract, and why.
@@ -254,6 +261,11 @@ struct Segment: Sendable {
     let memory: FolderDecoder.Memory
     /// For a staged folder: the runs its coders read.
     let feed: StageFeed?
+    /// For a folder that several tasks may decode: its compressor.
+    var lanes: LaneCoder?
+
+    /// What it decodes, for the shares.
+    var work: UInt64 { UInt64(table.chunkStarts[chunks.upperBound] - table.chunkStarts[chunks.lowerBound]) }
 }
 
 /// Decides how each folder is extracted, and cuts the segmented ones into segments.
@@ -267,6 +279,8 @@ struct ExtractionLayout {
     var budget: AsyncOrderedByteBudget?
     /// The first stage of the staged folders.
     var stages: Stages?
+    /// What's left to decode, if there's a folder that several tasks may decode.
+    var shares: DecodingShares?
 
     /// Folders with one substream at most this large are decoded by their writer (whole, in its buffer).
     static let decodedLimit = SevenZipContentSource.writerBufferSize
@@ -387,10 +401,13 @@ struct ExtractionLayout {
             maximumReservation: max(2, min(16, capacity / decoders))
         )
         self.pool = pool
-        budget = AsyncOrderedByteBudget(capacity: options.decoderMemory / (stages == nil ? 1 : 2))
         var segmentIndex = 0
         for plan in pending {
             let folder = database.folders[plan.folder]
+            // Whole, and through its own coders: a folder in runs has the cores already. Of a selection, only what's decoded for it counts.
+            let isWhole = plan.stage == nil && plan.blocks.count == 1 && plan.blocks[0].run.packed == nil
+            let lanes = isWhole && UInt64(plan.chunkStarts.last!) >= DecodingShares.leastByteCount ? LaneCoder(folder, in: database) : nil
+            if lanes != nil, shares == nil { shares = DecodingShares() }
             var fileStarts = [Int]()
             fileStarts.reserveCapacity(folder.substreams.count + 1)
             var offset = 0
@@ -415,11 +432,14 @@ struct ExtractionLayout {
             for block in plan.blocks {
                 segments.append(Segment(
                     table: table, index: segmentIndex, chunks: block.chunks, run: block.run.packed == nil ? nil : block.run, chain: plan.chain,
-                    memory: block.memory, feed: plan.stage.map { stages!.feeds[$0] }
+                    memory: block.memory, feed: plan.stage.map { stages!.feeds[$0] }, lanes: lanes
                 ))
                 segmentIndex += 1
             }
         }
+        // (The other half is the runs', or that of the folders that several tasks decode.)
+        budget = AsyncOrderedByteBudget(capacity: options.decoderMemory / (stages == nil && shares == nil ? 1 : 2))
+        shares?.add(segments.reduce(0) { $0 &+ $1.work })
     }
 
     /// Stops the folder workers (planning failed: nothing more will be written): every wait in the pool and the budget
@@ -459,19 +479,26 @@ enum FolderWorkers {
     @concurrent
     static func run(
         _ archive: ArchiveStorage, segments: [Segment], pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget, count: Int, keptMemory: Int,
-        readsWhole: Bool
+        readsWhole: Bool, lanes: Lanes? = nil
     ) async {
         await forEachClaimed(segments.count, workers: count, state: { Decoders(archive, readsWhole: readsWhole) }, onCancel: {
             pool.close()
             budget.close()
         }) { index, decoders in
-            await decode(segments[index], archive: archive, decoders: decoders, pool: pool, budget: budget, keptMemory: keptMemory)
+            await decode(segments[index], archive: archive, decoders: decoders, pool: pool, budget: budget, keptMemory: keptMemory, lanes: lanes)
         }
+    }
+
+    /// What it takes to have several tasks decode a folder.
+    struct Lanes: Sendable {
+        let shares: DecodingShares
+        let options: SevenZipExtractionOptions
+        let readsWhole: Bool
     }
 
     private nonisolated(nonsending) static func decode(
         _ segment: Segment, archive: ArchiveStorage, decoders: Decoders, pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget,
-        keptMemory: Int
+        keptMemory: Int, lanes: Lanes?
     ) async {
         let table = segment.table
         // Whatever becomes of it, the runs it reads don't wait for it.
@@ -495,6 +522,31 @@ enum FolderWorkers {
             if segment.memory.model > keptMemory { decoders.releaseMemory() }
             budget.release(segment.memory.total)
         }
+        var part = lanes.map { $0.shares.begin(segment.work, on: $0.options.resources, atMost: $0.options.maxDecoders) }
+        if let lanes, let coder = segment.lanes, let count = part?.lanes, count > 1,
+           let source = coder.source(archive, lanes: count, options: lanes.options, into: .files, readsWhole: lanes.readsWhole) {
+            lanes.options.onLanes?(.split)
+            let failed = await source.withDecoding { _ -> Int? in
+                let feed = LaneFeed(source, size: coder.size)
+                do throws(SevenZipError) {
+                    let stream = try decoders.folder.start(table.folder, feed: (coder.coder, feed))
+                    return await decodeChunks(segment.chunks, of: segment, from: stream, feed: feed, pool: pool, &part, failsAlone: false)
+                } catch {
+                    return segment.chunks.lowerBound
+                }
+            }
+            guard let failed else { return }
+            lanes.options.onLanes?(.gaveUp)
+            // From the folder's start, to where that got: nothing before it's published twice.
+            do throws(SevenZipError) {
+                let stream = try decoders.folder.start(table.folder)
+                try await skip(table.chunkStarts[failed] - table.chunkStarts[segment.chunks.lowerBound], of: stream)
+                _ = await decodeChunks(failed..<segment.chunks.upperBound, of: segment, from: stream, feed: nil, pool: pool, &part)
+            } catch {
+                table.fail(failed..<segment.chunks.upperBound, error)
+            }
+            return
+        }
         let stream: FolderStream, feed = segment.feed.map { RunFeed($0) }
         do throws(SevenZipError) {
             if let run = segment.run, let chain = segment.chain {
@@ -506,14 +558,43 @@ enum FolderWorkers {
             table.fail(segment.chunks, error)
             return
         }
-        for index in segment.chunks {
+        _ = await decodeChunks(segment.chunks, of: segment, from: stream, feed: feed, pool: pool, &part)
+    }
+
+    /// Decodes `count` bytes for nothing.
+    private nonisolated(nonsending) static func skip(_ count: Int, of stream: FolderStream) async throws(SevenZipError) {
+        guard count > 0 else { return }
+        let buffer = RawStorage(byteCount: min(count, 1 << 20))
+        var left = count
+        while left > 0 {
+            if Task.isCancelled { throw .cancelled }
+            // Unsafe: the buffer's bytes, written over. Safe: this is their only user, and no more than it holds.
+            let decoded = try unsafe buffer.withOutputRawSpan(overwriting: 0..<min(left, buffer.byteCount)) { output throws(SevenZipError) -> Int in
+                try stream.fill(&output)
+                return output.byteCount
+            }
+            guard decoded > 0 else { throw .decoding(.insufficientData, "") }
+            left -= decoded
+        }
+    }
+
+    /// Decodes a segment's chunks `chunks` from `stream` and publishes them.
+    ///
+    /// - Parameter failsAlone: Whether the chunks from one that can't be decoded on fail with its error, or are left to the caller.
+    /// - Returns: The chunk that was left to the caller.
+    private nonisolated(nonsending) static func decodeChunks(
+        _ chunks: Range<Int>, of segment: Segment, from stream: FolderStream, feed: any CoderFeed?, pool: AsyncSegmentBufferPool, _ part: inout DecodingShares.Part?,
+        failsAlone: Bool = true
+    ) async -> Int? {
+        let table = segment.table
+        for index in chunks {
             if Task.isCancelled {
-                table.fail(index..<segment.chunks.upperBound, .cancelled)
-                return
+                table.fail(index..<chunks.upperBound, .cancelled)
+                return nil
             }
             guard let buffer = await pool.acquire(segment.index) else {
-                table.fail(index..<segment.chunks.upperBound, .cancelled)
-                return
+                table.fail(index..<chunks.upperBound, .cancelled)
+                return nil
             }
             let length = table.chunkStarts[index + 1] - table.chunkStarts[index]
             let storage = pool.storage(buffer)
@@ -533,11 +614,14 @@ enum FolderWorkers {
                 } while filled < length
             } catch {
                 pool.release(buffer, segment: segment.index)
-                table.fail(index..<segment.chunks.upperBound, error)
-                return
+                guard failsAlone else { return index }
+                table.fail(index..<chunks.upperBound, error)
+                return nil
             }
+            part?.add(length)
             table.publish(index, buffer: buffer)
         }
+        return nil
     }
 }
 
@@ -613,7 +697,8 @@ struct SevenZipExtractor: ~Copyable {
                         async let stages: Void? = layout.stages?.run(archive, options: options, readsWhole: options.readsWhole)
                         await FolderWorkers.run(
                             archive, segments: layout.segments, pool: pool, budget: budget, count: layout.decoders,
-                            keptMemory: options.keptMemory, readsWhole: options.readsWhole
+                            keptMemory: options.keptMemory, readsWhole: options.readsWhole,
+                            lanes: layout.shares.map { FolderWorkers.Lanes(shares: $0, options: options, readsWhole: options.readsWhole) }
                         )
                         await stages
                     }

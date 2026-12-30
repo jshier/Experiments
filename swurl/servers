@@ -11,6 +11,7 @@
 #   18081  HTTP/1.1, and HTTP/2 unasked     18483  TLS: HTTP/1.1, HTTP/2, HTTP/3 (UDP)
 #   18485  TLS, HTTP/1.1 only               18484  TLS 1.2, HTTP/1.1 only
 #   18082  HTTP/1.1, uploads only: reads a body whole and answers with its length (`Tests/Servers/Sink`)
+#   18489  as 18483, and takes early data                   18490  the same with nginx's own `http3_stream_buffer_size`, 64 KB
 #   18486  a connection for each request    18487  the same with TLS, a full handshake each time
 #
 # Paths: /small (13 bytes), /api (2 KB of JSON under a dozen fields), /1g, /100m.txt, /chunked/100m.txt, /gz/100m.txt
@@ -50,7 +51,7 @@ for size in 10 100 500; do [[ -s "$work/www/${size}k" ]] || head -c $((size * 10
     done
     printf ']}'
 } > "$work/www/api"
-for size in 10k 100k 500k; do [[ -s "$work/www/$size" ]] || head -c "$((${size%k} * 1024))" "$work/www/100m.txt" > "$work/www/$size"; done
+for size in 10k 100k 500k 300k 1024k; do [[ -s "$work/www/$size" ]] || head -c "$((${size%k} * 1024))" "$work/www/100m.txt" > "$work/www/$size"; done
 # A root and a server certificate of its own.
 if [[ ! -f "$work/ca/server.pem" ]]; then
     mkdir -p "$work/ca"
@@ -85,7 +86,7 @@ location = /api {
 CONF
 certificate="ssl_certificate $work/ca/server.pem; ssl_certificate_key $work/ca/server.key;"
 cat > "$work/nginx.conf" <<CONF
-worker_processes 4; worker_rlimit_nofile 20000; pid $work/nginx.pid; error_log $work/logs/error.log crit;
+worker_processes 4; worker_rlimit_nofile 20000; worker_shutdown_timeout 2s; pid $work/nginx.pid; error_log $work/logs/error.log crit;
 events { worker_connections 16384; }
 http {
   log_format line '\$server_port \$server_protocol \$status \$request_length \$body_bytes_sent \$request_uri';
@@ -97,6 +98,14 @@ http {
   server {
     listen 127.0.0.1:18483 ssl; listen 127.0.0.1:18483 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m;
     ssl_protocols TLSv1.2 TLSv1.3; $certificate include $work/paths.conf;
+  }
+  server {
+    listen 127.0.0.1:18489 ssl; listen 127.0.0.1:18489 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m;
+    ssl_protocols TLSv1.2 TLSv1.3; ssl_early_data on; $certificate include $work/paths.conf;
+  }
+  server {
+    listen 127.0.0.1:18490 ssl; listen 127.0.0.1:18490 quic reuseport; http2 on; http3 on; quic_gso off;
+    ssl_protocols TLSv1.2 TLSv1.3; ssl_early_data on; $certificate include $work/paths.conf;
   }
   server { listen 127.0.0.1:18484 ssl; ssl_protocols TLSv1.2; $certificate include $work/paths.conf; }
   server { listen 127.0.0.1:18485 ssl; ssl_protocols TLSv1.3; $certificate include $work/paths.conf; }
@@ -114,13 +123,18 @@ if [[ ! -x "$work/sink" || "${sources[0]}" -nt "$work/sink" || "${sources[1]}" -
     stop_sink
     swiftc -O -swift-version 6 "${sources[@]}" -o "$work/sink"
 fi
-if running; then
-    nginx -c "$work/nginx.conf" -s reload
-    sleep 1
-else
+# (Only when something has changed: the workers before a reload stay until their connections end, and the kernel goes on giving them some of the datagrams of new QUIC connections, which
+# they ignore. Those connections took a second more.)
+settings="$(cat "$work/nginx.conf" "$work/paths.conf" "$work/ca/server.pem" | cksum)"
+if ! running; then
     nginx -c "$work/nginx.conf"
     echo started
+elif [[ "$(cat "$work/loaded" 2> /dev/null)" != "$settings" ]]; then
+    nginx -c "$work/nginx.conf" -s reload
+    sleep 0.5
+    until ! pgrep -qf "nginx: worker process is shutting down"; do sleep 0.2; done
 fi
+echo "$settings" > "$work/loaded"
 if ! sink_running; then
     "$work/sink" 18082 > /dev/null 2>&1 &
     echo $! > "$work/sink.pid"

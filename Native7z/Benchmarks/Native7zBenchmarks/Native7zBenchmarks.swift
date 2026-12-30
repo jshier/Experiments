@@ -1,5 +1,6 @@
 import Benchmark
 import BytesAsync
+import BytesBenchmarkCores
 import BytesBenchmarking
 import BytesTestSupport
 import Disk
@@ -7,24 +8,6 @@ import Foundation
 import Native7z
 
 /// The fixtures (`TestData/native7z-formats`, `Tools/test-data fetch native7z-formats`) and where extractions go.
-/// The cores the malloc-counted rows size their workers for: this Mac's, or a fixed 8 performance and 2 efficiency ones.
-/// Mallocs follow the workers, which follow the cores, so the fixed rows' thresholds hold on every Mac, and compare with
-/// those taken on 2026-11-29 on a Mac with these cores. Only the worker counts are described: the hardware, the system,
-/// and so the times are this Mac's.
-enum CountedCores: CaseIterable {
-    case current, eightAndTwo
-
-    var suffix: String { self == .current ? "" : "-8P2E" }
-    var resources: SystemResources {
-        self == .current ? .current : SystemResources(
-            coreLevels: [.init(.performance, count: 8, clusterCores: 4), .init(.efficiency, count: 2)], memory: 64 << 30
-        )
-    }
-
-    /// The fixed rows are for their counts, not their times.
-    func iterations(_ current: Int) -> Int { self == .current ? current : 3 }
-}
-
 enum Fixtures {
     static let output = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "Native7zBenchmarks.noindex")
 
@@ -85,7 +68,7 @@ let benchmarks: @Sendable () -> Void = {
     // the two counts. Each iteration extracts into its own directory, removed in the teardown. Thresholds:
     // `Thresholds/Native7zBenchmarks.Extract-*`.
     for solid in ["on", "off"] {
-        for (count, cores) in [1000, 4000].flatMap({ count in CountedCores.allCases.map { (count, $0) } }) {
+        for (count, cores) in [1000, 4000].flatMap({ count in MeasuredCores.allCases.map { (count, $0) } }) {
             Benchmark(
                 // No spaces: these rows have malloc thresholds (package-benchmark#373).
                 "Extract-solid-\(solid)-\(count)files\(cores.suffix)",
@@ -96,7 +79,7 @@ let benchmarks: @Sendable () -> Void = {
                     maxIterations: cores.iterations(10),
                     // Counts follow the workers and writers that start: one run's samples span 2–4 with an M3 Ultra's 24
                     // writers (2026-12-21; 40 on 2026-12-11).
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: solid == "on" ? 11 : 22)])],
                     setup: { Fixtures.removeOutput() },
                     teardown: { Fixtures.removeOutput() }
                 )
@@ -122,7 +105,7 @@ let benchmarks: @Sendable () -> Void = {
         ("split-solid-\(solid)-1000files", { try Fixtures.split("bench-1000-solid-\(solid).7z") })
     }
     for (row, open) in others {
-        for cores in CountedCores.allCases {
+        for cores in MeasuredCores.allCases {
             Benchmark(
                 "Extract-\(row)\(cores.suffix)",
                 configuration: .init(
@@ -130,7 +113,7 @@ let benchmarks: @Sendable () -> Void = {
                     warmupIterations: 1,
                     maxDuration: .seconds(3),
                     maxIterations: cores.iterations(10),
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: 22)])],
                     setup: { Fixtures.removeOutput() },
                     teardown: { Fixtures.removeOutput() }
                 )
@@ -150,24 +133,27 @@ let benchmarks: @Sendable () -> Void = {
     // The sdk-shaped set's `7zz a -snl` archive (`Tools/test-data fetch sdk-shaped`; LESSONS.md, "Names an archive
     // repeats, full and read-only volumes"): a fixed part of the macOS SDK, 6,649 items (5,933 files, 91 MB, 151
     // symbolic links, 22 levels) in one solid LZMA2 folder. Threshold: `Thresholds/Native7zBenchmarks.Extract-sdk-shaped`.
-    Benchmark(
-        "Extract-sdk-shaped",
-        configuration: .init(
-            metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
-            warmupIterations: 1,
-            maxDuration: .seconds(3),
-            maxIterations: 3,
-            // One run's samples span 5 on an M3 Ultra (2026-12-21; the p90 read 2,890–2,955 across runs on 2026-12-11).
-            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 16])],
-            setup: { Fixtures.removeOutput() },
-            teardown: { Fixtures.removeOutput() }
-        )
-    ) { benchmark in
-        let archive = try SevenZipArchive(path: FilePath(TestData.file(set: "sdk-shaped", name: "sdk.7z").path(percentEncoded: false)))
-        let targets = Fixtures.targets("extract-sdk", benchmark.scaledIterations)
-        benchmark.startMeasurement()
-        for iteration in benchmark.scaledIterations {
-            try await blackHole(archive.extract(to: targets[iteration - benchmark.scaledIterations.lowerBound]))
+    for cores in MeasuredCores.allCases {
+        Benchmark(
+            "Extract-sdk-shaped\(cores.suffix)",
+            configuration: .init(
+                metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                warmupIterations: 1,
+                maxDuration: .seconds(cores == .one ? 1 : 3),
+                maxIterations: cores.iterations(3),
+                // One run's samples span 5 on an M3 Ultra (2026-12-21; the p90 read 2,890–2,955 across runs on 2026-12-11).
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(16, perCore: 11)])],
+                setup: { Fixtures.removeOutput() },
+                teardown: { Fixtures.removeOutput() }
+            )
+        ) { benchmark in
+            let archive = try SevenZipArchive(path: FilePath(TestData.file(set: "sdk-shaped", name: "sdk.7z").path(percentEncoded: false)))
+            let options = SevenZipExtractionOptions(resources: cores.resources)
+            let targets = Fixtures.targets("extract-sdk", benchmark.scaledIterations)
+            benchmark.startMeasurement()
+            for iteration in benchmark.scaledIterations {
+                try await blackHole(archive.extract(to: targets[iteration - benchmark.scaledIterations.lowerBound], options: options))
+            }
         }
     }
 

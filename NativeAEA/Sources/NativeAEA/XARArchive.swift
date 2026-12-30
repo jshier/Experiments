@@ -176,14 +176,26 @@ public struct XARArchive: Sendable {
     /// Decodes every member's data and extended attributes and checks their checksums and sizes, on every core by default,
     /// largest members first.
     ///
-    /// - Parameter workers: The most members to decode at once.
+    /// - Parameters:
+    ///   - workers: The most members to decode at once, and the most tasks for one large member.
+    ///   - resources: The machine that large members are shared out on.
     /// - Returns: The members that failed, in the TOC's order: their own problems (names, fields, attributes' names, hard
     ///   links' originals) and their data's. Members beneath one that failed aren't listed, as extraction doesn't make
     ///   them.
     /// - Throws: ``XARError/cancelled`` if cancelled before every member was checked; ``XARError/limitExceeded(_:)``
     ///   when the failures' paths pass the TOC's limit.
-    public func verify(workers: Int = SystemResources.current.cores) async throws(XARError) -> [XARFailure] {
-        guard let failed = await checkEach(MemberChecks(archive: self), workers: workers) else { throw .cancelled }
+    public func verify(workers: Int = SystemResources.current.cores, resources: SystemResources = .current) async throws(XARError) -> [XARFailure] {
+        try await verify(workers: workers, on: resources, onSplit: nil)
+    }
+
+    /// ``verify(workers:resources:)``, watched.
+    ///
+    /// - Parameter onSplit: As ``XARExtractionOptions/onSplit``.
+    package func verify(workers: Int, on system: SystemResources, onSplit: (@Sendable (Int) -> Void)?) async throws(XARError) -> [XARFailure] {
+        var work = XARLanes.Work()
+        for record in catalog.records { if let data = record.data { work.add(data) } }
+        let lanes = XARLanes(work, on: system, atMost: workers, onSplit: onSplit)
+        guard let failed = await checkEach(MemberChecks(archive: self, lanes: lanes), workers: workers) else { throw .cancelled }
         guard !failed.isEmpty else { return [] }
         var failures = XARFailureList(budget: maximumByteCount)
         var walker = XARPathWalker()
@@ -209,6 +221,8 @@ public struct XARArchive: Sendable {
 /// The members as `checkEach` checks them: what the TOC says of each, then its attributes and data decoded.
 private struct MemberChecks: ItemChecker {
     let archive: XARArchive
+    /// What's left to decode, if there's a large member.
+    let lanes: XARLanes?
 
     var itemCount: Int { archive.catalog.records.count }
 
@@ -223,19 +237,42 @@ private struct MemberChecks: ItemChecker {
 
     func makeState() -> XARMemberReader { XARMemberReader(readsWhole: true) }
 
+    // (Both ways are functions of their own: with what they have in its frame, this one takes each worker's task a malloc.)
     nonisolated(nonsending) func check(_ item: Int, with reader: inout XARMemberReader) async -> ItemCheck<XARError> {
-        // (The catalog where it is: a copy retains what every worker shares.)
-        let record = archive.catalog.records[item]
+        lanes == nil ? checkAlone(item, with: &reader) : await checkInLanes(item, with: &reader)
+    }
+
+    @inline(never)
+    private func checkAlone(_ item: Int, with reader: inout XARMemberReader) -> ItemCheck<XARError> {
         do throws(XARError) {
-            try archive.catalog.check(item)
-            for attribute in record.attributes {
-                try reader.decode(archive.catalog.attributes[Int(attribute)].data, in: archive, Self.drop)
-            }
-            if let data = record.data { try reader.decode(data, in: archive, Self.drop) }
+            if let data = try checkAttributes(item, with: &reader) { try reader.decode(data, in: archive, Self.drop) }
             return .intact
         } catch {
             return error == .cancelled ? .stopped : .failed(error)
         }
+    }
+
+    @inline(never)
+    private nonisolated(nonsending) func checkInLanes(_ item: Int, with reader: inout XARMemberReader) async -> ItemCheck<XARError> {
+        do throws(XARError) {
+            guard let data = try checkAttributes(item, with: &reader) else { return .intact }
+            if try await lanes!.decode(data, in: archive, with: &reader, into: .memory, { bytes throws(XARError) in try Self.drop(bytes) }) { return .intact }
+            try reader.decode(data, in: archive, Self.drop)
+            return .intact
+        } catch {
+            return error == .cancelled ? .stopped : .failed(error)
+        }
+    }
+
+    /// Everything but a member's data, which it returns.
+    private func checkAttributes(_ item: Int, with reader: inout XARMemberReader) throws(XARError) -> XARDataRef? {
+        // (The catalog where it is: a copy retains what every worker shares.)
+        let record = archive.catalog.records[item]
+        try archive.catalog.check(item)
+        for attribute in record.attributes {
+            try reader.decode(archive.catalog.attributes[Int(attribute)].data, in: archive, Self.drop)
+        }
+        return record.data
     }
 
     /// A piece decoded: nothing to do with it but see whether to go on.
@@ -385,6 +422,9 @@ struct XARPathWalker {
         // Unsafe: frees the buffer. Safe: allocated here; no span over it outlives a `decode` call.
         unsafe buffer.deallocate()
     }
+
+    /// The decoded bytes of small members that the shares haven't been told of.
+    var begun: UInt64 = 0
 
     /// The format of data in `encoding` whose stored bytes are `input`: gzip's magic or zlib, xz's magic or
     /// LZMA_Alone (its 13-byte header: the bytes past it), `nil` for data stored as is.

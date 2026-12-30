@@ -1,12 +1,12 @@
 #!/bin/bash
-# Usage: WebTransportComparison/compare [--rounds N] [--quick] [--no-build] [--server rust|go] [--clients REGEX] [SCENARIO]…
+# Usage: WebTransportComparison/compare [--rounds N] [--quick] [--no-build] [--server rust|go] [--clients REGEX] [--sockets] [SCENARIO]…
 #
 # Builds everybody in release and runs the scenarios named (all, if none is), everyone in turn, N rounds (2), against the Rust server and the Go one: tables of the best.
-# --quick is a round of a tenth, to see that it works. README.md says what's measured.
+# --quick is a round of a tenth, to see that it works. --sockets has other scenarios, and everybody in each way they have to come by sockets. README.md says what's measured.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-rounds=2 share=1 builds=1 only="" who=. chosen=()
+rounds=2 share=1 builds=1 only="" who=. chosen=() ways=0
 while [[ $# -gt 0 ]]; do
     case $1 in
         --rounds) rounds=$2; shift 2 ;;
@@ -14,7 +14,8 @@ while [[ $# -gt 0 ]]; do
         --no-build) builds=0; shift ;;
         --server) only=$2; shift 2 ;;
         --clients) who=$2; shift 2 ;;
-        --help | -h) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        --sockets) ways=1; shift ;;
+        --help | -h) sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 0 ;;
         -*) echo "unknown: $1 (--help)" >&2; exit 2 ;;
         *) chosen+=("$1"); shift ;;
     esac
@@ -40,13 +41,30 @@ scenarios=(
     "download|67108864|1|Download on one stream|KB" "download|67108864|100|Download on 100 streams|KB" "upload|67108864|1|Upload on one stream|KB" "upload|67108864|100|Upload on 100 streams|KB"
     "datagrams-in|50000|1|Datagrams of 1,000 B received|datagrams" "datagrams-out|50000|1|Datagrams of 1,000 B sent, as the server got them|datagrams"
 )
+# The way is told after the client's name. (Ours shares one with each server, or one with all; the others theirs with all, and their own aren't connected either, and come with an endpoint each.)
+if [[ $ways == 1 ]]; then
+    clients=(
+        "ours, own|$ours --sockets own" "ours, handed on|$ours --sockets handed-on" "ours, shared|$ours --sockets shared" "ours, shared by all|$ours --sockets shared-all"
+        "ours, own|$ours --runtime async --sockets own" "ours, handed on|$ours --runtime async --sockets handed-on"
+        "ours, shared|$ours --runtime async --sockets shared" "ours, shared by all|$ours --runtime async --sockets shared-all"
+        "web-transport-quinn, shared|$rust/wt-quinn --runtime current --sockets shared" "web-transport-quinn, own|$rust/wt-quinn --runtime current --sockets own"
+        "web-transport-quinn, shared|$rust/wt-quinn --runtime multi --sockets shared" "web-transport-quinn, own|$rust/wt-quinn --runtime multi --sockets own"
+        "wtransport, shared|$rust/wt-wtransport --runtime current --sockets shared" "wtransport, own|$rust/wt-wtransport --runtime current --sockets own"
+        "webtransport-go, shared|$bin/wt-go --sockets shared" "webtransport-go, own|$bin/wt-go --sockets own"
+    )
+    scenarios=(
+        "setup|400|1|Sessions in turn, with full handshakes|sessions" "setup-resumed|400|1|Sessions in turn, resumed|sessions" "setup-parallel|800|16|Sessions, 16 at a time, with full handshakes|sessions"
+        "setup-servers|400|1|Sessions in turn with 8 servers|sessions" "open-many|1000|16|1,000 sessions open at once, a datagram there and back on each (p50 and p99 are its)|sessions"
+        "download-sessions|268435456|8|Download over 8 sessions at once|KB" "trip-beside-load|2000|1|A datagram of 32 B there and back, while another session downloads|trips"
+    )
+fi
 
 server=""
 stop() { if [[ -n $server ]]; then { kill "$server" && wait "$server"; } 2> /dev/null || true; server=""; fi; }
 trap stop EXIT
 start() {
     : > "$work/ready"
-    "$1" "$2" "$work/certificate" > "$work/ready" 2> "$work/server-errors" &
+    "$1" "$2" "$work/certificate" "$3" > "$work/ready" 2> "$work/server-errors" &
     server=$!
     for _ in {1..200}; do
         if grep -q ready "$work/ready"; then return; fi
@@ -60,8 +78,9 @@ spent() { ps -o time= -p "$server" | awk -F'[:]' '{ t = 0; for (i = 1; i <= NF; 
 now() { perl -MTime::HiRes=time -e 'print time'; }
 
 # Lines of `server load, client's line`, as a table: of each column the least (of the rate the most) over the rounds, and of a client's two runtimes the faster.
+# (Whoever has two ways to come by sockets is shown with both runtimes: the faster of each would compare one with the other.)
 table() {
-    awk -F'\t' -v unit="$1" '
+    awk -F'\t' -v unit="$1" -v all="$ways" '
         function shown(x) { return x >= 100 ? sprintf("%.0f", x) : x >= 10 ? sprintf("%.1f", x) : sprintf("%.2f", x) }
         function grouped(x,   s, r) { s = shown(x); if (x < 1000) return s; r = ""; while (length(s) > 3) { r = "," substr(s, length(s) - 2) r; s = substr(s, 1, length(s) - 3) } return s r }
         function least(k, i, v) { if (v != "-" && (!((k, i) in low) || v + 0 < low[k, i])) low[k, i] = v + 0 }
@@ -79,7 +98,7 @@ table() {
             for (c = 1; c <= count; c++) {
                 k = name[c]; if (rate[k] == 0) { printf "| %s | none came |\n", k; continue }
                 other = k; if (!sub(/\(current\)/, "(multi)", other)) sub(/\(multi\)/, "(current)", other)
-                if (other != k && other in rate && (rate[other] > rate[k] || (rate[other] == rate[k] && k ~ /multi/))) continue
+                if (!all && other != k && other in rate && (rate[other] > rate[k] || (rate[other] == rate[k] && k ~ /multi/))) continue
                 printf "| %s | %s |", k, grouped((unit == "KB" ? rate[k] * 1024 / 1e6 : rate[k]))
                 if (trips) printf " %s | %s |", grouped(low[k, 5]), grouped(low[k, 6])
                 printf " %s | %s | %s | %s |", grouped(low[k, 1]), grouped(low[k, 2]), grouped(low[k, 3]), shown(low[k, 4])
@@ -95,6 +114,10 @@ echo "web-transport-quinn 0.15.1 (rind) and wtransport 0.7.2 (ring) on quinn, to
 echo "What UDP does here by itself (trips a second; datagrams of 1,452 B a second), to a socket that's connected to its sender and to one that isn't:"
 "$bin/udp-ceiling" | awk -F'\t' '{ printf "%s: %.0f/s\n", $2, $3 / $4 }'
 
+# (Many more records than sockets, and the kernel is slow at everything here: ../Writeups/Socket-Strategies-Plan-2026-12-28.md. Those of closed ones go after some seconds.)
+records() { echo "UDP records in the kernel: $(sysctl -n net.inet.udp.pcbcount), sockets: $(netstat -an -p udp | grep -c '^udp')."; }
+records
+
 for entry in "${servers[@]}"; do
     IFS='|' read -r short title program port <<< "$entry"
     [[ -z $only || $only == "$short" ]] || continue
@@ -105,23 +128,30 @@ for entry in "${servers[@]}"; do
         if [[ ${#chosen[@]} -gt 0 && " ${chosen[*]} " != *" $job "* ]]; then continue; fi
         lines=$work/$short-$job-$parallel.tsv
         : > "$lines"
-        : > "$lines.full"
+        : > "$lines.did"
+        servers_there=1; [[ $job != setup-servers ]] || servers_there=8
         for ((round = 0; round < rounds; round++)); do
-            for client in "${clients[@]}"; do
+            for ((place = 0; place < ${#clients[@]}; place++)); do
+                # (Every other round the other way round.)
+                client=${clients[round % 2 ? ${#clients[@]} - 1 - place : place]}
                 name=${client%%|*} run=${client#*|}
-                if [[ $name == ours && ! -x $ours ]] || ! [[ $name =~ $who ]]; then continue; fi
+                if [[ $name == ours* && ! -x $ours ]] || ! [[ $name =~ $who ]]; then continue; fi
                 # It asks for reset_stream_at, which quinn hasn't got (PEERS.md).
-                if [[ $name == webtransport-go && $short == rust ]]; then continue; fi
+                if [[ $name == webtransport-go* && $short == rust ]]; then continue; fi
                 # Chrome does as it likes, and Node's package has no such setting.
                 if [[ $job == setup-resumed && $run == node* ]]; then continue; fi
+                # Ours that waits has a thread for each.
+                if [[ $job == open-many && $name == ours* && $run != *async* ]]; then continue; fi
                 # A server for each, so that nobody finds another's leavings.
-                start "$program" "$port"
-                before=$(spent) since=$(now)
+                start "$program" "$port" "$servers_there"
+                before=$(spent) since=$(now) extra=()
+                [[ $servers_there == 1 ]] || extra=(--servers "$servers_there")
                 # shellcheck disable=SC2086
-                if line=$(gtimeout 60 $run "$job" --url "https://127.0.0.1:$port" --certificate-hash "$(head -1 "$work/certificate")" --count $((count / share)) --parallel "$parallel" 2> "$work/errors"); then
+                if line=$(gtimeout 60 $run "$job" --url "https://127.0.0.1:$port" --certificate-hash "$(head -1 "$work/certificate")" --count $((count / share)) --parallel "$parallel" ${extra[@]+"${extra[@]}"} 2> "$work/errors"); then
+                    [[ $name != *,* ]] || line=${line/$'\t'/, ${name#*, }$'\t'}
                     printf '%s\t%s\n' "$(echo "$before $(spent) $since $(now)" | awk '{ print ($2 - $1) / ($4 - $3) }')" "$line" >> "$lines"
-                    # Of every connection it made, its warm-up's too.
-                    [[ $job != setup* ]] || printf '%s\t%s\n' "${line%%$'\t'*}" "$(sed -n 's/^full handshakes: //p' "$work/errors")" >> "$lines.full"
+                    # Of all that it made, its warm-up's too.
+                    printf '%s\t%s\t%s\n' "${line%%$'\t'*}" "$(sed -n 's/^full handshakes: //p' "$work/errors")" "$(sed -n 's/^sockets: //p' "$work/errors")" >> "$lines.did"
                 else
                     echo "$name, $job against $short: $(head -1 "$work/errors")" >&2
                 fi
@@ -130,6 +160,10 @@ for entry in "${servers[@]}"; do
         done
         printf '\n### %s\n\n' "$heading"
         table "$unit" "$lines"
-        [[ ! -s $lines.full ]] || awk -F'\t' -v all=$((count / share + count / share / 10)) '$2 != "" { if (!($1 in n)) order[++c] = $1; if ($2 > n[$1]) n[$1] = $2 } END { printf "\nFull handshakes among %d:", all; for (i = 1; i <= c; i++) printf "%s %s %d", (i > 1 ? "," : ""), order[i], n[order[i]]; print "." }' "$lines.full"
+        awk -F'\t' '$2 != "" { if (!($1 in full)) order[++c] = $1; if ($2 > full[$1]) full[$1] = $2; if ($3 > made[$1]) made[$1] = $3 }
+            END { if (c) printf "\nFull handshakes, and sockets made:"; for (i = 1; i <= c; i++) printf "%s %s %d, %s", (i > 1 ? ";" : ""), order[i], full[order[i]], made[order[i]]; if (c) print "." }' "$lines.did"
     done
 done
+
+echo
+records

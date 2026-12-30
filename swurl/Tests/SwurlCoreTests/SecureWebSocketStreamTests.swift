@@ -7,13 +7,15 @@ import SwurlCore
 import Testing
 import WebSocket
 
-private struct TLSServer {
+/// Node's.
+struct TLSServer {
     static let programs: (node: String, openssl: String)? = {
         guard let node = ExternalTool.locate("node"), let openssl = ExternalTool.locate("openssl") else { return nil }
         return (node, openssl)
     }()
 
     /// `h2`: echoes nothing, and takes no more than the first window until it's sent `SIGUSR2`; then all, and says so once it has `total` bytes.
+    /// `http`: answers each piece that comes with `a`.
     /// `corrupt`: two messages, and then bytes that aren't TLS's, together, once it has heard a message.
     private static let script = """
     const [directory, mode, total] = process.argv.slice(1)
@@ -36,6 +38,11 @@ private struct TLSServer {
         }))
       })
       ready(server)
+    } else if (mode == 'http') {
+      ready(tls.createServer(pair, socket => {
+        socket.on('error', () => {})
+        socket.on('data', () => socket.write('HTTP/1.1 200 OK\\r\\nContent-Length: 1\\r\\n\\r\\na'))
+      }))
     } else {
       let isLast = false
       const inner = tls.createServer({ ...pair, maxVersion: 'TLSv1.3' }, socket => {
@@ -61,6 +68,7 @@ private struct TLSServer {
     """
 
     let url: String, program: Program
+    var port: UInt16 { UInt16(url.dropLast().split(separator: ":").last!)! }
 
     init(_ mode: String, total: Int = 0) throws {
         let programs = try #require(Self.programs)

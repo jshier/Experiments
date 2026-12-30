@@ -17,8 +17,8 @@ public struct DatagramBatch: ~Copyable {
     /// XNU's `struct msghdr_x`: a `msghdr`, and the size of the datagram received.
     @unsafe @usableFromInline
     struct Header: BitwiseCopyable {
-        var name: UnsafeMutableRawPointer?
-        var nameByteCount: UInt32 = 0
+        @usableFromInline var name: UnsafeMutableRawPointer?
+        @usableFromInline var nameByteCount: UInt32 = 0
         var vector: UnsafeMutablePointer<iovec>?
         var vectorCount: Int32 = 0
         @usableFromInline var control: UnsafeMutableRawPointer?
@@ -55,11 +55,21 @@ public struct DatagramBatch: ~Copyable {
     @export(implementation) var bytes: UnsafeMutableRawPointer
     @export(implementation) var headers: UnsafeMutablePointer<Header>
     @export(implementation) var vectors: UnsafeMutablePointer<iovec>
-    /// Each slot's room for the time its datagram came, if that's asked for.
-    private var controls: UnsafeMutableRawPointer
-    private let receivesTimes: Bool
-    /// The room for it: a `cmsghdr` and 8 bytes, aligned.
-    @export(implementation) static var controlByteCount: Int { 32 }
+    /// Each slot's room for the time its datagram came, or for its sender's address, if that's asked for.
+    private var extras: UnsafeMutableRawPointer
+    private let extra: Extra
+    /// The room for either: a `cmsghdr` and 8 bytes, or a `sockaddr_in6`, aligned.
+    private static var extraByteCount: Int { 32 }
+
+    /// What's told of a datagram received, besides its bytes.
+    public enum Extra: Sendable {
+        case none
+        /// When it came (``takeAll(_:)``): for sockets that have been through ``enableArrivalTimes(_:)``.
+        case time
+        /// Who sent it (``takeAllNamed(_:)``): for sockets that aren't connected.
+        case source
+    }
+
     private var receiveAll: Call?
     private var sendAll: Call?
 
@@ -67,63 +77,63 @@ public struct DatagramBatch: ~Copyable {
     ///   - capacity: The datagrams there's room for at first.
     ///   - maximumCapacity: And at most.
     ///   - slotByteCount: The largest datagram.
-    ///   - receivesTimes: Whether ``takeAll(_:)`` says when the datagrams came: for sockets that have been through ``enableArrivalTimes(_:)``.
+    ///   - extra: What's told of a datagram received, besides its bytes.
     ///   - usesBatches: `false` moves datagrams one at a time, as where the system has no such calls.
-    public init(capacity: Int, maximumCapacity: Int, slotByteCount: Int, receivesTimes: Bool = false, usesBatches: Bool = true) {
+    public init(capacity: Int, maximumCapacity: Int, slotByteCount: Int, telling extra: Extra = .none, usesBatches: Bool = true) {
         precondition(capacity > 0 && maximumCapacity >= capacity && slotByteCount > 0, "Room for a datagram")
         self.capacity = capacity
         initialCapacity = capacity
         self.maximumCapacity = maximumCapacity
         self.slotByteCount = slotByteCount
-        self.receivesTimes = receivesTimes
-        memory = ByteBuffer(capacity: Self.memoryByteCount(capacity, slotByteCount, receivesTimes))
+        self.extra = extra
+        memory = ByteBuffer(capacity: Self.memoryByteCount(capacity, slotByteCount, extra))
         slotCount = capacity
-        unsafe (bytes, headers, vectors, controls) = Self.layOut(memory, capacity, slotByteCount, receivesTimes)
+        unsafe (bytes, headers, vectors, extras) = Self.layOut(memory, capacity, slotByteCount, extra)
         unsafe receiveAll = usesBatches ? Self.receiveCall : nil
         unsafe sendAll = usesBatches ? Self.sendCall : nil
     }
 
     /// Where the slots begin: after what goes with them, aligned to 64 bytes.
-    private static func slotsOffset(_ count: Int, _ receivesTimes: Bool) -> Int {
+    private static func slotsOffset(_ count: Int, _ extra: Extra) -> Int {
         // (Unsafe by name only: the size of a type that is.)
-        let each = unsafe MemoryLayout<Header>.stride &+ MemoryLayout<iovec>.stride &+ (receivesTimes ? controlByteCount : 0)
+        let each = unsafe MemoryLayout<Header>.stride &+ MemoryLayout<iovec>.stride &+ (extra == .none ? 0 : extraByteCount)
         return (count &* each &+ 63) & ~63
     }
 
-    private static func memoryByteCount(_ count: Int, _ slotByteCount: Int, _ receivesTimes: Bool) -> Int {
-        slotsOffset(count, receivesTimes) &+ count &* slotByteCount
+    private static func memoryByteCount(_ count: Int, _ slotByteCount: Int, _ extra: Extra) -> Int {
+        slotsOffset(count, extra) &+ count &* slotByteCount
     }
 
     /// Makes `memory`, whatever was in it, slots and what goes with them.
     private static func layOut(
-        _ memory: borrowing ByteBuffer, _ count: Int, _ slotByteCount: Int, _ receivesTimes: Bool
+        _ memory: borrowing ByteBuffer, _ count: Int, _ slotByteCount: Int, _ extra: Extra
     ) -> (UnsafeMutableRawPointer, UnsafeMutablePointer<Header>, UnsafeMutablePointer<iovec>, UnsafeMutableRawPointer) {
         // Unsafe: memory by its address. Safe: the buffer has `memoryByteCount` bytes or more, which don't move while it isn't grown, and the batch, which has it,
-        // uses them only as laid out here: `count` headers and vectors, all set here, a vector to its slot's bytes, the times' room (which the kernel sets before it's
+        // uses them only as laid out here: `count` headers and vectors, all set here, a vector to its slot's bytes, the extras' room (which the kernel sets before it's
         // read), and the slots. A header has 48 bytes and a vector 16, so the room begins at a multiple of 16, and has 32 bytes for each.
         let start = unsafe memory._storage.baseAddress!
-        let bytes = unsafe start + slotsOffset(count, receivesTimes)
+        let bytes = unsafe start + slotsOffset(count, extra)
         let headers = unsafe start.bindMemory(to: Header.self, capacity: count)
         let vectors = unsafe UnsafeMutableRawPointer(headers + count).bindMemory(to: iovec.self, capacity: count)
-        let controls = unsafe UnsafeMutableRawPointer(vectors + count)
+        let extras = unsafe UnsafeMutableRawPointer(vectors + count)
         for index in 0..<count {
             unsafe (vectors + index).initialize(to: iovec(iov_base: bytes + index &* slotByteCount, iov_len: slotByteCount))
             unsafe (headers + index).initialize(to: Header(vector: vectors + index, vectorCount: 1))
         }
-        return unsafe (bytes, headers, vectors, controls)
+        return unsafe (bytes, headers, vectors, extras)
     }
 
     /// Has the slots in memory of its own, or lent, which is empty and large enough.
     private mutating func use(_ memory: consuming ByteBuffer) {
         self.memory = memory
         slotCount = capacity
-        unsafe (bytes, headers, vectors, controls) = Self.layOut(self.memory, capacity, slotByteCount, receivesTimes)
+        unsafe (bytes, headers, vectors, extras) = Self.layOut(self.memory, capacity, slotByteCount, extra)
     }
 
     /// Room of its own, where there's none.
     @usableFromInline @inline(never)
     mutating func makeRoom() {
-        use(ByteBuffer(capacity: Self.memoryByteCount(capacity, slotByteCount, receivesTimes)))
+        use(ByteBuffer(capacity: Self.memoryByteCount(capacity, slotByteCount, extra)))
     }
 
     // MARK: Lending
@@ -159,7 +169,7 @@ public struct DatagramBatch: ~Copyable {
     /// Takes memory from `spares`, if it has none: before it receives, or a datagram is written.
     public mutating func takeMemory(from spares: inout SpareBuffers) {
         guard slotCount == 0 else { return }
-        use(spares.take(Self.memoryByteCount(capacity, slotByteCount, receivesTimes)))
+        use(spares.take(Self.memoryByteCount(capacity, slotByteCount, extra)))
     }
 
     private static func systemCall(_ name: StaticString) -> Call? {
@@ -193,11 +203,18 @@ public struct DatagramBatch: ~Copyable {
         removeAll()
         isDrained = false
         if slotCount == 0 { makeRoom() }
-        if receivesTimes {
-            // Unsafe: each header is given its slot's room again, whose size the kernel overwrote. Safe: there's one for each.
+        switch extra {
+        case .none: break
+        // Unsafe: each header is given its slot's room again, whose size the kernel overwrote. Safe: there's one for each.
+        case .time:
             for index in 0..<capacity {
-                unsafe headers[index].control = controls + index &* Self.controlByteCount
-                unsafe headers[index].controlByteCount = UInt32(Self.controlByteCount)
+                unsafe headers[index].control = extras + index &* Self.extraByteCount
+                unsafe headers[index].controlByteCount = UInt32(Self.extraByteCount)
+            }
+        case .source:
+            for index in 0..<capacity {
+                unsafe headers[index].name = extras + index &* Self.extraByteCount
+                unsafe headers[index].nameByteCount = UInt32(Self.extraByteCount)
             }
         }
         while true {
@@ -207,8 +224,8 @@ public struct DatagramBatch: ~Copyable {
                 // vector the size of each.
                 count = unsafe call(descriptor, headers, UInt32(capacity), MSG_DONTWAIT)
             } else {
-                // Unsafe: `recv` writes to the first slot. Safe: it's told its size.
-                let byteCount = unsafe recv(descriptor, bytes, slotByteCount, MSG_DONTWAIT)
+                // Unsafe: `recvfrom` writes to the first slot, and to its room for an address, if it has any. Safe: it's told the size of each.
+                let byteCount = unsafe recvfrom(descriptor, bytes, slotByteCount, MSG_DONTWAIT, headers[0].name?.assumingMemoryBound(to: sockaddr.self), &headers[0].nameByteCount)
                 unsafe headers[0].byteCount = max(byteCount, 0)
                 unsafe headers[0].controlByteCount = 0
                 count = byteCount < 0 ? -1 : 1
@@ -260,6 +277,19 @@ public struct DatagramBatch: ~Copyable {
         pending = 0..<0
     }
 
+    /// Gives `body` each datagram there is, and who sent it: the bytes of the address as the system has it, which ``SocketAddress/isNamed(_:)`` knows. None where that isn't told.
+    @inlinable
+    public mutating func takeAllNamed(_ body: (RawSpan, _ source: RawSpan) -> Void) {
+        for index in pending {
+            let header = unsafe headers[index]
+            // Unsafe: a span of a slot. Safe: as in ``takeFirst(_:)``.
+            let datagram = unsafe RawSpan(_unsafeStart: bytes + index &* slotByteCount, byteCount: min(header.byteCount, slotByteCount))
+            // Unsafe: a span of the slot's room for an address. Safe: the kernel wrote as much as it says, and no more than the 32 bytes it was given.
+            if let name = unsafe header.name { unsafe body(datagram, RawSpan(_unsafeStart: name, byteCount: min(Int(header.nameByteCount), 32))) } else { body(datagram, RawSpan()) }
+        }
+        pending = 0..<0
+    }
+
     /// Has the kernel say when each of a socket's datagrams comes.
     ///
     /// - Returns: Whether it will.
@@ -306,16 +336,31 @@ public struct DatagramBatch: ~Copyable {
 
     /// Sends the datagrams that wait, in order, until the socket is full.
     ///
+    /// One thread at a time may do so with a socket, whichever batch is whose: macOS drops datagrams of several without a word.
+    ///
     /// - Returns: 0, or the error: `EAGAIN` for a full socket, which leaves the rest waiting. Any other is about the first one left.
-    public mutating func send(to descriptor: Int32) -> Int32 {
+    public mutating func send(to descriptor: Int32) -> Int32 { unsafe send(to: descriptor, at: nil, 0) }
+
+    /// The same from a socket that isn't connected, to one address.
+    public mutating func send(to descriptor: Int32, at address: borrowing SocketAddress) -> Int32 {
+        // Unsafe: the address by its pointer. Safe: it stays for the call, after which no header has it any more.
+        unsafe address.withAddress { name, byteCount in
+            for index in pending { unsafe (headers[index].name, headers[index].nameByteCount) = (UnsafeMutableRawPointer(mutating: name), byteCount) }
+            let named = pending
+            defer { if slotCount > 0 { for index in named { unsafe (headers[index].name, headers[index].nameByteCount) = (nil, 0) } } }
+            return unsafe send(to: descriptor, at: name, byteCount)
+        }
+    }
+
+    private mutating func send(to descriptor: Int32, at name: UnsafePointer<sockaddr>?, _ nameByteCount: socklen_t) -> Int32 {
         while !pending.isEmpty {
             let index = pending.lowerBound, sent: Int
             if pending.count > 1, let call = unsafe sendAll {
                 // Unsafe: the kernel reads the slots. Safe: it's told how many there are, and by its vector the size of each.
                 sent = unsafe call(descriptor, headers + index, UInt32(pending.count), MSG_DONTWAIT)
             } else {
-                // Unsafe: `send` reads a slot. Safe: it's told the datagram's size, which `append` checked.
-                sent = unsafe Darwin.send(descriptor, vectors[index].iov_base, vectors[index].iov_len, MSG_NOSIGNAL) < 0 ? -1 : 1
+                // Unsafe: `sendto` reads a slot, and an address if there is one. Safe: it's told the datagram's size, which `append` checked, and the address's.
+                sent = unsafe sendto(descriptor, vectors[index].iov_base, vectors[index].iov_len, MSG_NOSIGNAL, name, nameByteCount) < 0 ? -1 : 1
             }
             if sent == 0 { return EAGAIN }
             if sent > 0 {

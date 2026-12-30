@@ -86,5 +86,5 @@ static void run(bool connected) {
     close(s[1]);
 }
 
-// macOS 27.3.1 brings a datagram to a socket that is not connected several times slower than to one that is, whatever its buffers: every server, quinn, and quic-go have the slow kind.
+// macOS 27.3.1 is slower with a socket that is not connected, whatever its buffers, by a tenth to a quarter for a trip and a third for a flood: every server, quinn, and quic-go have that kind. (Ten times slower: the kernel is out of sorts, see README.md.)
 int main(void) { run(true); run(false); }

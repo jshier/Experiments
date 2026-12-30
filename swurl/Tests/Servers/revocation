@@ -76,7 +76,7 @@ cp root.crl "listed/$(openssl x509 -in root.pem -noout -hash).r0"
 cp middle.crl "listed/$(openssl x509 -in middle.pem -noout -hash).r0"
 
 server() {
-    echo "server { listen 127.0.0.1:$port ssl ${3:-}; listen 127.0.0.1:$port quic ${3:-}; http2 on; server_name $1.test $1.localhost ${4:-}; ssl_certificate $PWD/$2.pem; ssl_certificate_key $PWD/$2.key; ssl_early_data on;
+    echo "server { listen 127.0.0.1:$port ssl ${3:-}; listen [::1]:$port ssl ${3:-}; listen 127.0.0.1:$port quic ${3:-}; listen [::1]:$port quic ${3:-}; http2 on; server_name $1.test $1.localhost ${4:-}; ssl_certificate $PWD/$2.pem; ssl_certificate_key $PWD/$2.key; ssl_early_data on;
         location = /dns { root $PWD; error_page 405 =200 /dns; default_type application/dns-message; }
         location / { return 200 \"$1 \$server_protocol \$ssl_session_reused \$connection_requests\\n\"; }
     }"
@@ -91,7 +91,7 @@ http {
   access_log off; client_body_temp_path $PWD/temporary; proxy_temp_path $PWD/temporary; fastcgi_temp_path $PWD/temporary;
   uwsgi_temp_path $PWD/temporary; scgi_temp_path $PWD/temporary;
   $(server good good default_server localhost) $(server revoked revoked) $(server old old) $(server below below) $(server silent silent) $(server self self)
-  server { listen 127.0.0.1:$port ssl; listen 127.0.0.1:$port quic; http2 on; server_name client.localhost; ssl_certificate $PWD/good.pem; ssl_certificate_key $PWD/good.key;
+  server { listen 127.0.0.1:$port ssl; listen [::1]:$port ssl; listen 127.0.0.1:$port quic; listen [::1]:$port quic; http2 on; server_name client.localhost; ssl_certificate $PWD/good.pem; ssl_certificate_key $PWD/good.key;
     ssl_verify_client optional_no_ca; return 200 "\$ssl_client_s_dn \$ssl_session_reused\n"; }
   server { listen 127.0.0.1:$((port + 1)) ssl default_server; server_name good.test; ssl_certificate $PWD/good.pem; ssl_certificate_key $PWD/good.key; location / { tunnel_pass; } }
   server { listen 127.0.0.1:$((port + 1)) ssl; server_name revoked.test; ssl_certificate $PWD/revoked.pem; ssl_certificate_key $PWD/revoked.key; location / { tunnel_pass; } }

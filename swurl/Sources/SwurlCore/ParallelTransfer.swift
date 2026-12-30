@@ -88,7 +88,10 @@ public struct ParallelLimits: Sendable {
 
     /// How much of a body a server may send ahead of its reader, over HTTP/2 and HTTP/3; 0 for as much as curl allows, whether it's read or not. With it a transfer can be
     /// held back (``ParallelTransfer/holdBack()``): what's kept of one then is that and a quarter of a megabyte at most.
+    ///
+    /// A long body's server is told of less, once more would only wait on the path, and what else comes over that behind it.
     package var bodyWindow = 0
+
     /// Connections being made at once, over all hosts, each by a thread of its own; 0 for any number.
     package var maximumConnecting = 0
     /// Connections that nothing is on; `nil` for as many as there may be transfers.
@@ -100,6 +103,9 @@ public struct ParallelLimits: Sendable {
 
     /// Whether the making of a connection ends when nobody waits for it any more (``ParallelClient/cancel(_:)``).
     package var endsUnwantedConnecting = false
+
+    /// How connections are noticed that die without a word, and left (ParallelSilence.swift); `nil` for as curl, which waits.
+    package var silence: SilenceWatch.Limits?
 
     /// Whether it matters since when a connection is idle.
     var countsIdleTime: Bool { maximumIdleCount != nil || maximumIdleAge > 0 }
@@ -145,6 +151,8 @@ public final class ParallelTransfer {
     private var hasHadConnection = false
     /// Whether it may.
     var maySendEarly: Bool { course.options.sendsEarlyData && !hasHadConnection && Client.isSafe(course.options.request, course.writer.kind) }
+    /// Whether its connection was in doubt with it.
+    var wasDoubted = false
     /// How often the request at hand was made again.
     var resends = 0
     /// As ``Client/retryDeadline``.
@@ -161,6 +169,8 @@ public final class ParallelTransfer {
     var isTouched = false
     /// What holds the request to its speed, when there's something to.
     var pacing: Pacing?
+    /// Whether it may have to wait for its ``pacing``: one that's only not to be too slow is like any other.
+    var isPaced: Bool { pacing.map(\.options.holdsBack) ?? false }
     /// Until when it does nothing, having been too fast.
     var resumeTime: UInt64?
     /// Whether its connection was read from before that.
@@ -345,6 +355,10 @@ final class ParallelConnection {
     var hasAnswered = false
     /// Closed, or about to be: nothing goes on it any more.
     var isLost = false
+    /// It may have died without a word: no new request goes on it (``ParallelClient/lookAtSilence(_:)``).
+    var isInDoubt: Bool { silence?.isInDoubt == true }
+    /// What says so, once something was awaited on it; and whether something has come since it was last looked at.
+    var silence: SilenceWatch?, hasHeard = false
     /// Its handshake waits for a request, or a helper sees to both: nothing else touches it.
     var isSecuring: Bool
     /// It has something to send at the end of the turn.
@@ -377,7 +391,7 @@ final class ParallelConnection {
     /// When it must be seen to, whatever comes: 0 for at once.
     var wakeTime = UInt64.max
     /// How many bytes must have come for the loop to be told of them, and whether that many are being waited for: not longer than ``burstTime``.
-    /// (Over TLS too.)
+    /// (Over TLS too, but not on a socket that others have.)
     var lowWaterMark = 1, burstTime = UInt64.max
     /// How many bytes of small responses are worth waiting for, and whether it's those that are being waited for.
     var responseBatching = ReceiveBatching(smallest: 64, largest: 16 << 10, longestWait: 200_000)
@@ -420,7 +434,7 @@ final class ParallelConnection {
 
     /// Whether another request can go on it now.
     var hasRoom: Bool {
-        guard !isLost, !isSecuring else { return false }
+        guard !isLost, !isSecuring, !isInDoubt else { return false }
         if let http3 = connection.http3 { return streamCount < Self.maximumStreamCount && !http3.connection.isClosingOrFailed && http3.session.quic.availableStreamCount() > 0 }
         guard let http2 = connection.http2 else { return transfer == nil }
         return !isTaken && streamCount < Self.maximumStreamCount && http2.connection.canOpenStream
@@ -428,7 +442,7 @@ final class ParallelConnection {
 
     /// Whether it would have room if its server allowed another stream, which it does as others end: it's to say when.
     var awaitsStreams: Bool {
-        guard !isLost, !isSecuring, let http3 = connection.http3, http3.session.quic.isEstablished, !http3.connection.isClosingOrFailed else { return false }
+        guard !isLost, !isSecuring, !isInDoubt, let http3 = connection.http3, http3.session.quic.isEstablished, !http3.connection.isClosingOrFailed else { return false }
         return streamCount < Self.maximumStreamCount && http3.session.quic.openStream() == nil
     }
 

@@ -37,6 +37,8 @@ let package = Package(
                 .product(name: "BytesMacros", package: "Bytes"),
                 // LZMA, LZMA2 (through xz framing), Deflate, Deflate64, bzip2.
                 .product(name: "BytesCompression", package: "BytesCompression"),
+                // One Deflate or bzip2 stream decoded by several tasks.
+                .product(name: "BytesCompressionAsync", package: "BytesCompression"),
                 // 7zAES: AES-256-CBC decryption, and SHA-256 for its key derivation.
                 .product(name: "BytesCrypto", package: "Bytes"),
                 // Waits between the folder decoders and the writers.
@@ -50,6 +52,8 @@ let package = Package(
             name: "Native7zTests",
             dependencies: [
                 "Native7z",
+                // Folders to compress.
+                .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "DiskTestSupport", package: "Disk"),
                 // `.diskLifetimes`.

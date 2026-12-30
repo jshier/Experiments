@@ -5,7 +5,8 @@ public import BytesTLS
 // A QUIC version 1 client connection without I/O or a clock (RFC 9000, 9001, 9002): the driver gives it the datagrams it
 // receives and the time, and takes the datagrams it has to send.
 //
-// Out of it, by design: migration and preferred addresses, ECN marks, and acting as a server. The connection's own ID is empty (the socket is what tells it apart).
+// Out of it, by design: migration and preferred addresses, ECN marks, and acting as a server. The connection's own ID is empty (the socket is what tells it apart), or the one it's
+// given (`ConnectionIDs.swift`), for as long as it lasts.
 //
 // Where bytes live: what's received is decrypted in the driver's datagram and copied once, into its stream's ring, where
 // it's read; what's written is copied once into the stream's ring, where it stays until it's acknowledged, and from there
@@ -41,17 +42,37 @@ public struct QUICConfiguration: Sendable {
     /// A token an earlier connection to the same server got (``QUICClientConnection/takeAddressToken()``), used once: it tells the server that this
     /// address is real, which may spare a round trip.
     public var addressToken: [UInt8] = []
+    /// This side's connection ID, for a connection that has its socket in common with others: random, and no other's on that socket. The server then puts it in every packet, 8 bytes, and
+    /// ``QUICClientConnection/connectionID(of:)`` says whose a datagram is. `nil`, the default, for none: a connection with a socket of its own needs none.
+    public var connectionID: UInt64?
     /// The largest datagram ever sent, 1200 to 65,527 bytes, and so the room ``QUICClientConnection/nextDatagram(into:now:)``
     /// needs. Datagrams start at 1200 bytes; with much to send, larger ones up to this are tried, and used once the server
     /// has acknowledged one (or not, if the server says it takes no more than less). The default is what Ethernet carries; the
     /// loopback interface and jumbo frames take more, up to the system's limit for a datagram (macOS: 9216, `sysctl
     /// net.inet.udp.maxdgram`).
-    public var maximumDatagramByteCount = 1452
+    public var maximumDatagramByteCount: Int {
+        get { Int(byteCounts.sent) }
+        set { byteCounts.sent = Int32(clamping: newValue) }
+    }
+
     /// The largest datagram the driver's receive buffers take, at least 1200: the server is told.
-    public var receiveDatagramByteCount = 2048
+    public var receiveDatagramByteCount: Int {
+        get { Int(byteCounts.received) }
+        set { byteCounts.received = Int32(clamping: newValue) }
+    }
+
     /// The largest DATAGRAM frame (RFC 9221) the server may send, its type and length included: 65,535 for any that fits a packet. 0, the default, for none: a
     /// server that sends one then has broken the protocol. (Sending them is the server's to allow: ``QUICClientConnection/maximumDatagramPayload``.)
-    public var maximumDatagramFrameByteCount = 0
+    public var maximumDatagramFrameByteCount: Int {
+        get { Int(byteCounts.frame) }
+        set { byteCounts.frame = Int32(clamping: newValue) }
+    }
+
+    // (Every connection has them: 4 bytes each, which hold all that's allowed and what isn't.)
+    private var byteCounts: (sent: Int32, received: Int32, frame: Int32) = (1452, 2048, 0)
+    /// Whether a long stream's server is told of less than ``streamReceiveWindow`` once more only fills the queue before the narrowest place on the path (`ReceiveWindow`), so that what
+    /// else comes over the connection doesn't wait there. Each stream has all of its window at first. (Here, where there's room for it.)
+    public var windowsFollowPath = false
     /// How many bytes of datagrams wait to be read, at most, and to be sent: when one more comes, the oldest go. Each takes its size rounded up to 8.
     public var datagramReceiveBuffer = 256 << 10
     public var datagramSendBuffer = 256 << 10
@@ -152,6 +173,8 @@ public struct QUICClientConnection: ~Copyable {
     var sendPhase = false
     /// Whether the send keys are still the handshake's.
     var hasFirstSendKeys = true
+    /// Whether the server's reset tokens have changed since ``takeResetTokens()``. (It has nothing to do with keys: there's room here.)
+    var hasNewResetTokens = false
     /// The size of the datagrams sent.
     var pathSize = PathSize()
 
@@ -168,6 +191,8 @@ public struct QUICClientConnection: ~Copyable {
     var peerIDs: [PeerConnectionID] = []
     var destinationSequence: UInt64 = 0
     var retiredBelow: UInt64 = 0
+    /// How much of the streams' windows the server is told of.
+    var receiveWindow = ReceiveWindow()
     /// Sequence numbers to say are retired.
     var retirePending: [UInt64] = []
     /// A Retry's token, for Initial packets.
@@ -213,8 +238,10 @@ public struct QUICClientConnection: ~Copyable {
     /// The limits the server had when it gave the ticket, if there may be early data, until the handshake is complete.
     var remembered = HeapBlock<QUICTransportParameters>()
     /// How many bytes of streams have gone out in 0-RTT packets, each counted once.
-    public var earlyByteCount: Int { isEarly ? Int(sent) : finalEarlyByteCount }
-    var finalEarlyByteCount = 0
+    public var earlyByteCount: Int { isEarly ? Int(sent) : Int(finalEarlyByteCount) }
+    var finalEarlyByteCount: UInt32 = 0
+    /// The size of the last buffer the driver gave for a packet.
+    var bufferByteCount = UInt32.max
     /// The first number after 0-RTT packets': only its acknowledgement says that the server has this side's Finished.
     var firstFullNumber: UInt64 = 0
 
@@ -261,16 +288,15 @@ public struct QUICClientConnection: ~Copyable {
     var incomingDatagrams: DatagramQueue
     /// The datagrams' bytes in packets they filled.
     var filledByteCount = 0
-    /// The size of the last buffer the driver gave for a packet.
-    var bufferByteCount = Int.max
 
     var pathResponse: UInt64?
+    /// Packets that came once this end had said that it's over. (Here, where there's room for it.)
+    var receivedWhileClosing: UInt32 = 0
 
     // Closing.
     var closeCode: UInt64 = 0
     var closeReason: [UInt8] = []
     var closeDeadline: UInt64 = 0
-    var receivedWhileClosing = 0
 
     var events = Ring(filler: QUICEvent.closed)
     /// (The last: after everything that has keys.)
@@ -306,7 +332,7 @@ public struct QUICClientConnection: ~Copyable {
         blockedQueue.reserve()
         controlQueue.reserve()
         var parameters = QUICTransportParameters()
-        parameters.initialSourceConnectionID = .empty
+        parameters.initialSourceConnectionID = configuration.connectionID.map { QUICConnectionID($0) } ?? .empty
         parameters.maximumIdleTimeout = configuration.idleTimeout / 1_000_000
         parameters.maximumUDPPayloadSize = UInt64(configuration.receiveDatagramByteCount)
         parameters.initialMaximumData = UInt64(configuration.connectionReceiveWindow)
@@ -391,6 +417,12 @@ public struct QUICClientConnection: ~Copyable {
     /// The path's round trip in nanoseconds, smoothed (RFC 9002 §5.3); a third of a second before it's known.
     public var roundTrip: UInt64 { recovery.smoothed }
 
+    /// Whether something has been sent that the server should acknowledge, and hasn't.
+    public var awaitsAcknowledgement: Bool { spaces[2].ackElicitingInFlight > 0 }
+    /// How many times in a row the server had time to acknowledge something, and didn't: 0 again with its next acknowledgement. One is a lost packet; with more, it or the way to it
+    /// may be gone, long before ``idleTimeout``.
+    public var unansweredProbeCount: Int { recovery.timeoutCount }
+
     /// Whether the connection isn't over.
     var isLive: Bool { state == .handshaking || state == .established }
 
@@ -470,6 +502,7 @@ public struct QUICClientConnection: ~Copyable {
         if let id = parameters.preferredConnectionID {
             peerIDs.append(PeerConnectionID(sequence: 1, id: id, resetToken: parameters.preferredResetToken))
         }
+        hasNewResetTokens = true
         clientSecret.value = client
         serverSecret.value = server
         spaces[2].setKeys(receive: server, send: client)

@@ -34,7 +34,9 @@ RESULTS.md). Disk's write queue stays here: its path ring and low-water wake are
 or `..` component, no NUL, under `PATH_MAX`. Checked once, with a vector screen (`ByteLanes`, 16 bytes a test: no NUL,
 no `/` or `.` first, no `/` last, no `/` followed by `/` or `.`) that sends anything suspicious (dot files) to an exact
 check. `EntryPath.sanitize` cleans a ZIP name the way Info-ZIP does (drops a leading `/` and `..` components and says
-so), so lenient formats get a valid path before they get here.
+so), so lenient formats get a valid path before they get here. `EntryPath.dropEmptyComponents` drops only empty and `.`
+components, in the name's own bytes: tar's, cpio's, and LHA's walkers do that (`tar cf x.tar dir/.` writes `dir/./a`),
+where `..` is still refused.
 
 `Destination(path, options:)` makes the directory if needed and opens it; every entry is then made relative to that
 descriptor:

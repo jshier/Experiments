@@ -183,6 +183,7 @@ extension ParallelClient {
             settleBeforeLoss(state, connection)
             return lose(connection) { _ in .socket(error) }
         }
+        if state.session.hasTaken { didHear(on: connection) }
         readEvents(state, connection)
         guard !connection.isLost else { return }
         for transfer in connection.undelivered {
@@ -289,7 +290,7 @@ extension ParallelClient {
     ///
     /// - Parameter isLast: Whether it's now or never, for one that's held back too.
     private func read(_ id: QUICStreamID, isFinished: Bool = false, isLast: Bool = false, _ state: HTTP3State, _ connection: ParallelConnection) throws(HTTP3Error) {
-        let transfer = connection.transfer(on: id), limit = transfer?.pacing != nil ? Self.pacedByteCount : limits.bodyWindow > 0 ? Self.pieceByteCount : Int.max
+        let transfer = connection.transfer(on: id), limit = transfer?.isPaced == true ? Self.pacedByteCount : limits.bodyWindow > 0 ? Self.pieceByteCount : Int.max
         while transfer?.resumeTime == nil, isLast || !isHeldBack(transfer) {
             // (The bytes are in a ring: the stream ends after the last of its two pieces.)
             var consumed = 0
@@ -297,7 +298,7 @@ extension ParallelClient {
             if consumed > 0 {
                 // What the handler was given is the stream's own memory, which the server may fill again once it's consumed.
                 if let transfer { do { try transfer.target.flush() } catch { fail(transfer, error) } }
-                state.session.quic.consume(consumed, from: id)
+                state.session.quic.consume(consumed, from: id, now: limits.bodyWindow > 0 ? now() : nil)
             }
             if isHeldBack(transfer) { didHoldBack(on: connection) }
             if let transfer { pace(transfer, on: connection) }

@@ -145,24 +145,44 @@ public struct AppleDouble: Sendable {
     ///     fork is left out (a directory can't have one: setting it fails with `EPERM`; `ditto` warns and goes on,
     ///     Archive Utility refuses the archive).
     public init?(_ bytes: RawSpan, skippingQuarantine: Bool, keepsResourceFork: Bool) {
+        guard read(bytes, skippingQuarantine: skippingQuarantine, keepsResourceFork: keepsResourceFork) else { return nil }
+    }
+
+    /// Nothing yet: for ``read(_:skippingQuarantine:keepsResourceFork:)``.
+    public init() {}
+
+    /// Parses an AppleDouble file's bytes in place of what this held, in the same memory: for many files, one after another.
+    ///
+    /// - Returns: `false` if they aren't one, as ``init(_:skippingQuarantine:keepsResourceFork:)``'s `nil` (what this holds then is of no use).
+    public mutating func read(_ bytes: RawSpan, skippingQuarantine: Bool, keepsResourceFork: Bool) -> Bool {
+        attributes.removeAll(keepingCapacity: true)
+        accessControlList = []
         var reader = AlignedBytesReader(bytes)
-        guard let header = try? reader.read(AppleSingleHeader.self), header.kind == .double, header.version == .two else { return nil }
+        guard let header = try? reader.read(AppleSingleHeader.self), header.kind == .double, header.version == .two else { return false }
         for _ in 0..<header.entryCount {
             // An entry reaching past the file's end: not an AppleDouble file this can merge.
-            guard let entry = try? reader.read(AppleSingleEntry.self), let range = entry.range(within: bytes.byteCount) else { return nil }
+            guard let entry = try? reader.read(AppleSingleEntry.self), let range = entry.range(within: bytes.byteCount) else { return false }
             switch entry.id {
             case AppleSingleEntry.finderInfo:
                 guard range.count >= 32 else { continue }
                 let finderInfo = bytes.extracting(range.lowerBound..<(range.lowerBound + 32))
                 if !Self.isZero(finderInfo) { attributes.append(name: "com.apple.FinderInfo", value: finderInfo) }
                 guard !readAttributes(bytes, header: range.lowerBound + 34, skippingQuarantine: skippingQuarantine) else { continue }
-                return nil
+                return false
             case AppleSingleEntry.resourceFork:
                 if !range.isEmpty, keepsResourceFork { attributes.append(name: "com.apple.ResourceFork", value: bytes.extracting(range)) }
             default:
                 continue
             }
         }
+        return true
+    }
+
+    private static func isASCII(_ bytes: RawSpan) -> Bool {
+        for index in 0..<bytes.byteCount where bytes.byte(at: index) >= 0x80 {
+            return false
+        }
+        return true
     }
 
     /// Whether every byte of `bytes` is 0.
@@ -195,13 +215,15 @@ public struct AppleDouble: Sendable {
             if name.bytesEqual(("com.apple.provenance" as StaticString).bytes)
                 || (skippingQuarantine && name.bytesEqual(("com.apple.quarantine" as StaticString).bytes)) { continue }
             let value = bytes.extracting(range)
-            let nameString = String(decoding: name, as: UTF8.self)
-            if nameString == "com.apple.acl.text" {
+            if name.bytesEqual(("com.apple.acl.text" as StaticString).bytes) {
                 // Without its trailing NUL.
                 let text = !value.isEmpty && value.byte(at: value.byteCount - 1) == 0 ? value.extracting(droppingLast: 1) : value
                 if let blob = AccessControlListBlob(text: text) { accessControlList = blob.bytes }
+            } else if Self.isASCII(name) {
+                attributes.append(name: name, value: value)
             } else {
-                attributes.append(name: nameString, value: value)
+                // (What isn't UTF-8 is repaired: no file system takes it.)
+                attributes.append(name: String(decoding: name, as: UTF8.self), value: value)
             }
         }
         return true

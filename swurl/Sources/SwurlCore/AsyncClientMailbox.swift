@@ -12,6 +12,8 @@ final class AsyncClientMailbox: @unchecked Sendable {
         case goOn(AsyncRequest)
         /// Its task was cancelled. (It may come before what starts it.)
         case cancel(AsyncRequest)
+        /// One like it will come: a connection for that is made.
+        case prepare(AsyncRequest)
         /// The client is gone.
         case stop
     }
@@ -85,6 +87,8 @@ final class AsyncRequest: @unchecked Sendable {
     private var isOver = false, failure: TransferError?
     /// The response, once it's whole; a streamed one's head, once it's there.
     private var response: Response?
+    /// Of a streamed one, once it's over.
+    private var finalMetrics: TransferMetrics?
     /// Of a streamed body, what nobody has read, as it was sent.
     private var bytes = ByteBuffer(capacity: 0)
     /// Whether there was enough of that to have its server wait.
@@ -98,11 +102,15 @@ final class AsyncRequest: @unchecked Sendable {
     /// Whether it's one of the loop's that are held back.
     var isPaused = false
     private var gatherer = ResponseGatherer()
+    /// Whether a streamed one's head is there, which its task isn't given yet.
+    private var hasNewHead = false
+    let progress: TransferProgress?
 
-    init(_ url: HTTPURL, _ options: TransferOptions, isStreamed: Bool = false) {
+    init(_ url: HTTPURL, _ options: TransferOptions, isStreamed: Bool = false, progress: TransferProgress? = nil) {
         self.url = url
         self.options = options
         self.isStreamed = isStreamed
+        self.progress = progress
     }
 
     private func withLock<Value>(_ body: () -> Value) -> Value {
@@ -203,6 +211,17 @@ final class AsyncRequest: @unchecked Sendable {
 
     var isCancelled: Bool { withLock { hasBeenCancelled } }
 
+    /// A streamed one's, once it's over.
+    var metrics: TransferMetrics? { withLock { finalMetrics } }
+
+    /// Gives the task a streamed one's head. Not when that comes: what its transfer notes is being written then.
+    func giveHead() {
+        guard hasNewHead, let transfer else { return }
+        hasNewHead = false
+        guard let response = gatherer.takeResponse(from: transfer.course.current, transfer.info, isOver: false) else { return }
+        give { self.response = response }
+    }
+
     /// Whatever became of it is known.
     ///
     /// - Returns: The task to be woken, by now or a little later.
@@ -225,10 +244,18 @@ final class AsyncRequest: @unchecked Sendable {
 
     /// Its transfer is over, or won't be made.
     func didEnd(_ failure: TransferError?) -> WaitingTask? {
-        let wasMade = transfer != nil
-        (transfer, loop) = (nil, nil)
-        guard wasMade else { return refuse(failure) }
-        return end(failure, failure == nil && !isStreamed ? gatherer.takeResponse() : nil)
+        guard let transfer else { return refuse(failure) }
+        giveHead()
+        progress?.update(transfer.info)
+        var response: Response?
+        if isStreamed {
+            let metrics = TransferMetrics(transfer.info, isOver: true)
+            withLock { finalMetrics = metrics }
+        } else if failure == nil {
+            response = gatherer.takeResponse(from: transfer.course.current, transfer.info)
+        }
+        (self.transfer, loop) = (nil, nil)
+        return end(failure, response)
     }
 
     /// A streamed one's head is there, or more of its body.
@@ -251,9 +278,10 @@ extension AsyncRequest: ResponseHandler {
         var expected = head
         expected.contentLength = nil
         let disposition = try gatherer.receiveHead(expected, bytes: bytes)
-        guard let response = gatherer.takeResponse() else { return disposition }
+        guard gatherer.hasHead else { return disposition }
         try loop!.checkPausedCount()
-        give { self.response = response }
+        hasNewHead = true
+        loop!.willGiveHead(self)
         return disposition
     }
 

@@ -64,6 +64,7 @@ extension Connection {
             }
             let count = Self.send(proxy.outgoing, to: descriptor)
             guard count >= 0 else { return false }
+            sentByteCount &+= count
             proxy.outgoing.consume(count)
         }
     }

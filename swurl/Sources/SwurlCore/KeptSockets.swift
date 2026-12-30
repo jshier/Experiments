@@ -1,9 +1,33 @@
 internal import BytesSockets
 internal import Darwin
 
-// A UDP socket of its own costs a short connection more than all the rest of it (RESULTS.md, "A socket kept for the next connection"). So a QUIC connection that has ended well leaves its own to the next one to the same server.
-//
-// The client's connection ID is empty: the two addresses are all that says which connection a datagram is for. That's safe with the new connection's keys, which nothing of the old
+/// How a connection over QUIC comes by its UDP socket (``ConnectionOptions/datagramSockets``).
+public enum DatagramSocketUse: Sendable {
+    /// A new one, closed with the connection.
+    case own
+    /// That of a connection that has ended well within the last five seconds, if there's one that led the same way to the same address of the same server, by the same options; else a new one.
+    /// And its own goes to the next connection likewise. For many short connections in turn: it saves some 10 µs each, and several ms where a kernel has got slow at making sockets.
+    ///
+    /// All of them come from one port then, by which not only the server but whoever sees the network can tell that they're one client's, whether or not they share TLS sessions
+    /// (``TLSOptions/keepsSessions``). Whatever is asked for, a connection has a socket of its own that proves who the client is, goes through a proxy, or has a chosen end
+    /// (``ConnectionOptions/localEnd``). Early data (``TransferOptions/sendsEarlyData``) goes from a new one, too. A connection that failed, was cancelled, or was an ``AsyncWebSocket``'s leaves none.
+    case handedOn
+    /// One for all connections that lead the same way to the same address of the same server, by the same options, also at the same time: each has a connection ID, 8 random bytes in every packet of the
+    /// server's, by which what comes is told apart. For many connections to a server at once: they need one descriptor, and a pipe for each thread that waits for one, and one buffer of the system's, which holds what comes for all of them.
+    /// The socket stays for the next connection for five seconds, but not if a server hasn't answered on it.
+    ///
+    /// What was said of ``handedOn`` goes for this, too: of the port, and of which connections have a socket of their own whatever is asked for, but that early data goes from this one as well. Those of a
+    /// ``ParallelClient``, an ``AsyncWebTransport``, or more than one thread are read for by the thread that waits for all sockets. An error the system tells of the socket, such as a server that isn't there any more, ends all of its connections. A WebSocket's (``WebSocketClientOptions/offersHTTP3``) has a socket of its own.
+    case sharedPerServer
+    /// One for all connections to any server, IPv4's and IPv6's apart, by which all these servers, and whoever sees the network, can tell that they're one client's. For connections to many servers at once.
+    ///
+    /// The socket isn't connected: the system looks for the way with each send, and doesn't say that nobody listens at an address: a connection there fails when its time is up.
+    case sharedByAll
+
+    var isShared: Bool { self == .sharedPerServer || self == .sharedByAll }
+}
+
+// Handing on: the client's connection ID is empty, so the two addresses are all that says which connection a datagram is for. That's safe with the new connection's keys, which nothing of the old
 // one's opens; but servers and what's on the way there may still think of the old one, so the first packets may get no answer: ``ProtocolRace`` tries again on a new socket then.
 
 /// A socket whose connection is over.
@@ -19,7 +43,7 @@ struct KeptSocket {
 final class SocketStore: @unchecked Sendable {
     /// What has to be the same.
     struct Key {
-        /// (With the server's name, and how it was judged: by one port a server can tell that two connections are one client's, so names have a port in common only if they have sessions in common.)
+        /// (With the server's name, and how it was judged: by one port a server can tell that two connections are one client's, so that's for one name only.)
         let route: Route
         let address: SocketAddress
         /// What was asked of the socket that isn't the same for all of them.
@@ -122,15 +146,15 @@ final class SocketKeeper: Sendable {
     func keep(_ socket: KeptSocket) { store.keep(socket, for: key) }
 }
 
-private extension Route {
-    /// Whether connections may have a socket one after another: the system chose this end of it, and they're linked by sessions anyway. Not if anybody proves who they are.
-    var sharesSockets: Bool { isHTTP3 && localEnd == nil && !hasSecrets && !isProxy && tunnel.isEmpty && socks == nil && tls?.wrappedValue.resumesSessions ?? false }
+extension Route {
+    /// Whether connections may have a socket one after another, or in common: the system chose this end of it, and nobody proves who they are.
+    var mayShareSockets: Bool { isHTTP3 && localEnd == nil && !hasSecrets && !isProxy && tunnel.isEmpty && socks == nil }
 }
 
 extension ConnectionContext {
     /// How a QUIC connection on `route` to `address` gets an earlier one's socket, and leaves its own; `nil` if it's to have one for itself.
     func socketKeeper(for route: Route, to address: SocketAddress, _ options: ConnectionOptions) -> SocketKeeper? {
-        guard route.sharesSockets else { return nil }
+        guard options.datagramSockets == .handedOn, route.mayShareSockets else { return nil }
         return SocketKeeper(store: sockets, key: SocketStore.Key(route: route, address: address, trafficClass: options.trafficClass))
     }
 }

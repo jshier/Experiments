@@ -150,37 +150,14 @@ struct NameDecoder {
 
     /// UTF-16 names (UNLHA32's), little-endian, their folders separated by 0xFFFF.
     private func appendWide(_ range: Range<Int>, in bytes: RawSpan, to names: inout [UInt8]) {
-        var units: [UInt16] = []
-        units.reserveCapacity(range.count / 2)
-        for offset in stride(from: range.lowerBound, to: range.upperBound - 1, by: 2) {
-            let unit = UInt16(bytes.byte(at: offset)) | UInt16(bytes.byte(at: offset + 1)) << 8
-            if unit == 0 { break }
-            units.append(unit == 0xFFFF ? 0x2F : unit)
+        var rest = bytes.extracting(range)
+        if let end = UTF16Text.firstIndex(of: 0, in: rest, .littleEndian) { rest = rest.extracting(first: end * 2) }
+        while let end = UTF16Text.firstIndex(of: 0xFFFF, in: rest, .littleEndian) {
+            UTF16Text.appendUTF8(of: rest.extracting(first: end * 2), .littleEndian, to: &names)
+            names.append(UInt8(ascii: "/"))
+            rest = rest.extracting(droppingFirst: (end + 1) * 2)
         }
-        names.append(contentsOf: String(decoding: units, as: UTF16.self).utf8)
-    }
-
-    // MARK: Cleaning
-
-    /// Cleans the path that `names` ends with from `start` on, in place: empty and `.` folders go (a leading `/` with them),
-    /// as does a trailing `/`. `..` stays: extraction refuses it.
-    static func clean(_ names: inout [UInt8], from start: Int, to end: Int) -> Int {
-        var write = start, read = start
-        while read < end {
-            var next = read
-            while next < end, names[next] != UInt8(ascii: "/") { next += 1 }
-            let length = next - read
-            if length > 0, !(length == 1 && names[read] == UInt8(ascii: ".")) {
-                if write > start {
-                    names[write] = UInt8(ascii: "/")
-                    write += 1
-                }
-                if write != read { for index in 0..<length { names[write + index] = names[read + index] } }
-                write += length
-            }
-            read = next + 1
-        }
-        return write
+        UTF16Text.appendUTF8(of: rest, .littleEndian, to: &names)
     }
 }
 
