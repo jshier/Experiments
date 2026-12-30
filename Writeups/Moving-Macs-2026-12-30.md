@@ -9,7 +9,6 @@ a clone, and what waits for the other machine.
 
 | In it | What | Where it goes |
 |---|---|---|
-| `swift-argument-parser-combined.bundle` | The fork's `combined` branch (f07909c), never pushed. **Without it NativeArchives, swurl, swing, swerf, and Fuzzing don't resolve** | `~/Code/swift-argument-parser`, below |
 | `homebrew-tap/` | The casks for swurl, swing, and swerf, and the README: uncommitted in `~/Code/homebrew-tap` | the clone there |
 | `bug-reports/` | Swift (22 to 31), macOS (2, for Feedback Assistant), nginx, SwiftFormat | `~/Scratch/swift-bugs` and so on; look for newer ones there first |
 | `memory/` | The agent's notes on how to work here | merge into the other Mac's by hand: it may have its own |
@@ -17,10 +16,11 @@ a clone, and what waits for the other machine.
 
 ## Setting up
 
+NativeArchives, swurl, swing, swerf, and Fuzzing need the branch `combined` (f07909c) of the fork of swift-argument-parser: on GitHub since 2026-12-30.
+
 ```sh
 cd ~/Code/swift-argument-parser
-git fetch https://github.com/jshier/swift-argument-parser main
-git fetch ~/Scratch/transfer-2026-12-30.noindex/swift-argument-parser-combined.bundle combined:combined
+git fetch https://github.com/jshier/swift-argument-parser combined:combined
 
 cd ~/Code/Experiments
 Tools/doctor | awk -F '\t' '$1 == "packages" && $3 == "error" { print $2 }' | while read -r package; do
@@ -38,13 +38,13 @@ Tools/swift-syntax-prebuilt build     # for macros; `install` makes it Xcode's d
 
 The branch the other Mac has, `unwrap`, stays as it is: `combined` comes beside it. A clone with the mirrors of `unwrap` keeps them, since both are in one repository.
 
-This was rehearsed on the M1 Max: a copy of exactly what the commit holds, in an empty folder, with the fork cloned from GitHub and the bundle fetched into it. Results at the end.
+This was rehearsed on the M1 Max: a copy of exactly what the commit holds, in an empty folder, with the fork cloned from GitHub and `combined` fetched from a bundle of the same commit (it was pushed afterwards). Results at the end.
 
 ## What waits for the M3 Ultra
 
 1. **Memory of `.aea` and `.xip` on 32 cores.** `extraBuffersPerDecoder` went from 3 to 2 on measurements with 10 cores and a simulation of 32. Compare
    both with `unwrap test` on Xcode's archives (`NativeAEA/RESULTS.md`, 2026-12-30): if 2 is slower there, the formula needs the width.
-2. **The two `@DirectParsing`s** (`NativeArchives/ARCHITECTURE.md`, "Reunifying"), then pushing the fork, which ends the need for the bundle.
+2. **The two `@DirectParsing`s** (`NativeArchives/ARCHITECTURE.md`, "Reunifying"). `combined` is on GitHub, the other Mac's `unwrap` isn't.
 3. **Limits**: `Tools/check --only thresholds` for the packages that changed. Rows `NAME-serial` and `NAME-8P2E` describe the same on every Mac, `NAME` that Mac's width. Known
    here: `Package-gzip` 168 mallocs for a limit of 163; three rows of NativeMacEncodings vary between 41 and 48.
 4. **Threads of the PNG encoder and decoder** beyond 8 performance cores: never measured (`ImageComparison/compare encode`, `BytesImage/RESULTS.md`).

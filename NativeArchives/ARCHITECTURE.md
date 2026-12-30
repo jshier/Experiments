@@ -173,8 +173,8 @@ explicit `expand`, is refused with both hints, whether or not the file exists.
 
 ### The argument-parser branch
 
-`unwrap`, `nunzip`, `swurl`, `swing`, and `swerf` build on the local `combined` branch of the fork, `~/Code/swift-argument-parser` (never
-pushed): upstream's `main` (56a2bc5) with a merge commit for each improvement not merged there yet. It was made on 2026-12-25 on the M1 Max from the
+`unwrap`, `nunzip`, `swurl`, `swing`, and `swerf` build on the `combined` branch of the fork, through its clone in `~/Code/swift-argument-parser` (on
+GitHub since 2026-12-30): upstream's `main` (56a2bc5) with a merge commit for each improvement not merged there yet. It was made on 2026-12-25 on the M1 Max from the
 branches on GitHub.
 
 **There are two such branches for now.** The M3 Ultra's clone has a local `unwrap` branch with the first four of these and its own `@DirectParsing`
