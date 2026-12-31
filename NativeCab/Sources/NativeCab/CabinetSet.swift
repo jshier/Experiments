@@ -1,7 +1,7 @@
 import Bytes
 import BytesCompression
 import Disk
-import Foundation
+import FileBytes
 
 /// A folder of the set: files' bytes end to end, compressed as one stream in blocks.
 struct CabinetFolder: Sendable {
@@ -162,11 +162,17 @@ final class CabinetStorage: Sendable {
         // A name that leads elsewhere, or nowhere, is no cabinet's beside this one.
         guard !name.isEmpty, !name.contains("/"), !name.contains("\\"), name != ".", name != ".." else { throw .missingCabinet(name, "") }
         var path = directory.appending(name)
-        if (try? FileManager.default.attributesOfItem(atPath: path.string)) == nil {
+        if !FileIO.exists(Array(path.string.utf8)) {
             // Windows' names have no case; the volume's may.
-            let folder = directory.isEmpty ? "." : directory.string
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
-            guard let actual = names.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else { throw .missingCabinet(name, "") }
+            let wanted = UnicodeForms.caseless(name)
+            var actual: String?
+            try? FileIO.forEachEntry(of: Array((directory.isEmpty ? "." : directory.string).utf8)) { entry in
+                // Unsafe: the name's bytes, read to make a `String`. Safe: valid inside `withUnsafeBytes`.
+                let entry = entry.withUnsafeBytes { unsafe String(decoding: $0, as: UTF8.self) }
+                if UnicodeForms.caseless(entry) == wanted { actual = entry }
+                return actual == nil
+            }
+            guard let actual else { throw .missingCabinet(name, "") }
             path = directory.appending(actual)
         }
         let found: Cabinet
@@ -180,7 +186,7 @@ final class CabinetStorage: Sendable {
         guard found.header.number == cabinet.header.number + (isNext ? 1 : -1) else {
             throw .damagedCabinet(name, "It has another place in the set.", "")
         }
-        guard back?.caseInsensitiveCompare(cabinet.name) == .orderedSame else {
+        guard let back, UnicodeForms.caseless(back) == UnicodeForms.caseless(cabinet.name) else {
             throw .damagedCabinet(name, "It doesn't name '\(cabinet.name)' as its neighbour.", "")
         }
         return found

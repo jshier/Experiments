@@ -26,6 +26,7 @@ let package = Package(
             name: "NativeZipBenchmarks",
             dependencies: [
                 .product(name: "NativeZip", package: "NativeZipArchive"),
+                .product(name: "NativeZipFoundation", package: "NativeZipArchive"),
                 .product(name: "Disk", package: "Disk"),
                 // `CRC32` for the CRC-32 rows.
                 .product(name: "Bytes", package: "Bytes"),

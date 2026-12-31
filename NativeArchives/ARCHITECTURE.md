@@ -174,12 +174,11 @@ explicit `expand`, is refused with both hints, whether or not the file exists.
 ### The argument-parser branch
 
 `unwrap`, `nunzip`, `swurl`, `swing`, and `swerf` build on the `combined` branch of the fork, through its clone in `~/Code/swift-argument-parser` (on
-GitHub since 2026-12-30): upstream's `main` (56a2bc5) with a merge commit for each improvement not merged there yet. It was made on 2026-12-25 on the M1 Max from the
-branches on GitHub.
+GitHub since 2026-12-30): upstream's `main` (56a2bc5) with a merge commit for each improvement not merged there yet.
 
-**There are two such branches for now.** The M3 Ultra's clone has a local `unwrap` branch with the first four of these and its own `@DirectParsing`
-(from `performance`), which was never pushed, so it isn't here. The macro was written again on `combined` on 2026-12-26, from what is written about the
-other: the two do the same with different code. "Reunifying" below says how to go back to one.
+**It's one branch again** (9eddf02, 2026-12-30). `@DirectParsing` had been written twice, on the M3 Ultra's local `unwrap` (from `performance`) and on the M1 Max's `combined`.
+Measured on one Mac, `unwrap`'s took 21 to 58% fewer instructions for a process's first parse in every case, and printed the same 592,754 lines, so its parser and macro were taken
+whole; `combined` gave its two traits, the help dump without an encoder, and its tests, which found a defect in the other's. The numbers and what measures them: `Benchmarks/README.md` in the fork.
 
 | Branch | Upstream | What |
 |---|---|---|
@@ -187,27 +186,24 @@ other: the two do the same with different code. "Reunifying" below says how to g
 | `skip-completion-check` | #1024 | The completion script's parsers only when its flag is given |
 | `ascii-snake-case` | #1025 | Option names from property names by bytes |
 | `post-terminator-positional-validation` | no PR yet | A `.postTerminator` array beside another positional array |
-| (a commit on `combined` itself, 22cff63) | no PR yet | The trait `Foundation`, on by default: without it the parser has no Foundation. The hidden help dump is written by hand either way |
-| (another commit on `combined`) | no PR yet | `@DirectParsing`, behind the trait `Macros`; what help shows described only when it's shown; one argument set for a refusal or a help screen; ASCII text wrapped, indented, and escaped by bytes |
+| (a commit on `combined` itself, 22cff63) | no PR yet | The trait `Foundation`, **off unless a package asks for it**: without it the parser has no Foundation. The hidden help dump is written by hand either way |
+| `unwrap`, `performance` (merged in 9eddf02) | no PR yet | `@DirectParsing`, behind the trait `Macros`; each command's arguments made once, an option's definition only if the input names it, what help shows only when it's shown; no time in the square of how often an option repeats; `Benchmarks/` |
 
 (`parse-performance` is the first three's older, combined form, not merged: its parsing code is the same as `combined`'s, its
 snake-case code an earlier version, and its tests are among the others'.)
 
-- **Reunifying**: the sources need nothing: both branches have the product `ArgumentParserMacros`, the trait `Macros`, and the macro's name. Measure the
-  two on one Mac (`Tools/compare-runs`, instructions), keep one's `@DirectParsing`, and merge the rest: `unwrap` lacks at least the trait `Foundation`.
-  The generated members have other names or other forms in the two, so a merge of both macros' files makes no sense: take one side's whole. The tests in
-  `Tests/ArgumentParserDirectParsingTests` say whether either is right. Then the branch's name in `Package.swift` of NativeArchives, swurl, swing, and
-  swerf, and the pins (below).
 - **What `@DirectParsing` does** (`ArgumentParserMacros`, behind the package's `Macros` trait): the code that finds and sets a type's
   properties is generated, instead of reflecting an instance and decoding another. A new command or group gets it too; without it one is only
-  slower. It needs a structure with the synthesized `init(from:)`. On `combined` it makes three static members: how many properties there are, which one
-  has a name (a `switch` over the literal names), and a visit of one by its position. The parser then sets a single instance's properties, and
-  makes definitions only for the options that the command line has, besides the positionals. Names that it can't read (computed, `inversion:`, an
-  `EnumerableFlag`'s) make it define those properties once an option has no known name. Debug builds compare what was generated with reflection.
-  Tests of it need the trait: `swift test --traits Foundation,MacroTests`.
-- **Without Foundation** (2026-12-26): swurl, swing, and swerf ask for the parser with `traits: []`, which saves about 11 M instructions of every launch (`swing/RESULTS.md`). `unwrap` uses Foundation itself and keeps the trait. Without it an error that is only a
-  `LocalizedError` is described by its case: such errors need `CustomStringConvertible`. **SwiftPM adds up the traits that anybody in the graph asks for, built or not**: that `Bytes` depended on the parser for two programs in `Benchmarks/` turned Foundation back on for
-  every client, so those two read their options with BytesCommandLine. package-benchmark asks for the default too: measure launches with the tools' own builds.
+  slower. It needs a structure with the synthesized `init(from:)`. It makes three members: that the type hands over its properties, one that describes each (with
+  its names, where the attribute has them as literals), and one that gives each its parsed value. A type of eight properties and more has an option's definition made
+  only once the command line names it. Tests of it need a trait: `swift test --traits MacroTests`, and once more with `Foundation,MacroTests`.
+- **Without Foundation** (2026-12-26, `unwrap` and `nunzip` since 2026-12-30): none of the tools loads it, nor Core Foundation, which costs a launch as much by itself (12 M instructions of
+  a bare program's 24; Unwrap/RESULTS.md). What `unwrap` had it for: names' Unicode forms and other code pages are Disk's `UnicodeForms`, which loads Core Foundation with the first name that isn't ASCII;
+  progress rows' numbers `ReadableNumbers`, in English as everything else they say, where they followed the system's language before; `--fetch-wkms-key` the system's `curl` (`KeyDownload`).
+  `URL` and `Data` for NativeZip and NativeAEA are modules of their own (`NativeZipFoundation`, `NativeAEAFoundation`). **An `import Foundation` anywhere in a library these tools link brings it all back**: the linker drops what nothing
+  uses (`-dead_strip_dylibs`), and `otool -L` of the release build should name no `Foundation.framework`. Without the parser's trait an error that is only a
+  `LocalizedError` is described by its case: such errors need `CustomStringConvertible`. **SwiftPM adds up the traits that anybody in the graph asks for, built or not**, defaults too, which is why the trait isn't one:
+  package-benchmark, and `Bytes` for two programs in `Benchmarks/`, had turned Foundation back on for every client.
 - **A SwiftPM mirror sends every request for apple/swift-argument-parser to the fork**, package-benchmark's included. Two
   locations for one package are a warning SwiftPM says will be an error, by path or by URL; a mirror leaves one. `Package.swift`
   asks for the branch `combined`, so without the mirror nothing resolves (upstream has no such branch). On a new clone, in every package that

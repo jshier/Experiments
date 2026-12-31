@@ -60,7 +60,8 @@ tasks; the format comes from `ArchiveKind(detecting:)` (first bytes, then extens
 `--spread-directories` went with the move to Disk (2026-11-20: both measured slower), and `--progress` draws the
 extraction's progress.
 
-`--fetch-key` (an IPSW's WKMS key) uses `URLSession.data(from:)`.
+`--fetch-key` (an IPSW's WKMS key; `unwrap`'s `--fetch-wkms-key` now) runs the system's `curl` (`KeyDownload` in `../NativeArchives`). `URL`s for this package's API are
+`NativeAEAFoundation`'s: NativeAEA itself has no Foundation.
 
 ## 2. The shape of the pipeline
 

@@ -5,9 +5,10 @@ import Bytes
 import BytesAsync
 import Disk
 import FileBytes
-import Foundation
 import NativeZip
-#if canImport(Glibc)
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
 import Glibc
 
 /// A time left as it is, for `utimensat`: Glibc's macro, which Swift doesn't import (`(1 << 30) - 2`).
@@ -239,8 +240,7 @@ struct NUnzip: AsyncParsableCommand {
 
     /// The archives to process: the argument itself, with `.zip` or `.ZIP` added, or a wildcard's matches.
     private func resolveArchives() throws(ExitCode) -> [String] {
-        let manager = FileManager.default
-        for candidate in [archive, archive + ".zip", archive + ".ZIP"] where manager.fileExists(atPath: candidate) {
+        for candidate in [archive, archive + ".zip", archive + ".ZIP"] where FileIO.exists(Array(candidate.utf8)) {
             return [candidate]
         }
         if archive.contains(where: { "*?[".contains($0) }) {
@@ -253,7 +253,7 @@ struct NUnzip: AsyncParsableCommand {
 
     private func open(_ path: String, status: inout Status) -> ZipArchive? {
         do throws(ZipError) {
-            let zip = try ZipArchive(url: URL(filePath: path))
+            let zip = try ZipArchive(path: FilePath(path))
             if zip.leadingByteCount > 0, quiet < 2 {
                 Console.error("warning [\(path)]:  \(zip.leadingByteCount) extra bytes at beginning or within zipfile")
                 Console.error("  (attempting to process anyway)")
@@ -489,7 +489,7 @@ struct NUnzip: AsyncParsableCommand {
             ProgressLine.suspended {
                 while true {
                     Console.out("replace \(path)? [y]es, [n]o, [A]ll, [N]one: ", terminator: "")
-                    switch Console.readLine()?.trimmingCharacters(in: .whitespaces) {
+                    switch Console.readLine()?.split(whereSeparator: \.isWhitespace).joined(separator: " ") {
                     case "y", "Y", "yes": return .yes
                     case "n", "no": return .no
                     case "A": return .all
@@ -535,7 +535,7 @@ struct NUnzip: AsyncParsableCommand {
         func ratio(_ compressed: UInt64, _ uncompressed: UInt64) -> String {
             guard uncompressed > 0 else { return "0%" }
             let saved = 1 - Double(compressed) / Double(uncompressed)
-            return max(saved, 0).formatted(.percent.precision(.fractionLength(0)))
+            return ReadableNumbers.percent(max(saved, 0))
         }
         func method(_ entry: ZipEntry) -> String {
             switch entry.method {

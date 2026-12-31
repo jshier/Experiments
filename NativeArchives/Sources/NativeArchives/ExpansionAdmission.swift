@@ -1,6 +1,6 @@
 import BytesAsync
 public import Disk
-import Foundation
+import Dispatch
 import Synchronization
 #if canImport(os)
 import os

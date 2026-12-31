@@ -1,12 +1,16 @@
 import ArchiveCommandLine
 import Bytes
 import FileBytes
-import Foundation
 import NativeArchives
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // `cat --exec CMD`: `/bin/sh -c CMD` once per entry, the entry's bytes on its standard input (GNU tar's
-// `--to-command`). Here, not in a shared package: the only process the libraries' clients start is this tool's per-entry
-// command (the tests' `ExternalTool` waits for its output, this streams into the child).
+// `--to-command`). Here, not in a shared package: the only processes the libraries' clients start are this tool's per-entry
+// command and its download (KeyDownload.swift). (The tests' `ExternalTool` waits for its output, this streams into the child.)
 
 /// One run of the command for one entry: started with the entry's details in its environment, given its bytes, waited
 /// for.
@@ -74,8 +78,8 @@ struct EntryCommand {
         unsafe posix_spawnattr_setpgroup(&attributes, 0)
         unsafe posix_spawnattr_setflags(&attributes, Int16(Int32(POSIX_SPAWN_SETSIGDEF) | Int32(POSIX_SPAWN_SETSIGMASK) | onlyThese | Int32(POSIX_SPAWN_SETPGROUP)))
 
-        let added = Set(environment.map(\.name))
-        var environmentLines: [[UInt8]] = ProcessInfo.processInfo.environment.compactMap { added.contains($0.key) ? nil : Array("\($0.key)=\($0.value)".utf8) }
+        let added = Set(environment.map { Array($0.name.utf8) })
+        var environmentLines = Self.inheritedEnvironment().filter { !added.contains(Array($0.prefix { $0 != UInt8(ascii: "=") })) }
         environmentLines += environment.map { Array("\($0.name)=".utf8) + $0.value }
         let arguments = ["/bin/sh", "-c", command].map { Array($0.utf8) }
         var pid: pid_t = 0
@@ -136,7 +140,19 @@ struct EntryCommand {
         return descriptor.revents & Int16(POLLHUP | POLLERR) != 0
     }
 
-    private static func withCStrings<R>(_ strings: [[UInt8]], _ body: ([UnsafeMutablePointer<CChar>?]) -> R) -> R {
+    /// This process's environment, a `NAME=value` each, as it is: values needn't be UTF-8.
+    static func inheritedEnvironment() -> [[UInt8]] {
+        var lines: [[UInt8]] = []
+        // Unsafe: the C library's array of C strings, `nil` at its end. Safe: nothing here changes the environment.
+        var next = unsafe environ
+        while let line = unsafe next.pointee {
+            unsafe lines.append([UInt8](UnsafeRawBufferPointer(start: line, count: strlen(line))))
+            unsafe next += 1
+        }
+        return lines
+    }
+
+    static func withCStrings<R>(_ strings: [[UInt8]], _ body: ([UnsafeMutablePointer<CChar>?]) -> R) -> R {
         // Unsafe: NUL-terminated copies, freed after `body`, which only reads them.
         var pointers: [UnsafeMutablePointer<CChar>?] = unsafe strings.map { bytes in
             let copy = UnsafeMutablePointer<CChar>.allocate(capacity: bytes.count + 1)

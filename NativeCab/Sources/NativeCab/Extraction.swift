@@ -231,7 +231,7 @@ struct CabinetLayout {
         var late: Set<Int> = []
         for entry in storage.records.indices where options.includes(entry) {
             let components = storage.path(of: entry).split(separator: "/").filter { $0 != "." && $0 != ".." }
-            let path = components.joined(separator: "/").decomposedStringWithCanonicalMapping.lowercased()
+            let path = UnicodeForms.decomposed(components.joined(separator: "/")).lowercased()
             guard let earlier = last.updateValue(entry, forKey: path) else { continue }
             if options.disk.duplicates == .keepLast { late.remove(earlier) }
             late.insert(entry)

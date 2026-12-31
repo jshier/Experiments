@@ -4,6 +4,7 @@ import DiskTesting
 import DiskTestSupport
 import Foundation
 import NativeZip
+import NativeZipFoundation // `ZipArchive(url:)`, for every file here
 import Testing
 #if canImport(CommonCrypto)
 import CommonCrypto

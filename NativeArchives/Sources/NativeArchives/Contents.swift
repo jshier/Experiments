@@ -1,9 +1,13 @@
 public import Bytes
 public import BytesAsync
 public import Disk
-import Foundation
 import NativeAEA
 import Synchronization
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // Reading entries' contents without extracting: a catalog of the entries, a selection of them, and reads into a sink,
 // the same for every format (NativeArchives/ARCHITECTURE.md, "Reading contents"). Public: the `unwrap` tool's `cat`
@@ -864,7 +868,7 @@ public struct EntrySelection: Sendable {
         forms.append(path)
         // ASCII is its own NFC and NFD form.
         guard unsafe path.buffer.contains(where: { $0 >= 0x80 }), let text = path.validatedString else { return }
-        for form in [text.precomposedStringWithCanonicalMapping, text.decomposedStringWithCanonicalMapping] {
+        for form in [UnicodeForms.composed(text), UnicodeForms.decomposed(text)] {
             // Normalized already (normalization leaves the ASCII `/` and `.` as they are); again would drop a second
             // trailing `/`.
             let other = ArchivePath(normalized: form.utf8, in: arena)

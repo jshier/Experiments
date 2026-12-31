@@ -5,6 +5,7 @@ import Disk
 import DiskTestSupport
 import Foundation
 import NativeAEA
+import NativeAEAFoundation // `AEAArchive(url:)`, for every file here
 import Testing
 
 // Temporary directories (`TemporaryDirectory`, removed with their read-only files and ACLs), running tools

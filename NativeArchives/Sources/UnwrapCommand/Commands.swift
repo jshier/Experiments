@@ -3,9 +3,14 @@ import ArgumentParser
 import ArgumentParserMacros
 import Bytes
 import Disk
-import Foundation
+import FileBytes
 import NativeAEA
 import NativeArchives
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Rule 5 of the split (``CommandLineSplit``): a subcommand without selectors takes what follows `--` as more archives,
 /// as `.remaining` would natively (`unwrap -- -odd.zip`).
@@ -528,7 +533,7 @@ package extension Unwrap {
                 guard let output = command.output, output != "-" else {
                     return try await Self.decryptToStandardOutput(aea, range: range, options: run.options.read)
                 }
-                if command.existing == .skip, FileManager.default.fileExists(atPath: output) {
+                if command.existing == .skip, FileIO.exists(Array(output.utf8)) {
                     run.note("unwrap: \(output) exists: skipped")
                     return true
                 }
@@ -554,17 +559,11 @@ package extension Unwrap {
                 lseek(STDOUT_FILENO, 0, SEEK_END)
                 return true
             }
-            // Made 0600 by `mkstemp` and unlinked at once: nothing is left on disk however the run ends; the decoders
-            // write to it through `/dev/fd/N`.
-            let directory = FileManager.default.temporaryDirectory.path(percentEncoded: false)
-            var template = Array("\(directory)/unwrap-decrypt-XXXXXX".utf8CString)
-            // Unsafe: `mkstemp` fills in the template's NUL-terminated bytes. Safe: the array holds them, valid for the
-            // call.
-            let descriptor = template.withUnsafeMutableBufferPointer { unsafe mkstemp($0.baseAddress!) }
-            guard descriptor >= 0 else { throw .option("can't make a temporary file to decrypt into: \(Self.message(errno))") }
-            // Unsafe: the template, NUL-terminated by `mkstemp`, as a C string to `unlink`. Safe: valid for the call.
-            _ = template.withUnsafeBufferPointer { unsafe unlink($0.baseAddress!) }
-            defer { close(descriptor) }
+            // The user's alone and unlinked at once: nothing is left on disk however the run ends; the decoders write to it through `/dev/fd/N`.
+            let file: FileDescriptor
+            do throws(DiskError) { file = try MappedFile.unlinkedTemporaryFile() } catch { throw .option("can't make a temporary file to decrypt into: \(error)") }
+            defer { MappedFile.closeTemporaryFile(file) }
+            let descriptor = file.rawValue
             _ = try await rethrowingAsync(as: { ArchiveError.appleArchive($0) }) { () async throws(AEAError) in
                 try await aea.decrypt(to: FilePath("/dev/fd/\(descriptor)"), range: range, overwrite: true, options: options)
             }

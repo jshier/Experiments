@@ -3,7 +3,11 @@ import BytesBase64
 import BytesCompressionAsync
 import BytesCrypto
 import Disk
-import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // An RPM package (https://rpm.org/docs/6.0.x/manual/format_v4.html, format_v6.html, format_header.html): a 96-byte lead
 // (only its magic means anything), a signature header padded to 8 bytes, the main header, and the payload to the end of

@@ -34,6 +34,8 @@ let package = Package(
             name: "NativeRar",
             dependencies: [
                 .product(name: "Bytes", package: "Bytes"),
+                // Looking for a set's first volume by name.
+                .product(name: "FileBytes", package: "Bytes"),
                 // `RAR5Decoder`.
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 // BLAKE2sp, RAR5's file hash; later AES-256-CBC and PBKDF2-HMAC-SHA256 (encryption).

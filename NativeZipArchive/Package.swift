@@ -16,6 +16,8 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "NativeZip", targets: ["NativeZip"]),
+        // `URL` and `Data` for it: apart, so that a tool without Foundation launches without it.
+        .library(name: "NativeZipFoundation", targets: ["NativeZipFoundation"]),
         // `nunzip` is in ../NativeArchives (on the archive layer's command-line support).
     ],
     dependencies: [
@@ -30,7 +32,6 @@ let package = Package(
             dependencies: [
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesMacros", package: "Bytes"),
-                .product(name: "BytesFoundation", package: "Bytes"),
                 // Every compression method: DEFLATE and Deflate64, bzip2, LZMA, xz, Zstandard.
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 // A large entry decoded by several tasks.
@@ -44,10 +45,19 @@ let package = Package(
             ],
             swiftSettings: strictSettings
         ),
+        .target(
+            name: "NativeZipFoundation",
+            dependencies: [
+                "NativeZip",
+                .product(name: "BytesFoundation", package: "Bytes"),
+                .product(name: "Disk", package: "Disk"),
+            ],
+            swiftSettings: strictSettings
+        ),
         .testTarget(
             name: "NativeZipTests",
             dependencies: [
-                "NativeZip",
+                "NativeZip", "NativeZipFoundation",
                 .product(name: "Disk", package: "Disk"),
                 // Describing a machine (`SystemResources`), for large entries' decoders.
                 .product(name: "BytesAsync", package: "Bytes"),

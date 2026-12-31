@@ -16,6 +16,8 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "NativeAEA", targets: ["NativeAEA"]),
+        // `URL`s for it: apart, so that a tool without Foundation launches without it.
+        .library(name: "NativeAEAFoundation", targets: ["NativeAEAFoundation"]),
         // The command-line tool is `unwrap`, in ../NativeArchives (every format, on the archive layer).
     ],
     dependencies: [
@@ -48,10 +50,15 @@ let package = Package(
             ],
             swiftSettings: strictSettings
         ),
+        .target(
+            name: "NativeAEAFoundation",
+            dependencies: ["NativeAEA", .product(name: "Disk", package: "Disk")],
+            swiftSettings: strictSettings
+        ),
         .testTarget(
             name: "NativeAEATests",
             dependencies: [
-                "NativeAEA",
+                "NativeAEA", "NativeAEAFoundation",
                 // `ExtractionProgress`, for the progress test.
                 .product(name: "Disk", package: "Disk"),
                 // Reading extracted trees: items, extended attributes, ACLs, `decmpfs`.

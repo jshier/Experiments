@@ -7,6 +7,7 @@ import BytesTestSupport
 import Disk
 import Foundation
 import NativeAEA
+import NativeAEAFoundation
 import Synchronization
 
 // How package-benchmark runs this executable: once to list the benchmarks, then once more for each benchmark it runs,

@@ -1,8 +1,6 @@
 public import Bytes
 internal import BytesCompression
-internal import BytesFoundation
 import Disk
-import Foundation
 import Synchronization
 
 // MARK: - Model
@@ -241,8 +239,6 @@ public struct ZipArchive: Sendable {
 
     /// The archive's path.
     public let path: FilePath
-    /// The archive's file URL.
-    public var url: URL { URL(filePath: path.string) }
     /// Every entry in the central directory, in archive order.
     public let entries: [ZipEntry]
     /// The archive comment, decoded like entry names.
@@ -344,11 +340,6 @@ public struct ZipArchive: Sendable {
         volumes = set
         let directory = try Self.readDirectory(parts, volumes: set)
         (entries, comment, leadingByteCount) = (directory.entries, directory.comment, directory.leading)
-    }
-
-    /// Opens and indexes the archive at a file URL: ``init(path:)`` for Foundation's callers.
-    public init(url: URL) throws(ZipError) {
-        try self.init(path: FilePath(url.path(percentEncoded: false)))
     }
 }
 
@@ -1175,23 +1166,6 @@ public extension ZipArchive {
         guard crc == UInt(entry.crc32) || !entry.checksCRC else {
             throw .crcMismatch(entry.path, expected: entry.crc32, actual: UInt32(truncatingIfNeeded: crc))
         }
-    }
-
-    /// The entry's full decompressed contents, verified.
-    ///
-    /// Holds the whole entry in memory; use ``contents(of:using:password:_:)-77zt7`` to stream large entries.
-    ///
-    /// - Parameters:
-    ///   - entry: The entry to read.
-    ///   - password: The password, for encrypted entries.
-    /// - Returns: The decompressed bytes.
-    /// - Throws: The errors of ``contents(of:using:password:_:)-77zt7``.
-    func contents(of entry: ZipEntry, password: String? = nil) throws(ZipError) -> Data {
-        var result = Data(capacity: Int(min(entry.uncompressedSize, 1 << 30)))
-        try contents(of: entry, password: password) { chunk in
-            result.append(copying: chunk)
-        }
-        return result
     }
 
     /// The byte count of the entry's payload, found through its local header (the benchmarks' "Locate" row).

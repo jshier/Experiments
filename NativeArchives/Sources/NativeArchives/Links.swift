@@ -1,6 +1,10 @@
 import Bytes
 import Disk
-import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // Links inside an archive, resolved as the file system would resolve them once expanded: symbolic links in a path's
 // components (inside the archive only), and hard links to the entry carrying their data.
@@ -449,7 +453,7 @@ struct PathClaims: @unchecked Sendable {
     static func foldedBytes(_ buffer: UnsafeRawBufferPointer) -> [UInt8]? {
         // Unsafe: the name's bytes, read within the call.
         guard unsafe !isASCII(buffer), let text = unsafe String(validating: buffer, as: UTF8.self) else { return nil }
-        let folded = Array(text.decomposedStringWithCanonicalMapping.utf8)
+        let folded = Array(UnicodeForms.decomposed(text).utf8)
         return unsafe folded.elementsEqual(buffer) ? nil : folded
     }
 

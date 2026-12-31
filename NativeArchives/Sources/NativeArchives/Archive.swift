@@ -1,7 +1,7 @@
 import Bytes
 public import BytesAsync
 public import Disk
-import Foundation
+import FileBytes
 public import Native7z
 public import NativeAEA
 public import NativeCab
@@ -500,10 +500,11 @@ public struct Archive: Sendable {
         options.disk.progress = progress
         // The volume it goes to: the directory, or the nearest folder above it that exists (it's made when extracting).
         var volumeDirectory = path.isEmpty ? FilePath(".") : path
-        while !FileManager.default.fileExists(atPath: volumeDirectory.string), !volumeDirectory.removingLastComponent().isEmpty {
+        func exists(_ path: FilePath) -> Bool { FileIO.exists(Array(path.string.utf8)) }
+        while !exists(volumeDirectory), !volumeDirectory.removingLastComponent().isEmpty {
             volumeDirectory = volumeDirectory.removingLastComponent()
         }
-        if !FileManager.default.fileExists(atPath: volumeDirectory.string) { volumeDirectory = "." }
+        if !exists(volumeDirectory) { volumeDirectory = "." }
         return try await admission.whileAdmitted(self, into: volumeDirectory, options: options, progress: progress) { waited async throws(ArchiveError) in
             var summary = try await extractNow(to: path, quarantine: quarantine, options: options)
             summary.waited = waited

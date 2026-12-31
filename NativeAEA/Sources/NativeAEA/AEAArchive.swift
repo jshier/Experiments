@@ -1,7 +1,6 @@
 import Bytes
 import BytesCrypto
 public import Disk
-import Foundation
 import Synchronization
 
 /// An opened Apple Encrypted Archive: its prologue verified, its segments indexed.
@@ -240,11 +239,6 @@ public final class AEAArchive: Sendable {
     /// descriptor audit counts that as a lifetime bug (tests require none). Safe to call more than once.
     public func close() {
         file.close()
-    }
-
-    /// Opens and verifies an archive.
-    public convenience init(url: URL, signingKey: AEASigningKey = .certificateChain, decryptionKey: AEADecryptionKey? = nil) throws(AEAError) {
-        try self.init(path: FilePath(url.path(percentEncoded: false)), signingKey: signingKey, decryptionKey: decryptionKey)
     }
 
     // MARK: Reading

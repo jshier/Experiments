@@ -30,8 +30,8 @@ let package = Package(
     ],
     dependencies: [
         // The fork's local `combined` branch, through a mirror: upstream's main and the improvements proposed to it, with
-        // `@DirectParsing` (ARCHITECTURE.md, "The argument-parser branch").
-        .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: [.defaults, "Macros"]),
+        // `@DirectParsing` (ARCHITECTURE.md, "The argument-parser branch"), and without its `Foundation` trait: no tool here loads it.
+        .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: ["Macros"]),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk"),
@@ -51,6 +51,7 @@ let package = Package(
             dependencies: [
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
+                .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "NativeAEA", package: "NativeAEA"),
@@ -101,7 +102,9 @@ let package = Package(
         .executableTarget(
             name: "unwrap",
             dependencies: ["UnwrapCommand"],
-            swiftSettings: strictSettings
+            swiftSettings: strictSettings,
+            // SwiftPM links Foundation into every program; what nothing uses is dropped.
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-dead_strip_dylibs"], .when(platforms: [.macOS]))]
         ),
         .executableTarget(
             name: "nunzip",
@@ -115,7 +118,8 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "ArgumentParserMacros", package: "swift-argument-parser"),
             ],
-            swiftSettings: strictSettings
+            swiftSettings: strictSettings,
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-dead_strip_dylibs"], .when(platforms: [.macOS]))]
         ),
         .testTarget(
             name: "NativeArchivesTests",

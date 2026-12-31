@@ -3,7 +3,6 @@ import BytesBase64
 import BytesCrypto
 import BytesJSON
 import Disk
-import Foundation
 
 /// The key of an iOS IPSW's encrypted disk image (`.dmg.aea`, profile 1), from its auth data.
 ///
@@ -14,8 +13,8 @@ import Foundation
 public enum WKMS {
     /// What a disk image's auth data holds.
     public struct Request: Sendable {
-        /// Where the private key is published.
-        public var keyURL: URL?
+        /// Where the private key is published: a URL, as the archive has it. (Whoever fetches it checks it.)
+        public var keyAddress: String?
         public var encapsulatedKey: [UInt8]
         public var wrappedKey: [UInt8]
     }
@@ -34,11 +33,8 @@ public enum WKMS {
               let encapsulated = try? Base64.decodedBytes(encRequest),
               let wrapped = try? Base64.decodedBytes(wrappedKey)
         else { throw .invalidHeader("com.apple.wkms.fcs-response") }
-        // Foundation's `URL(string:)` only checks and holds the address for `Request.keyURL` (its public type):
-        // fetching is the caller's.
-        let url = entries.first(where: { $0.key == "com.apple.wkms.fcs-key-url" })
-            .flatMap { URL(string: String(decoding: $0.value.prefix { $0 != 0 }, as: UTF8.self)) }
-        return Request(keyURL: url, encapsulatedKey: encapsulated, wrappedKey: wrapped)
+        let address = entries.first(where: { $0.key == "com.apple.wkms.fcs-key-url" }).map { String(decoding: $0.value.prefix { $0 != 0 }, as: UTF8.self) }
+        return Request(keyAddress: address, encapsulatedKey: encapsulated, wrappedKey: wrapped)
     }
 
     /// The members of a JSON object whose values are all strings, by name: the one shape a response has.

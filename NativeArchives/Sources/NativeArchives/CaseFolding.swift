@@ -1,17 +1,17 @@
 import Bytes
-import Foundation
+import Disk
 
 /// Names folded for case-insensitive matching (`-i`): the canonical caseless form NFD(casefold(NFD(x))), so two names
 /// match when they're equal up to case and normalization.
 ///
-/// The case folding is Foundation's (`folding(options: .caseInsensitive, locale: nil)`): Unicode's full case folding
+/// The case folding is Core Foundation's (Disk's `UnicodeForms`): Unicode's full case folding
 /// (CaseFolding.txt's C and F mappings), no locale's rules. So `ß`, `ẞ`, `ss`, and `SS` are one name; `Σ`, `σ`, and
 /// final `ς` are one; the Kelvin sign `K` is `k`. Turkish: no Turkic mappings, so the dotless `ı` matches only itself,
 /// and the dotted `İ` (its NFD: `I` and U+0307) folds to `i` with U+0307, matching `i̇`, not `i`. A name that isn't
 /// UTF-8 folds only its ASCII letters.
 ///
 /// ASCII names, nearly all, fold sixteen bytes at a time into memory the matcher lends (the stack up to 1,024 bytes):
-/// no allocation per name. Other names go through Foundation (a few allocations each).
+/// no allocation per name. Other names go through Core Foundation (a few allocations each).
 enum CaseFolding {
     /// The longest ASCII name folded on the stack (`withUnsafeTemporaryAllocation`'s stack limit).
     static let stackLimit = 1024
@@ -27,7 +27,7 @@ enum CaseFolding {
         }
         // Unsafe: as above (valid UTF-8, checked).
         let text = unsafe String(decoding: buffer, as: UTF8.self)
-        return Array(text.decomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: nil).decomposedStringWithCanonicalMapping.utf8)
+        return Array(UnicodeForms.caseless(text).utf8)
     }
 
     /// Calls `body` with `buffer`'s canonical caseless form, valid for the call, and whether `buffer` had bytes past
@@ -57,7 +57,7 @@ enum CaseFolding {
     static func precomposed(_ folded: UnsafeRawBufferPointer) -> [UInt8]? {
         // Unsafe: the bytes, read within the call.
         guard let text = unsafe String(validating: folded, as: UTF8.self) else { return nil }
-        let composed = Array(text.precomposedStringWithCanonicalMapping.utf8)
+        let composed = Array(UnicodeForms.composed(text).utf8)
         // Unsafe: as above.
         return unsafe composed.elementsEqual(folded) ? nil : composed
     }

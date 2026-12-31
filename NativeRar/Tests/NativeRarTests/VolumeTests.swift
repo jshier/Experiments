@@ -133,6 +133,20 @@ struct VolumeTests {
         #expect(archive.volumePaths.first == Self.path(directory, "rar5-vols.part1.exe"))
     }
 
+    /// So it is where the volumes' names are decomposed, and the later one's is given composed. (The volumes to which those are one name are those to which `a` and
+    /// `A` are.)
+    @Test(.needs(.caseInsensitiveNames)) func firstVolumeInAnotherNormalization() throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarVolumes")
+        defer { directory.remove() }
+        let names = try Self.copy(Self.sets[0], into: directory)
+        // By `rename`: Foundation's calls decompose names themselves.
+        for (index, name) in names.enumerated() {
+            #expect(rename(directory.path(name).path, "\(directory.url.path)/e\u{301}.part\(index + 1).\(index == 0 ? "exe" : "rar")") == 0)
+        }
+        let archive = try RarArchive(path: Self.path(directory, "\u{E9}.part2.rar"))
+        #expect(archive.volumePaths.first?.lastComponent?.string == "e\u{301}.part1.exe")
+    }
+
     /// A packed part's checksum (non-last parts carry their own) is checked: a byte flipped in a middle volume's part is
     /// a warning naming the volume, and the file's own checksum (or its decoding) fails it, as unrar reports both.
     @Test func packedChecksum() async throws {

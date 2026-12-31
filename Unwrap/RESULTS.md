@@ -67,6 +67,31 @@ frame's 8.3 ms, but over a third of it: "Continuous zoom" below).
 - With several archives, `expand`'s published names (`X`, `X 2`) follow which finishes first, as in the app; tool rows
   count East Asian ambiguous characters as one column; off a terminal, notes come in the order archives finish.
 
+## 2026-12-30: the tools without Foundation, and one argument parser (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 9 to 11 from Spotlight and builds before)
+
+The fork's two branches are one (`NativeArchives/ARCHITECTURE.md`, "The argument-parser branch"), and `unwrap` and `nunzip` load neither Foundation nor Core Foundation, as swurl, swing, and swerf already
+didn't. Release builds with `-internalize-at-link`, `Tools/compare-runs`, the fewest of 15 launches (21 for the last seven rows), millions of instructions, the kernel's included:
+
+| Launch | Before | The merged parser | and no Foundation | |
+|---|--:|--:|--:|--:|
+| `unwrap --version` | 68.9 | 67.8 | **56.0** | −19% |
+| `unwrap list one.zip` | 70.2 | 69.3 | **57.0** | −19% |
+| `unwrap extract --help` | 73.3 | 70.3 | **58.4** | −20% |
+| `unwrap --generate-completion-script zsh` | 94.6 | 77.8 | **65.9** | −30% |
+| `nunzip -l one.zip` | 63.6 | | **50.4** | −21% |
+| `swurl --version` | 47.8 | | **46.4** | −3% |
+| `swurl --help` | 68.8 | | **59.3** | −14% |
+| `swing -c 1 127.0.0.1` | 42.8 | | **42.2** | −1% |
+| `swerf --version` | 46.2 | | **45.9** | −1% |
+
+- **In time**, `unwrap list one.zip` 6.21 → **4.89 ms**, CPU 4.78 → 3.97 ms, peak memory 8.4 → 5.9 MB (hyperfine without a shell, medians of 400 runs each, one after the other). 99 libraries are loaded, not 734.
+- **What the parser's `Foundation` trait costs who asks for it**: swurl 57.4 M (+11.0), swing 53.5 (+11.3), swerf 57.1 (+11.2), and 2 ms of 8.
+- **Core Foundation alone costs what Foundation does**: a program that prints a letter takes 24.2 M, linked with Core Foundation 36.0, with Foundation 37.0. So taking out `import Foundation` and leaving Disk's `import CoreFoundation`
+  would have saved 1 M (which is why it looked not worth doing on 2026-12-22). It's loaded by the first name that isn't ASCII now.
+- **An archive with such a name pays for it**: `unwrap test -q -i accent.zip -- É.TXT` 70.6 → 72.6 M.
+- **What changed for people**: the progress rows' numbers are English in every language, as their words are, and `--fetch-wkms-key` goes through `/usr/bin/curl`, which takes a proxy from the environment, not from System Settings.
+- 2,953 command lines (every option of every subcommand of the four tools, alone and with values) print the same and end alike, before and after, but for times, and names that took longer to look up than the script waited.
+
 ## 2026-12-26: `@DirectParsing` written again, and help made when it's shown
 
 Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. The parser's `combined` branch at 22cff63 and at f07909c with `@DirectParsing` on every command and

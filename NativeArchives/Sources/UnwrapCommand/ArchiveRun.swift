@@ -5,11 +5,12 @@ import BytesAsync
 import BytesCrypto
 import Disk
 import FileBytes
-import Foundation
 import NativeAEA
 import NativeArchives
-#if canImport(FoundationNetworking)
-import FoundationNetworking // Linux's `URLSession`
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 /// What every subcommand that opens archives shares: the archives opened one after another with the credentials
@@ -371,14 +372,10 @@ struct ArchiveRun: Sendable {
             guard let request = try WKMS.request(in: AEAArchive.prologue(of: file)) else {
                 throw ValidationError("The archive has no WKMS request in its auth data.")
             }
-            let pem: String
-            if let wkmsKey = secrets.wkmsKey {
-                pem = wkmsKey
+            let pem: String = if let wkmsKey = secrets.wkmsKey {
+                wkmsKey
             } else {
-                guard let url = request.keyURL, url.scheme == "https" else {
-                    throw ValidationError("The archive's key URL is missing or not HTTPS.")
-                }
-                pem = try await Self.fetch(url)
+                try await KeyDownload.text(at: request.keyAddress ?? "")
             }
             return try WKMS.key(request, privateKeyPEM: pem)
         }
@@ -397,22 +394,6 @@ struct ArchiveRun: Sendable {
         close(descriptors[1])
         if failed { throw ArchiveError.option("can't pass the key from standard input") }
         return try body(FilePath("/dev/fd/\(descriptors[0])"))
-    }
-
-    /// Downloads a small text file (the WKMS private key).
-    private static func fetch(_ url: URL) async throws -> String {
-        // A PEM key is a few hundred bytes: a 30-second limit, and nothing over 64 KB accepted.
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: configuration)
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(from: url)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard data.count <= 65_536, status == 200, let text = String(data: data, encoding: .utf8) else {
-            throw ValidationError("\(url): HTTP \(status)")
-        }
-        return text
     }
 
     // MARK: Reporting

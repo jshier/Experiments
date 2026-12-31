@@ -2,7 +2,6 @@ import Bytes
 import BytesCrypto
 import BytesMacros
 import Disk
-import Foundation
 
 /// The ciphers StuffIt's encrypted forks use (XADMaster's `XADStuffItDESHandle`, `XADStuffIt5Parser`, `XADRC4Handle`):
 ///
@@ -305,12 +304,12 @@ extension StuffItArchive {
     /// Composed first (NFC), the table too: Mac Roman's accented letters are single characters, which `MacNames`
     /// decomposes, and a password may come either way.
     package static func passwordBytes(_ password: String) -> [UInt8] {
-        let password = password.precomposedStringWithCanonicalMapping
+        let password = UnicodeForms.composed(password)
         var utf8 = Array(password.utf8)
         guard utf8.contains(where: { $0 >= 0x80 }) else { return utf8 }
         var table: [Unicode.Scalar: UInt8] = [:]
         for byte in UInt8(0x80)...0xFF {
-            let decoded = MacNames.macRoman([byte].span.bytes)?.precomposedStringWithCanonicalMapping
+            let decoded = MacNames.macRoman([byte].span.bytes).map(UnicodeForms.composed)
             if let scalar = decoded?.unicodeScalars.first, decoded?.unicodeScalars.count == 1 { table[scalar] = byte }
         }
         var bytes: [UInt8] = []

@@ -2,7 +2,7 @@ internal import Bytes
 internal import BytesAsync
 internal import Disk
 internal import Dispatch
-internal import Foundation
+internal import FileBytes
 internal import Synchronization
 
 // A multi-volume archive's volumes, found from any of them (unrar 7.3.2's `pathfn.cpp` and `volume.cpp`):
@@ -356,16 +356,28 @@ struct VolumeSearch {
         var expected = siblings.openedName
         if VolumeNames.isOldNumbered(expected) || !VolumeNames.makeFirstNew(&expected) { VolumeNames.makeFirstOld(&expected) }
         let base = VolumeNames.extensionDot(expected).map { expected[..<$0] } ?? expected[...]
-        let prefix = String(decoding: base + [UInt8(ascii: ".")], as: UTF8.self)
-        if let names = try? FileManager.default.contentsOfDirectory(atPath: siblings.directory) {
-            for other in names.sorted() where other.hasPrefix(prefix) && other.utf8.count > prefix.utf8.count {
-                candidate.replaceContents(with: Array(other.utf8))
-                guard candidate != siblings.openedName, siblings.exists(candidate),
-                      let volume = try? VolumeSet.open(siblings.path(of: candidate), index: 0, keys: keys), isFirst(volume)
-                else { continue }
-                swap(&name, &candidate)
-                return volume
+        let prefix = base + [UInt8(ascii: ".")]
+        // A name that isn't ASCII may be listed in another normalization than it was opened in.
+        let decomposed = prefix.span.bytes.isASCII ? nil : Array(UnicodeForms.decomposed(String(decoding: prefix, as: UTF8.self)).utf8)
+        var names: [[UInt8]] = []
+        try? FileIO.forEachEntry(of: Array(siblings.directory.utf8)) { entry in
+            let name = [UInt8](copying: entry)
+            let isMatch = if let decomposed {
+                Array(UnicodeForms.decomposed(String(decoding: name, as: UTF8.self)).utf8).starts(with: decomposed)
+            } else {
+                name.count > prefix.count && name.starts(with: prefix)
             }
+            if isMatch { names.append(name) }
+            return true
+        }
+        names.sort { $0.lexicographicallyPrecedes($1) }
+        for other in names {
+            candidate.replaceContents(with: other)
+            guard candidate != siblings.openedName, siblings.exists(candidate),
+                  let volume = try? VolumeSet.open(siblings.path(of: candidate), index: 0, keys: keys), isFirst(volume)
+            else { continue }
+            swap(&name, &candidate)
+            return volume
         }
         throw .missingVolume(siblings.path(of: expected).string)
     }

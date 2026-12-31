@@ -3,7 +3,6 @@ import BytesAsync
 import BytesCompression
 import BytesCompressionAsync
 import Disk
-import Foundation
 
 /// A `pbz` stream inside an AEA archive's segments, decoded from them (BytesCompressionAsync's engine, its blocks
 /// copied out of the segments into staging).

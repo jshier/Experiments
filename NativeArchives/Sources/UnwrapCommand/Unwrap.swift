@@ -1,7 +1,11 @@
 import ArchiveCommandLine
 import ArgumentParser
 import ArgumentParserMacros
-import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// One unarchiver for every format `NativeArchives` reads: ZIP, 7z, RAR, StuffIt, LHA, cabinets, Apple Archive (`.aar`), Apple
 /// Encrypted Archive (`.aea`), `.xip`, XAR, tar, cpio, compressed files, and the classic Mac encodings. A subcommand

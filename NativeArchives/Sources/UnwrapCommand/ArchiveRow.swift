@@ -1,6 +1,5 @@
 import ArchiveCommandLine
 import Disk
-import Foundation
 import NativeArchives
 import Synchronization
 
@@ -80,28 +79,26 @@ package enum ArchiveRow {
         // Over half a second at least: a rate of a few milliseconds says nothing.
         if seconds >= 0.5, let rate = rateText(Double(status.bytes) / seconds) { parts.append(rate) }
         if let saving = saving(status) { parts.append(saving) }
-        let time = seconds.formatted(.number.precision(.fractionLength(1))) + " s"
-        let wait = waited >= 0.05 ? " (after " + waited.formatted(.number.precision(.fractionLength(1))) + " s waiting)" : ""
-        parts.append(time + wait)
+        let wait = waited >= 0.05 ? " (after \(ReadableNumbers.tenths(waited)) s waiting)" : ""
+        parts.append("\(ReadableNumbers.tenths(seconds)) s\(wait)")
         return " — " + parts.joined(separator: " — ")
     }
 
     /// "1 item", "1,234 items".
     private static func items(_ count: Int) -> String {
-        count == 1 ? "1 item" : "\(count.formatted()) items"
+        count == 1 ? "1 item" : "\(ReadableNumbers.grouped(count)) items"
     }
 
-    /// `312.4 MB/s`: a second's bytes as the Finder writes a size (Foundation's `.file` byte count), as the app's row.
+    /// `312.4 MB/s`: a second's bytes as the Finder writes a size, as the app's row.
     private static func rateText(_ bytesPerSecond: Double) -> String? {
-        guard bytesPerSecond >= 1, let bytes = Int64(exactly: bytesPerSecond.rounded()) else { return nil }
-        return bytes.formatted(.byteCount(style: .file)) + "/s"
+        guard bytesPerSecond >= 1, let bytes = UInt64(exactly: bytesPerSecond.rounded()) else { return nil }
+        return ReadableNumbers.fileSize(bytes) + "/s"
     }
 
     /// `6.5 GB saved (61%, LZFSE)`, as the app's row.
     private static func saving(_ status: ExpansionProgress) -> String? {
         guard let saved = status.savedBytes, let fraction = status.savedFraction else { return nil }
-        let percent = fraction.formatted(.percent.precision(.fractionLength(0)))
-        return "\(Int64(saved).formatted(.byteCount(style: .file))) saved (\(percent), \(status.codecNames.formatted(.list(type: .and))))"
+        return "\(ReadableNumbers.fileSize(UInt64(clamping: saved))) saved (\(ReadableNumbers.percent(fraction)), \(ReadableNumbers.list(status.codecNames)))"
     }
 
     /// A bar `width` columns wide, filled to `fraction` in eighths of a column.

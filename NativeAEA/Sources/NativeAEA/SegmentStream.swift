@@ -4,7 +4,6 @@ import BytesCompression
 import BytesCompressionAsync
 import BytesCrypto
 import Disk
-import Foundation
 import Synchronization
 
 // An archive's segments are decoded by BytesCompressionAsync's `ParallelBlockDecoder` (ARCHITECTURE.md §4): decoder

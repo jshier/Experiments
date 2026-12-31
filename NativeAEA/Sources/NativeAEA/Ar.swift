@@ -1,7 +1,11 @@
 import Bytes
 import BytesCompressionAsync
 import Disk
-import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // `ar` (the common format, as `.a` libraries and `.deb` packages hold it): the 8-byte magic, then for each member a
 // 60-byte header of space-padded ASCII fields, its bytes, and a `\n` pad when their count is odd.

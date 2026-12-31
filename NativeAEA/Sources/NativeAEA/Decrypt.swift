@@ -2,7 +2,6 @@ import Bytes
 import BytesAsync
 import BytesCompressionAsync
 import Disk
-import Foundation
 import Synchronization
 
 public extension AEAArchive {

@@ -1,7 +1,6 @@
 import Bytes
 import BytesCrypto
 public import Disk
-import Foundation
 
 /// Where the key that signed an archive comes from.
 public enum AEASigningKey: Sendable {
@@ -15,11 +14,6 @@ public enum AEASigningKey: Sendable {
     case untrustedCertificateChain
     /// A given public key, X9.63-encoded (65 bytes).
     case publicKey([UInt8])
-
-    /// Reads a public key from a PEM (`-----BEGIN PUBLIC KEY-----`) or raw X9.63 file, as `aea -sign-pub` takes.
-    public static func publicKey(contentsOf url: URL) throws(AEAError) -> AEASigningKey {
-        try publicKey(contentsOf: FilePath(url.path(percentEncoded: false)))
-    }
 
     /// Reads a public key from a PEM (`-----BEGIN PUBLIC KEY-----`) or raw X9.63 file, as `aea -sign-pub` takes.
     public static func publicKey(contentsOf path: FilePath) throws(AEAError) -> AEASigningKey {
@@ -38,9 +32,9 @@ public enum AEASigningKey: Sendable {
     /// breaks, as a one-line text field leaves a pasted one), or the X9.63 point (65 bytes) as `aea -sign-pub-value`
     /// takes it (`hex:…`, `base64:…`, or bare hex).
     public static func publicKey(text: String) throws(AEAError) -> AEASigningKey {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = AEAKeys.trimmed(text)
         let begin = "-----BEGIN PUBLIC KEY-----", end = "-----END PUBLIC KEY-----"
-        if trimmed.hasPrefix(begin), let tail = trimmed.range(of: end) {
+        if trimmed.hasPrefix(begin), let tail = trimmed.firstRange(of: end) {
             let body = trimmed[trimmed.index(trimmed.startIndex, offsetBy: begin.count)..<tail.lowerBound].filter { !$0.isWhitespace }
             guard let key = try? P256.PublicKey(pemRepresentation: "\(begin)\n\(body)\n\(end)\n") else {
                 throw .untrustedSigningKey("not a P-256 public key")

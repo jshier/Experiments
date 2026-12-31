@@ -1,10 +1,8 @@
 public import Bytes
 import BytesAsync
 #if canImport(Darwin)
-import CoreFoundation
 import Darwin
 #elseif canImport(Glibc)
-import Foundation // names' Unicode normalization forms (Core Foundation's, on Darwin)
 import Glibc
 #endif
 
@@ -674,37 +672,13 @@ public final class Destination: Sendable {
     /// `name` composed (NFC) and decomposed (NFD), each where it differs from `name`: the spellings a volume may know an
     /// item by when its listing gives another. Empty for an ASCII name; a name that isn't UTF-8 has none.
     static func otherSpellings(of name: [UInt8]) -> [[UInt8]] {
-        guard name.contains(where: { $0 >= 0x80 }) else { return [] }
-        #if !canImport(Darwin)
-        // Linux: Foundation's normalization (Core Foundation isn't public there).
-        guard let string = String(validating: name, as: UTF8.self) else { return [] }
+        guard name.contains(where: { $0 >= 0x80 }), let text = String(validating: name, as: UTF8.self) else { return [] }
         var spellings: [[UInt8]] = []
-        for form in [string.precomposedStringWithCanonicalMapping, string.decomposedStringWithCanonicalMapping] {
+        for form in [UnicodeForms.composed(text), UnicodeForms.decomposed(text)] {
             let bytes = Array(form.utf8)
             if bytes != name, !spellings.contains(bytes) { spellings.append(bytes) }
         }
         return spellings
-        #else
-        let utf8 = CFStringBuiltInEncodings.UTF8.rawValue
-        // Unsafe: the name's bytes to `CFStringCreateWithBytes`, which copies them. Safe: the buffer is valid inside the
-        // closure, `count` bytes long.
-        guard let string = name.withUnsafeBufferPointer({ unsafe CFStringCreateWithBytes(nil, $0.baseAddress, $0.count, utf8, false) })
-        else { return [] }
-        var spellings: [[UInt8]] = []
-        for form in [CFStringNormalizationForm.C, .D] {
-            guard let mutable = CFStringCreateMutableCopy(nil, 0, string) else { continue }
-            CFStringNormalize(mutable, form)
-            let range = CFRange(location: 0, length: CFStringGetLength(mutable))
-            var used = 0
-            // Unsafe: `CFStringGetBytes` measuring (no buffer) into a local. Safe: `nil` and 0 for the buffer.
-            _ = unsafe CFStringGetBytes(mutable, range, utf8, 0, false, nil, 0, &used)
-            var bytes = [UInt8](repeating: 0, count: used)
-            // Unsafe: `CFStringGetBytes` into `bytes`. Safe: `used` bytes, as measured above, fit the buffer exactly.
-            _ = bytes.withUnsafeMutableBufferPointer { unsafe CFStringGetBytes(mutable, range, utf8, 0, false, $0.baseAddress, used, nil) }
-            if bytes != name, !spellings.contains(bytes) { spellings.append(bytes) }
-        }
-        return spellings
-        #endif
     }
 
     /// Renames `from` (in `fromDirectory`) to `to` (in `toDirectory`) without replacing anything: `renameatx_np` with

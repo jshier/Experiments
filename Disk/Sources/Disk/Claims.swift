@@ -1,6 +1,5 @@
 import Bytes
 #if canImport(Darwin)
-import CoreFoundation
 import Darwin
 #elseif canImport(Glibc)
 import Foundation // `NameFold`'s Unicode folding (Core Foundation's, on Darwin)
@@ -33,12 +32,12 @@ public enum NameFold {
 
         var bytes: [UInt8] = []
         #if canImport(Darwin)
-        var string: CFMutableString?
+        var string: CoreString?
         /// A mutable string over `characters`, which it folds in place (``hashUnicode(_:scratch:)``): no allocation per
         /// name. Made on the first name it takes.
-        var external: CFMutableString?
+        var external: CoreString?
         /// `external`'s UTF-16 storage: ``externalCapacity`` units, this scratch's to free.
-        @unsafe var characters: UnsafeMutablePointer<UniChar>?
+        @unsafe var characters: UnsafeMutablePointer<UInt16>?
 
         deinit {
             // Unsafe: the buffer this scratch allocated; `external`, which uses it, goes with the scratch.
@@ -156,41 +155,24 @@ public enum NameFold {
     /// The name's own string made from its bytes, then copied into the scratch's mutable string and folded there: one
     /// allocation per name. For names past ``externalNameLimit``.
     static func hashCopying(_ bytes: RawSpan, scratch: Scratch) -> UInt64 {
-        let utf8 = CFStringBuiltInEncodings.UTF8.rawValue
-        let mutable: CFMutableString
-        if let string = scratch.string {
-            mutable = string
-        } else {
-            guard let made = CFStringCreateMutable(nil, 0) else { return hashLowered(bytes) }
-            scratch.string = made
-            mutable = made
-        }
-        let folded: Bool = bytes.withUnsafeBytes { buffer in
-            // Unsafe: the span's bytes to Core Foundation without a copy. Safe: valid inside `withUnsafeBytes`, and
-            // the string (`kCFAllocatorNull`: it frees nothing) is used only inside it, copied into `mutable`.
-            guard let base = buffer.baseAddress,
-                  let string = unsafe CFStringCreateWithBytesNoCopy(nil, base.assumingMemoryBound(to: UInt8.self), buffer.count, utf8, false, kCFAllocatorNull)
-            else { return false } // Not UTF-8: the bytes as they are.
-            CFStringReplaceAll(mutable, string)
-            return true
-        }
-        guard folded else { return hashLowered(bytes) }
+        guard let mutable = scratch.string ?? CoreString() else { return hashLowered(bytes) }
+        scratch.string = mutable
+        guard mutable.replace(withUTF8: bytes) else { return hashLowered(bytes) } // Not UTF-8: the bytes as they are.
         // Uppercase first: Core Foundation's case-insensitive folding lowercases, and APFS folds fully (U+0345 and Ι,
         // U+1C80 and В, ᾀ and ἈΙ are one name there; lowercase alone keeps them apart). Then lowercase, diacritics,
         // and width.
-        CFStringUppercase(mutable, nil)
-        CFStringFold(mutable, CFStringCompareFlags([.compareCaseInsensitive, .compareDiacriticInsensitive, .compareWidthInsensitive]), nil)
-        CFStringNormalize(mutable, .KD)
-        let range = CFRange(location: 0, length: CFStringGetLength(mutable))
-        var used: CFIndex = 0
-        // Unsafe: `CFStringGetBytes` measuring (no buffer) into a local. Safe: `nil` and 0 for the buffer.
-        _ = unsafe CFStringGetBytes(mutable, range, utf8, 0, false, nil, 0, &used)
-        if scratch.bytes.count < used { scratch.bytes = [UInt8](repeating: 0, count: max(used, 2 * scratch.bytes.count)) }
-        // Unsafe: the bytes into the scratch. Safe: at least `used` bytes of room (above), valid inside the closure.
-        _ = scratch.bytes.withUnsafeMutableBufferPointer { unsafe CFStringGetBytes(mutable, range, utf8, 0, false, $0.baseAddress, used, nil) }
+        fold(mutable)
+        let used = mutable.copyUTF8(into: &scratch.bytes)
         let count = removeIgnorables(&scratch.bytes, used)
         let result = scratch.bytes
         return hashLowered(result.span.bytes.extracting(0..<count))
+    }
+
+    /// Uppercased, folded, and decomposed for compatibility.
+    private static func fold(_ string: CoreString) {
+        string.uppercase()
+        string.fold([.caseInsensitive, .diacriticInsensitive, .widthInsensitive])
+        string.normalize(.compatibilityDecomposed)
     }
 
     /// ``hashUnicode(_:scratch:)`` without an allocation: the name transcoded into the scratch's UTF-16 buffer, which one
@@ -200,25 +182,16 @@ public enum NameFold {
     static func hashInPlace(_ bytes: RawSpan, scratch: Scratch) -> UInt64? {
         let capacity = externalCapacity
         // Unsafe: the scratch's buffer, allocated once with `capacity` units, freed with the scratch.
-        let characters: UnsafeMutablePointer<UniChar>
+        let characters: UnsafeMutablePointer<UInt16>
         if let made = unsafe scratch.characters {
             unsafe characters = made
         } else {
-            unsafe characters = UnsafeMutablePointer<UniChar>.allocate(capacity: capacity)
+            unsafe characters = UnsafeMutablePointer<UInt16>.allocate(capacity: capacity)
             unsafe scratch.characters = characters
         }
-        let mutable: CFMutableString
-        if let string = scratch.external {
-            mutable = string
-        } else {
-            // Unsafe: the buffer to Core Foundation, which neither frees nor outlives it (`kCFAllocatorNull`; the string
-            // goes with the scratch).
-            guard let made = unsafe CFStringCreateMutableWithExternalCharactersNoCopy(nil, characters, 0, capacity, kCFAllocatorNull) else {
-                return nil
-            }
-            scratch.external = made
-            mutable = made
-        }
+        // Unsafe: the buffer to Core Foundation, which neither frees nor outlives it (the string goes with the scratch).
+        guard let mutable = unsafe scratch.external ?? CoreString(over: characters, capacity: capacity) else { return nil }
+        scratch.external = mutable
         // UTF-8 to UTF-16 in the buffer: at most one unit per byte (the name is at most `externalNameLimit` bytes).
         var count = 0
         let invalid = bytes.withUnsafeBytes { buffer in
@@ -230,23 +203,14 @@ public enum NameFold {
         }
         if invalid { return hashLowered(bytes) } // Not UTF-8: the bytes as they are.
         // Unsafe: `count` units of the buffer, `capacity` long, as the string's contents.
-        unsafe CFStringSetExternalCharactersNoCopy(mutable, characters, count, capacity)
-        CFStringUppercase(mutable, nil)
-        CFStringFold(mutable, CFStringCompareFlags([.compareCaseInsensitive, .compareDiacriticInsensitive, .compareWidthInsensitive]), nil)
-        CFStringNormalize(mutable, .KD)
+        unsafe mutable.setCharacters(characters, count: count, capacity: capacity)
+        fold(mutable)
         // Still in the buffer? (Always, within the bound; if not, Core Foundation copied it: a new string next time.)
-        guard unsafe CFStringGetCharactersPtr(mutable) == UnsafePointer(characters) else {
+        guard unsafe mutable.isOver(characters) else {
             scratch.external = nil
             return nil
         }
-        let utf8 = CFStringBuiltInEncodings.UTF8.rawValue
-        let range = CFRange(location: 0, length: CFStringGetLength(mutable))
-        var used: CFIndex = 0
-        // Unsafe: `CFStringGetBytes` measuring (no buffer) into a local. Safe: `nil` and 0 for the buffer.
-        _ = unsafe CFStringGetBytes(mutable, range, utf8, 0, false, nil, 0, &used)
-        if scratch.bytes.count < used { scratch.bytes = [UInt8](repeating: 0, count: max(used, 2 * scratch.bytes.count)) }
-        // Unsafe: the bytes into the scratch. Safe: at least `used` bytes of room (above), valid inside the closure.
-        _ = scratch.bytes.withUnsafeMutableBufferPointer { unsafe CFStringGetBytes(mutable, range, utf8, 0, false, $0.baseAddress, used, nil) }
+        let used = mutable.copyUTF8(into: &scratch.bytes)
         let folded = removeIgnorables(&scratch.bytes, used)
         let result = scratch.bytes
         return hashLowered(result.span.bytes.extracting(0..<folded))

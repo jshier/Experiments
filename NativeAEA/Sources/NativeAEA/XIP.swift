@@ -2,7 +2,6 @@ import Bytes
 import BytesCompression
 import BytesCrypto
 import Disk
-import Foundation
 
 // A `.xip`: a signed XAR archive (Xcode's downloads) of two members: `Content`, a pbzx stream (the `pbz` block
 // format with xz blocks) of a cpio (odc) archive, and `Metadata`, a small bzip2-compressed property list.

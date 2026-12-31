@@ -356,7 +356,8 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
   archive itself, not with an entry, `ArchiveReading.problems`; a file cut into parts Disk's `MappedParts` (readers of
   mappings) or `InputFile(parts:)` (readers at offsets), its parts' names `NumberedParts`, opened through NativeArchives'
   `ArchiveSource`, grouped by `ArchiveVolumeSet`, and what's wrong with it said by `SetReading`; names in a
-  Windows code page `CodePage932` (with `Evidence`, deciding over a whole archive), `CodePage1252`, `CodePage437`. Slack-refilled bit reading
+  Windows code page `CodePage932` (with `Evidence`, deciding over a whole archive), `CodePage1252`, `CodePage437`, others and all Unicode normalization and case folding of names Disk's `UnicodeForms` (**no library that the
+  tools link imports Foundation or CoreFoundation**: either costs every launch 12 M instructions; `URL` and `Data` go into a `…Foundation` module beside it). Slack-refilled bit reading
   is Bytes' `BitRegister<MostSignificantFirst|LeastSignificantFirst>`, canonical Huffman codes with lenient lengths
   `HuffmanTable.CanonicalCode` (`.firstPlace` or `.invalid` for codes past the used symbols, as the reference tool
   does), with literal pairs `PairedCodeTable` (RAR's, LHA's, LZX's); CRCs of 64 bytes and up fold with Bytes' `CRCFold`;

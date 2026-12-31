@@ -1,7 +1,11 @@
 internal import Bytes
 public import BytesAsync
 import Disk
-import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Something that happened while planning an extraction, for progress reporting. Events arrive in archive
 /// order, as each archive is planned, before its files are written.
@@ -596,9 +600,8 @@ public struct ZipExtractor: ~Copyable {
         case .all: changed = entry.path.lowercased()
         }
         if options.decomposesNames, !(changed.map { $0.utf8.allSatisfy { $0 < 0x80 } } ?? entry.name.withBytes(Self.isASCII)) {
-            // Unsafe: `fileSystemRepresentation` returns a pointer to a C string. Safe: NUL-terminated, valid until the
-            // autorelease pool drains (after this statement at the earliest); `String(cString:)` copies it at once.
-            changed = unsafe String(cString: ((changed ?? entry.path) as NSString).fileSystemRepresentation)
+            let name = changed ?? entry.path
+            changed = UnicodeForms.fileSystemName(name) ?? name
         }
         let name = changed.map { ZipEntry.Name($0) } ?? entry.name
         let sanitized = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in

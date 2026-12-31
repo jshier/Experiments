@@ -1,6 +1,5 @@
 import Bytes
 import Disk
-import Foundation
 import NativeAEA
 
 /// What NativeAEA's archive readers share (`.aea`, `.aar`, `.xip`, tar and cpio): ``AppleReading``'s reader.

@@ -2,7 +2,11 @@ internal import Bytes
 public import BytesAsync
 internal import BytesCompression
 public import Disk
-import Foundation
+#if canImport(Darwin)
+internal import Darwin
+#elseif canImport(Glibc)
+internal import Glibc
+#endif
 
 /// Something that happened while planning an extraction, for progress reporting: events arrive in archive order, as
 /// each entry is planned, before its file is written.
@@ -986,11 +990,7 @@ struct DecomposedTopLevelNames {
         if lastRaw.span.bytes.bytesEqual(component) { return }
         lastRaw = [UInt8](copying: component)
         let decoded = String(decoding: lastRaw, as: UTF8.self)
-        // Unsafe: `fileSystemRepresentation` returns a pointer to a C string. Safe: NUL-terminated, valid until the
-        // autorelease pool drains (after this statement at the earliest); `strlen` and the copy read it at once.
-        let decomposed = unsafe (decoded as NSString).fileSystemRepresentation
-        let bytes = unsafe [UInt8](UnsafeRawBufferPointer(start: decomposed, count: strlen(decomposed)))
-        names.add(bytes.span.bytes)
+        names.add(Array((UnicodeForms.fileSystemName(decoded) ?? decoded).utf8).span.bytes)
     }
 }
 

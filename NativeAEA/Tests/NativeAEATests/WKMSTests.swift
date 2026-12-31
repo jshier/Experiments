@@ -98,7 +98,7 @@ import Testing
 
         let prologue = try AEAArchive.prologue(at: FilePath(url.path))
         let request = try #require(try WKMS.request(in: prologue))
-        #expect(request.keyURL == URL(string: keyURL))
+        #expect(request.keyAddress == keyURL)
         #expect(request.encapsulatedKey == encapsulated)
         #expect(request.wrappedKey == wrapped)
         let key = try WKMS.key(request, privateKeyPEM: recipient.pemRepresentation)

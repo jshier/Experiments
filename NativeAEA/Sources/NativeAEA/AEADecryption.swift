@@ -2,7 +2,6 @@ import Bytes
 import BytesBase64
 import BytesCrypto
 public import Disk
-import Foundation
 
 /// What decrypts an encrypted archive (profiles 1–5): each kept where it's cleared when the last copy of the key goes. (Text it was
 /// made from, a `String`, can't be.)
@@ -32,7 +31,7 @@ public enum AEADecryptionKey: Sendable {
 
     /// The bytes of a key as `aea` spells one: `hex:…`, `base64:…`, or bare hex. The caller's to clear, if they're secret.
     static func keyBytes(text: String) throws(AEAError) -> [UInt8] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = AEAKeys.trimmed(text)
         if trimmed.hasPrefix("base64:") {
             guard let key = try? Base64.decodedBytes(String(trimmed.dropFirst(7))) else { throw .missingKey("a base64 key") }
             return key
@@ -42,12 +41,6 @@ public enum AEADecryptionKey: Sendable {
         // Digits only: `UInt8(_:radix:)`, used before, also took a sign ("+f").
         guard let bytes = try? [UInt8](hexadecimal: hex) else { throw .missingKey("a hex or base64 key") }
         return bytes
-    }
-
-    /// A recipient private key from a PEM file (SEC1 `EC PRIVATE KEY` or PKCS #8 `PRIVATE KEY`), as `aea
-    /// -recipient-priv` takes it, or a raw 32-byte scalar.
-    public static func recipientPrivateKey(contentsOf url: URL) throws(AEAError) -> AEADecryptionKey {
-        try recipientPrivateKey(contentsOf: FilePath(url.path(percentEncoded: false)))
     }
 
     /// A recipient private key from a PEM file (SEC1 `EC PRIVATE KEY` or PKCS #8 `PRIVATE KEY`), as `aea
@@ -74,7 +67,7 @@ public enum AEADecryptionKey: Sendable {
     /// Malformed text, or a scalar that isn't a P-256 private key, throws ``AEAError/missingKey(_:)`` here; a valid
     /// key that isn't the archive's recipient's fails opening the archive with ``AEAError/incorrectKey(_:)``.
     public static func recipientPrivateKey(text: String) throws(AEAError) -> AEADecryptionKey {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = AEAKeys.trimmed(text)
         if trimmed.hasPrefix("-----BEGIN ") {
             // BytesCrypto's PEM reader skips whitespace anywhere in a block's Base64 and takes a label up to the next
             // dashes, so line breaks turned into spaces, or dropped, read as the PEM's own.
@@ -96,6 +89,13 @@ public enum AEADecryptionKey: Sendable {
 extension AEAKeys {
     /// The most bytes a key file (a PEM or raw key) is read for.
     static let keyFileLimit = 64 << 10
+
+    /// `text` without the white space and line ends around it.
+    static func trimmed(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }), let last = scalars.lastIndex(where: { !$0.properties.isWhitespace }) else { return "" }
+        return String(scalars[first...last])
+    }
 }
 
 extension AEAKeys {

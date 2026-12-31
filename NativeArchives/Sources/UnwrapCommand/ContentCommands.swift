@@ -4,8 +4,13 @@ import Bytes
 import BytesBase64
 import BytesJSON
 import Disk
-import Foundation
+import FileBytes
 import NativeArchives
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // `cat` and `list` over NativeArchives' contents API (NativeArchives/ARCHITECTURE.md, "`cat`'s output and integrity"
 // and "Selection"): a catalog, a selection, and reads into a sink writing standard output.
@@ -72,11 +77,11 @@ extension Unwrap.Cat {
     /// The names in `file` (`-`: standard input), one per `separator`-ended line: as given, or a line `base64:…` a
     /// name's bytes (``Unwrap/List``'s `pathBase64`). Empty lines are skipped.
     static func names(from file: String, separator: UInt8) throws -> [ArchivePath] {
-        let data: Data
-        do {
-            data = file == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: URL(filePath: file))
+        var data: [UInt8] = []
+        do throws(FileError) {
+            if file == "-" { try FileIO.readAll(STDIN_FILENO, into: &data) } else { data = try FileIO.contents(of: Array(file.utf8)) }
         } catch {
-            throw ValidationError("Can't read --paths-from \(file): \(error.localizedDescription)")
+            throw ValidationError("Can't read --paths-from \(file): \(String(systemError: error.errorNumber))")
         }
         let prefix = Array("base64:".utf8)
         var names: [ArchivePath] = []
@@ -85,7 +90,7 @@ extension Unwrap.Cat {
             if separator == 0x0A, line.last == 0x0D { line = line.dropLast() }
             guard !line.isEmpty else { continue }
             if line.starts(with: prefix) {
-                guard let bytes = Data(base64Encoded: Data(line.dropFirst(prefix.count))) else {
+                guard let bytes = try? Base64.decodedBytes(Array(line.dropFirst(prefix.count)).span.bytes) else {
                     throw ValidationError("--paths-from \(file): a base64: line that isn't base64")
                 }
                 names.append(ArchivePath(bytes: bytes))

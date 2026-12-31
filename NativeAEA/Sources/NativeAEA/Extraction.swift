@@ -2,7 +2,6 @@ import Bytes
 public import BytesAsync
 import BytesCompressionAsync
 public import Disk
-import Foundation
 import Synchronization
 #if canImport(Darwin)
 import Darwin

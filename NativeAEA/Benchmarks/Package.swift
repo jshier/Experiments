@@ -20,6 +20,7 @@ let package = Package(
             name: "NativeAEABenchmarks",
             dependencies: [
                 .product(name: "NativeAEA", package: "NativeAEA"),
+                .product(name: "NativeAEAFoundation", package: "NativeAEA"),
                 // `ExtractionProgress`, for the progress benchmark.
                 .product(name: "Disk", package: "Disk"),
                 // The segment benchmarks' decoders: BytesCompression's, and Compression's as the reference.

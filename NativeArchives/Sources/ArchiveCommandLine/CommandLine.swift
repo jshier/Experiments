@@ -8,7 +8,6 @@ import BytesTerminal
 package import Disk
 import Dispatch
 import FileBytes
-import Foundation
 import Synchronization
 
 // What unwrap and nunzip share: unbuffered output, prompts that Ctrl-C ends cleanly, Ctrl-C cancelling the work

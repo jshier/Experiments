@@ -37,6 +37,8 @@ let package = Package(
             dependencies: [
                 // Byte reads, code page 1252.
                 .product(name: "Bytes", package: "Bytes"),
+                // Looking for a set's cabinets by name.
+                .product(name: "FileBytes", package: "Bytes"),
                 // The headers as `@BinaryRecord`s.
                 .product(name: "BytesMacros", package: "Bytes"),
                 // Folders decoded apart from the writers: `SolidStreamTable`, the pool, the budget.

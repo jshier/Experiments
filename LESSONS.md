@@ -5388,3 +5388,19 @@ drags and previews found after every test had passed:
   stripped" are two questions.
 - **A wait that checks "nothing changed since" must be started again by whatever changes it**, or the last change is
   the one nobody waits for.
+
+## Tools without Foundation (2026-12-30)
+
+Numbers: `Unwrap/RESULTS.md`; how it's kept so: `NativeArchives/ARCHITECTURE.md`, "The argument-parser branch".
+
+- **Measure what stays, not only what goes.** Core Foundation by itself costs a launch as much as Foundation (12 of 36 M instructions): with `import CoreFoundation` left in one library, removing every `import Foundation` saves 1 M.
+  Three programs of three lines (nothing, Core Foundation, Foundation) said so in a minute, before anything was changed.
+- **A library that's rarely needed is loaded by who needs it** (`dlopen`), in one place: that's where `dlsym` is right. The linker's `-delay_framework` measures nearly as well (28.8 M, against 24.2 without and 36), but it puts off the library's initializers, and nothing says that they've run by the first call.
+- **A trait that's on by default is on for everybody**: SwiftPM adds up what the whole graph asks for, and a dependency that never heard of the trait asks for the defaults.
+- **Removing `import Foundation` shows what else came with it**: `memcmp`, `PATH_MAX`, `mode_t`, `errno`. Import Darwin and Glibc where they're used.
+- **Replace a formatter by comparing it with the original over thousands of values**: Foundation writes 999 bytes as "1 kB", and has no unit above PB.
+- **Two versions of one thing: keep one whole, and run the other's tests on it.** They found what its own had missed: a command without the macro refused a group with it that has a plain `var`.
+- **A copy of a program under another name is another program to a firewall** (Little Snitch), and so is each new build: its connections hang until somebody allows them. Compare builds in folders of their own under the tool's own name, with commands that need no network. `swing`'s
+  tests of `fe80::1%lo0` failed that way while `ping6` answered: link-local isn't loopback to it.
+- **Open: `sevenZipCollisions` (d) fails here** (`docs/` where the test's model has `Docs/`), with and without this day's changes. `7zz` makes its archives, and brew's is 26.07, of the day before: probably
+  another order or another case of its folders, which wasn't looked into.

@@ -252,7 +252,7 @@ import Unwrap
             let archive = directory.appending(path: "Secret.zip")
             try ExternalTool.run("/usr/bin/zip", ["-q", "-P", "sesame", archive.path, "secret.txt"], in: source)
             try FileManager.default.removeItem(at: source)
-            let zip = try ZipArchive(url: archive)
+            let zip = try ZipArchive(path: FilePath(archive.path))
             let entry = try #require(zip.entries.first)
             let wrong = try #require((0..<100_000).lazy.map { "guess\($0)" }.first { zip.passwordMatches($0, for: entry) })
             let outcome = await LiveArchiveExpander(journal: nil).expand(archive, id: UUID(), credentials: ArchiveCredentials(values: [.password: wrong]))

@@ -1,8 +1,5 @@
 import Bytes
 import Disk
-#if canImport(Darwin)
-import CoreFoundation
-#endif
 
 /// How a stored string's bytes are read.
 struct StoredName: Sendable {
@@ -97,31 +94,12 @@ enum Names {
         return false
     }
 
-    /// `raw` in a code page Bytes has no table for (1250, 1251, 949, …), as UTF-8, by Core Foundation; `nil` where it can't
+    /// `raw` in a code page Bytes has no table for (1250, 1251, 949, …), as UTF-8, by the system; `nil` where it can't
     /// be, and on other platforms.
     private static func converted(_ raw: RawSpan, codePage: UInt32) -> [UInt8]? {
-        #if canImport(Darwin)
         // UTF-16 and UTF-32 aren't code pages of 8-bit strings: their zeros would end them.
         guard ![1200, 1201, 12000, 12001].contains(codePage) else { return nil }
-        let encoding = CFStringConvertWindowsCodepageToEncoding(codePage)
-        guard encoding != kCFStringEncodingInvalidId else { return nil }
-        // Unsafe: the span's bytes, copied by Core Foundation into the string. Safe: valid inside `withUnsafeBytes`.
-        let made: CFString? = raw.withUnsafeBytes { buffer in
-            unsafe CFStringCreateWithBytes(nil, buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count, encoding, false)
-        }
-        guard let string = made else { return nil }
-        let range = CFRange(location: 0, length: CFStringGetLength(string))
-        let target = CFStringBuiltInEncodings.UTF8.rawValue
-        var used: CFIndex = 0
-        // Unsafe: measuring into a local, no buffer. Safe: `nil` and 0 for it.
-        _ = unsafe CFStringGetBytes(string, range, target, 0, false, nil, 0, &used)
-        var result = [UInt8](repeating: 0, count: used)
-        // Unsafe: the bytes into `result`. Safe: `used` bytes of room, valid inside the closure.
-        _ = result.withUnsafeMutableBufferPointer { unsafe CFStringGetBytes(string, range, target, 0, false, $0.baseAddress, used, nil) }
-        return result
-        #else
-        return nil
-        #endif
+        return UnicodeForms.utf8(raw, windowsCodePage: codePage)
     }
 }
 

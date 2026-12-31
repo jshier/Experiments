@@ -2,7 +2,6 @@ public import BytesAsync
 import BytesCompression
 import BytesCompressionAsync
 public import Disk
-import Foundation
 
 /// An entry of the archive, for listing.
 public struct AAEntry: Sendable {

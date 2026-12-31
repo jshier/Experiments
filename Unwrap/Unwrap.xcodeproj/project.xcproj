@@ -308,6 +308,7 @@
         "LD_RUNPATH_SEARCH_PATHS": "@executable_path/../Frameworks",
         "MARKETING_VERSION": "1.5.0",
         "OTHER_CODE_SIGN_FLAGS": "$(inherited) -i $(PRODUCT_BUNDLE_IDENTIFIER) $(UNWRAP_REQUIREMENTS_FLAGS)",
+        "OTHER_LDFLAGS": "$(inherited) -Xlinker -dead_strip_dylibs",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.jonshier.Unwrap.cli",
         "PRODUCT_MODULE_NAME": "UnwrapTool",
         "PRODUCT_NAME": "unwrap",
