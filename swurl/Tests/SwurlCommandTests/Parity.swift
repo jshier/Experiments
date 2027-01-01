@@ -340,7 +340,7 @@ extension Parity {
     }
 
     private static func withoutProduct(_ text: String) -> String {
-        text.replacing("swurl/\(SwurlTool.version)", with: "curl/8.24.0").replacing("swurl", with: "curl")
+        text.replacing("swurl/\(SwurlVersion.version)", with: "curl/8.24.0").replacing("swurl", with: "curl")
     }
 
     private func messages(_ text: String) -> String {

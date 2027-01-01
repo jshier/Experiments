@@ -70,7 +70,7 @@ struct ParameterErrorTests {
         }
         for arguments in [["-v"], ["--version"], ["-uv"], ["-V", "-J", "-v"]] {
             let result = try Program.run(program, arguments)
-            #expect(result.exitCode == 0 && result.errors.isEmpty && result.output.hasPrefix("swerf \(SwerfTool.version) (iperf 3."))
+            #expect(result.exitCode == 0 && result.errors.isEmpty && result.output.hasPrefix("swerf \(SwerfVersion.version) (\(SwerfVersion.build)) iperf 3."))
         }
     }
 

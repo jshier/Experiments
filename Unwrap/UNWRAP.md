@@ -1,23 +1,26 @@
 # Inside Unwrap: an archive app and a command-line tool that share one fast engine
 
-Unwrap is a macOS app that replaces Archive Utility, and `unwrap` is a command-line tool inside it. Both open the same
-archives through one layer of Swift. This document explains how the pieces fit, why the app's windows stay smooth with
-an archive of 167,552 entries, how to write SwiftUI and TCA26 features that stay that way, and why the tool runs
-several times faster than the tools it replaces.
+An archive program has to decode quickly, create files as fast as the file system takes them, and keep its window
+moving while it does both. This document explains how Unwrap, a macOS app, and `unwrap`, the command-line tool inside
+it, do that with one shared engine, and what it costs to show an archive of 167,552 entries on screen.
 
-**What Unwrap is.** It expands ZIP, 7z, RAR, StuffIt, LHA, Microsoft cabinets, Apple Archive and Apple Encrypted
-Archive, Xcode's `.xip`, XAR, Debian and RPM packages, `ar`, tar, cpio, compressed files, and the classic Mac
-encodings, including sets split into parts. The app expands an archive beside itself, or opens an **inspector** that
-draws its contents as a map you can zoom into byte by byte. The tool does the same from a shell.
+**What Unwrap is.** It replaces Archive Utility, the program macOS opens archives with. It expands ZIP, 7z, RAR,
+StuffIt, Compact Pro, LHA, Microsoft cabinets, Apple Archive and Apple Encrypted Archive, Xcode's `.xip`, XAR,
+installer packages (to look inside and extract, never to install), Outlook's `winmail.dat`, Debian and RPM packages,
+`ar`, tar, cpio, compressed files, and the classic Mac encodings, including sets split into parts. The app expands an
+archive beside itself, or opens an **inspector** that draws its contents as a map you can zoom into. The tool does the
+same from a shell. This document describes version 1.6.0.
+<!-- src: ~/Code/Unwrap/README.md ("Opens nearly everything", "Performance" (Unwrap 1.6)); NativeArchives/Sources/UnwrapCommand/Unwrap.swift (`abstract`) -->
 
-**How to read it.** Sections 1 and 2 describe the architecture, section 3 the interface, and section 4 the tool; each
-term is in **bold** where it is defined and collected in the [Glossary](#glossary). [APFS.md](../Disk/APFS.md),
-[CONCURRENCY.md](../Bytes/CONCURRENCY.md), and [OPTIMIZATION.md](../Bytes/OPTIMIZATION.md) cover the layers underneath.
+**How to read it.** Each Apple term is in **bold** where it is defined and
+collected in the [Glossary](#glossary). Sections 1 and 2 describe the architecture, section 3 the interface, and
+section 4 the tool. [APFS.md](../Disk/APFS.md), [CONCURRENCY.md](../Bytes/CONCURRENCY.md), and
+[OPTIMIZATION.md](../Bytes/OPTIMIZATION.md) cover the layers underneath.
 
 **The machine.** Numbers are from an Apple M3 Ultra (24 performance and 8 efficiency cores, 256 GB), macOS 27.3 and
-27.3.1, release builds with Xcode 27.3 and Swift 6.4.4. A few rows are from macOS 27.2.1 on the same machine, and each
+27.3.1, release builds with Xcode 27.3 and Swift 6.4.4. A few are from macOS 27.2.1 on the same machine, and each
 says so.
-<!-- src: Unwrap/COMPARISONS.md "2026-12-22: 1.4.0, against 1.3.2 and every other tool" (M3 Ultra 24P+8E, 256 GB, macOS 27.3.1, Swift 6.4.4); Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" (macOS 27.2.1) -->
+<!-- src: Unwrap/COMPARISONS.md "2026-12-31: 1.6.0, against 1.5.0 and every other tool" (M3 Ultra 24P+8E, 256 GB, macOS 27.3.1, Swift 6.4.4); Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" (macOS 27.2.1) -->
 
 ## Contents
 
@@ -34,6 +37,7 @@ says so.
     writers](#25-the-pipeline-inside-a-format-chunks-a-walker-and-writers)
   - [2.6 The command: one library, two executables](#26-the-command-one-library-two-executables)
   - [2.7 The app: features, clients, and windows](#27-the-app-features-clients-and-windows)
+  - [2.8 Looking inside without expanding](#28-looking-inside-without-expanding)
 - [3. How the interface stays fast](#3-how-the-interface-stays-fast)
   - [3.1 What SwiftUI does, and what it costs](#31-what-swiftui-does-and-what-it-costs)
   - [3.2 The rule: the main actor draws, nothing else](#32-the-rule-the-main-actor-draws-nothing-else)
@@ -58,18 +62,21 @@ says so.
   - [4.6 Where the margins end](#46-where-the-margins-end)
 - [5. How it is built, tested, and released](#5-how-it-is-built-tested-and-released)
 - [Glossary](#glossary)
+- [Further reading](#further-reading)
 
 ## 1. What Unwrap is
 
 ### 1.1 One engine, two front ends
 
-Unwrap is two programs built from one library:
+Opening an archive is one job with two audiences: a person who double-clicks a file, and a script that types a
+command. Writing it twice would give two sets of bugs, so Unwrap is two programs built from one library:
 
-- **The app** (an Xcode project, with TCA26 for its state) opens archives from Finder, a drop, or the open panel. It
-  either expands them, as Archive Utility does, or opens an inspector window for the archive's contents.
-- **The tool** (`unwrap`) is the `UnwrapCommand` library of NativeArchives (the layer over every format) behind a
+- **The app** (a Mac application, made with Apple's Xcode and holding its state with TCA26, described in
+  [section 2.7](#27-the-app-features-clients-and-windows)) opens archives from **Finder** (the Mac's file browser), a
+  drag onto it, or the system's open dialog. It either expands them, as Archive Utility does, or opens an inspector window for the archive's contents.
+- **The tool** (`unwrap`), a program run by typing its name in a terminal, is the `UnwrapCommand` library of NativeArchives (the layer over every format) behind a
   five-line `main`, built twice: as a SwiftPM executable, and as the copy the app embeds at
-  `Contents/Helpers/unwrap`, which Settings can install into `/usr/local/bin`. The two are the same code, and they give
+  `Contents/Helpers/unwrap` (a Mac app is a folder, its **bundle**, that Finder shows as one icon), which Settings can install into `/usr/local/bin`. The two are the same code, and they give
   identical output, exit statuses, and trees.
 <!-- src: Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" ("One tool": identical stdout, stderr, exit status, trees); Unwrap/Unwrap/CommandLineTool.swift -->
 
@@ -82,10 +89,11 @@ cabinet) are opened by the tool, and the app does not claim `.exe` files.
 
 ### 1.2 What an expansion does, as Archive Utility does it
 
-Double-clicking an archive in Finder expands it next to itself, and the result has a particular shape that people
+People expect a replacement to behave like what it replaces. Double-clicking an archive in Finder expands it next to itself, and the result has a particular shape that people
 depend on: an archive with one top-level item expands to that item, and an archive with several expands into a folder
-named for the archive. Names, permissions, timestamps, and extended attributes arrive as the archive stored them, and
-the quarantine flag that Gatekeeper reads is set on what came from the internet. The work happens in a hidden staging
+named for the archive. Names, permissions, timestamps, and **extended attributes** (small named pieces of data attached to a file) arrive as the
+archive stored them, and what came from the internet keeps its **quarantine** mark, which **Gatekeeper** (macOS's check
+on downloaded programs) reads before it lets one run. The work happens in a hidden staging
 folder beside the archive, and the finished tree is moved into place at the end, so a failed or cancelled expansion
 leaves nothing behind but a folder that is removed in the background.
 
@@ -101,23 +109,31 @@ An expansion that crashes mid-way is handled too: the app keeps a journal of the
 
 ### 1.3 The headline
 
-Expanding the two forms of Xcode 27.3 RC, the `.xip` you download from Apple and its `.aea` encrypted-archive form
-(167,000 entries each), takes Unwrap 9.87 and 8.05 seconds, or 11.31 and 9.34 seconds by wall time around a whole
-launch. `unwrap` on the command line takes 10.99 and 8.55 seconds, and the tool Apple ships for `.xip` files,
-`xip --expand`, takes 49.6. Archive Utility takes 54 and 73 seconds against an earlier Unwrap's 11.5 and 9.4 to 9.8,
-all on macOS 27.2.1 and measured around the launch.
-<!-- src: Unwrap/RESULTS.md "2026-12-22: 1.4.0's app" (public README's tables: .xip 9.87 (open -W 11.31), .aea 8.05 (9.34), minimum of three) and "2026-12-13: 1.2.0 against 1.1.2" (Archive Utility 53.76-53.98 / 72.16-73.05 against 11.49-11.63 / 9.42-9.82; macOS 27.2.1); Unwrap/COMPARISONS.md 2026-12-22 (unwrap 10.990, 8.546; xip 49.638) -->
+Xcode, Apple's development environment, is a large public example: its release candidate comes as a `.xip` and as an
+Apple Encrypted Archive (`.aea`), each about 2 GB, holding about 167,500 items. The table says how long each way of
+expanding them takes, from the start of the program to its end.
+
+| Archive | Unwrap (app) | Archive Utility | `unwrap` | Apple's command-line tool |
+|---|---:|---:|---:|---:|
+| `.xip` (2.1 GB, 9.6 GB written) | 11.3 s | 53.8 s | 11.1 s | `xip --expand` 50.0 s |
+| `.aea` (2.2 GB, 10.4 GB written) | 9.9 s | 72.2 s | 8.8 s | `aa extract` 42.9 s |
+
+The app expands each in about a fifth to a seventh of Archive Utility's time, and `unwrap` is about 4.5 and 4.9 times
+as fast as Apple's tools. The app's figures include the second it waits before quitting; the expansion alone, as it
+logs it, takes 9.9 and 8.5 seconds. Archive Utility's were measured the same way on macOS 27.2.1.
+<!-- src: ~/Code/Unwrap/README.md "Xcode" (11.3 / 53.8 / 11.1 / xip 50.0; 9.9 / 72.2 / 8.8 / aa 42.9; logged 9.9 and 8.5; Archive Utility on macOS 27.2.1); Unwrap/RESULTS.md "2026-12-31: 1.6.0's app" (.xip 9.9 (11.3), .aea 8.5 (9.9)); Unwrap/COMPARISONS.md "2026-12-31" (11.140, 8.814; xip 50.049; aa 42.923) -->
 
 The rest of this document is about why. The short answer has three parts: decode on every core and write to the file
-system only as fast as it can take files (sections 2 and 4), keep everything that is not drawing away from the main
-actor (section 3), and spend as little as possible before the first byte is read (section 4.2).
+system only as fast as it can take files (sections 2 and 4), keep everything that is not drawing away from the **main
+actor**, Swift's name for the thread that draws the window (section 3), and spend as little as possible before the first byte is read (section 4.2).
 
 ## 2. Architecture
 
 ### 2.1 The layers
 
-Four layers sit between an archive's bytes and a window or a terminal. The lower layers know nothing of the ones above
-them.
+A program that knows about windows, file systems, and twenty archive formats in one place cannot be changed safely. Four
+layers sit between an archive's bytes and a window or a terminal, and the lower ones know nothing of the ones above.
+The table names what each knows.
 
 <!-- viz: unw-layers -->
 The layers, from the bottom (a text version of the figure):
@@ -125,12 +141,14 @@ The layers, from the bottom (a text version of the figure):
 | Layer | Packages | What it knows | What it never knows |
 |---|---|---|---|
 | Bytes | `Bytes`, `BytesCompression`, `BytesCrypto`, `BytesAsync` | cursors, SIMD scans, every codec and cipher, waiting primitives | any archive format |
-| Formats | `NativeZipArchive`, `Native7z`, `NativeRar`, `NativeStuffIt`, `NativeLha`, `NativeCab`, `NativeAEA`, `NativeMacEncodings` | one family of containers: headers, entries, methods, encryption | the others, or any window |
+| Formats | `NativeZipArchive`, `Native7z`, `NativeRar`, `NativeStuffIt`, `NativeLha`, `NativeCab`, `NativeTNEF`, `NativeAEA`, `NativeMacEncodings` | one family of containers: headers, entries, methods, encryption | the others, or any window |
 | Disk | `Disk` | writing a tree: contained paths, staging, writers, metadata, `decmpfs`, quarantine, progress counters | what format the entries came from |
 | NativeArchives | `Archive`, `ArchiveReading` adapters, `ArchiveExpansion`, `ExpansionAdmission`, `UnwrapCommand` | which format a path is, which files make its set, one set of options, results, and errors | how any decoder works |
 | Front ends | the app's TCA26 features and windows; the `unwrap` executable | what to show, when | any format |
 <!-- /viz -->
-<!-- src: PACKAGES.md "NativeArchives", "Disk", and format rows -->
+
+Each row depends only on the rows above it in the table, so a new archive format touches one row and an adapter.
+<!-- src: PACKAGES.md "NativeArchives", "Disk", and format rows; AGENTS.md "Repository" (NativeTNEF) -->
 
 ### 2.2 The formats and the shape they share
 
@@ -194,12 +212,14 @@ package enum Reader: Sendable {
     case compressedFile(CompressedFile)
     case stream(StreamArchive)          // tar, cpio, ar, or RPM, plain or compressed
     case macEncoded(MacEncodedFile)     // MacBinary, BinHex, uuencode, AppleSingle
-    case sevenZip(SevenZipArchive, password: String?)
+    case sevenZip(SevenZipArchive)
     case rar(RarArchive)
     case stuffIt(StuffItArchive, password: String?)
     case lha(LhaArchive)
     case cabinet(CabinetArchive)
+    case tnef(TNEFArchive)              // winmail.dat
     case xar(XARArchive)
+    case package(InstallerPackage, PartFailures)
     case debian(DebianPackage)
     case splitFile(SplitFile)           // numbered parts of a file in none of these formats
 }
@@ -208,6 +228,13 @@ package enum Reader: Sendable {
 
 A new format adds its `Reader` case, its arm in `Archive.reading`, an adapter (`ZipReading`, `RarReading`, and so
 on), its `ArchiveFormat`, and its `ArchiveError` case. The app and the tool need nothing.
+
+An installer package shows what the shape buys. A `.pkg` is an archive (XAR) whose members are themselves archives: each
+component's files and scripts. Its adapter is a **composite**, a list of parts, each a folder and the reader of what is
+in it. Each part is an extraction of its own into its folder, one part at a time on every core, so memory is one part's
+worth; a damaged part is reported and the others are still listed and extracted; and one progress count and one
+selection span them all.
+<!-- src: NativeArchives/ARCHITECTURE.md §1 ("An archive made of archives is a CompositeReading") -->
 
 The layer also owns what is common to them: **credentials** (a password or key asked for once, the request carrying what
 kind it is), `ExpansionProgress` (what a row of the progress window or a terminal shows, built from Disk's counters),
@@ -240,7 +267,7 @@ inside the kernel at once, applies metadata in passes, and compresses transparen
 [APFS.md](../Disk/APFS.md) is the document about that; two facts from it matter here. File creation on APFS peaks at the
 number of performance cores in one cluster (6 on this machine) with nothing else running, so Disk caps the writers that
 are inside the file system at about that width (5 lanes beside decoders, 6 for the passes after the walk) and lets the
-rest of its tasks do CPU work: decoding and compressing.
+rest of its tasks do CPU work: decoding and compressing. (**APFS** is the Mac's file system.)
 <!-- src: AGENTS.md "Ground rules" ("File systems": APFS creation and links peak at a cluster's performance cores (6 on the M3 Ultra) with nothing else running, 5 lanes beside decoders; keep CPU work outside the file-system limiter) -->
 
 Second, Disk reports progress as **polled counters**: an `ExtractionProgress` is a set of atomic integers (bytes
@@ -295,8 +322,8 @@ the decoders have not caught up.
 
 The pool is sized so a decoder can always get a buffer for the block the walker is waiting on. For Xcode's archives
 that is 32 decoders plus 8 extra, plus 24 held by writers, plus 1 for the walk: 65 buffers of 16 MiB, about 1.1 GB, most
-of the peak memory of 1.21 GB extracting the `.xip` and 1.37 GB extracting the `.aea`.
-<!-- src: NativeAEA/ARCHITECTURE.md "The buffer pool" (Count: decoders + extraBuffers + held + walk; 32 + 8 + 24 + 1 = 65 buffers of 16 MiB, about 1.1 GB; 1.21 GB extracting the xip, 1.37 GB the .aea) -->
+of the tool's own memory: 1,257 MiB extracting the `.xip` and 1,237 MiB extracting the `.aea`.
+<!-- src: NativeAEA/ARCHITECTURE.md "The buffer pool" (Count: decoders + extraBuffers + held + walk; 32 + 8 + 24 + 1 = 65 buffers of 16 MiB, about 1.1 GB); Unwrap/COMPARISONS.md "2026-12-31" (footprint 1257 MiB xip, 1237 MiB aea) -->
 
 A decoder takes a free buffer before it claims work. That ordering prevents a deadlock that is easy to write: if a
 decoder claims segment 40 and then waits for a buffer while the walker waits for segment 12, and decoders holding later
@@ -318,7 +345,7 @@ version without the advice was 8.5% slower than positioned reads; with it, the `
 
 #### After the walk: the passes
 
-When the walk ends, the source is stopped, Disk closes its write queue, waits for the writers, and runs its passes, each
+Some things can only be set once every file exists. When the walk ends, the source is stopped, Disk closes its write queue, waits for the writers, and runs its passes, each
 spread over the file-system lanes at a width of its own: hard links (`linkat`, only to files the plan wrote), special
 files, symbolic links, files whose extended attributes or ACLs were deferred, and last the directories, one depth at a
 time, deepest first. The order is the safety argument. A link can only be made once its target exists. Symbolic links
@@ -431,12 +458,39 @@ do. Several inspectors become tabs of one window through AppKit's window tabbing
 scene.
 <!-- src: Unwrap/DESIGN.md "Windows"; Unwrap/Unwrap/AppDelegate.swift, HostedWindow.swift -->
 
+Three Mac words from that paragraph recur below. **AppKit** is the Mac's older, object-based framework for windows,
+menus, and events, and an `NSWindow` is its window. **SwiftUI** is Apple's newer framework, in which you describe what
+the screen should show for the current state; a **scene** is its description of a window.
+
+### 2.8 Looking inside without expanding
+
+The reason to inspect an archive is usually to get one file out of it, or to look at one. Two things in the inspector do
+that without expanding the rest.
+
+- **Quick Look** is the Mac's preview panel, opened with the Space bar. In the inspector it shows the selected files,
+  at most 1,000, and each is extracted only when the panel comes to it. What was extracted is removed when the panel
+  closes. In some archives reaching one file means decoding everything before it, so when more than 500 MB would have
+  to be decoded, the app asks first.
+- **Dragging** files or folders from the inspector into Finder extracts only what you drag.
+<!-- src: Unwrap/DESIGN.md "Quick Look and dragging out"; ~/Scratch/unwrap-release.noindex/notes-1.6.0.md -->
+
+Both are rows in the same list of running expansions, with a destination other than beside the archive, so progress,
+cancelling, passwords, failures, and quitting work as they do for any expansion.
+<!-- src: Unwrap/DESIGN.md "Quick Look and dragging out" -->
+
+The inspector's toolbar can be customized: you add, remove, and move its items and choose icons, text, or both, and
+macOS saves the arrangement. It is an AppKit toolbar, because SwiftUI's forgets a customized arrangement when it sits
+beside a split view or a search field. A button you took out has no keyboard shortcut of its own, so every command is
+in the menu bar too, and the shortcuts belong to the menus.
+<!-- src: Unwrap/DESIGN.md "The toolbar" and "Every command is in the menu bar too"; Unwrap/Unwrap/Inspector/InspectorToolbar.swift, InspectorCommands.swift -->
+
 ## 3. How the interface stays fast
 
 The inspector draws a map of an archive while the archive is still being read, and lets you zoom from the whole of
 Xcode (167,552 entries) down to a single file. A map like that is easy to make slow: it has a hundred thousand things
 to place, a view that changes every frame while you drag, and a reader filling a tree behind it. The design goal is
-simple to state and hard to keep: **nothing on the main thread costs more than a frame's share**. At 120 Hz a frame is
+simple to state and hard to keep: **nothing on the main thread costs more than a frame's share**. A **frame** is one
+redraw of the screen, and the **main thread** is the one thread allowed to draw a window. At 120 Hz a frame is
 8.3 ms, and the design aims at under 5 ms of main-thread work in any frame.
 <!-- src: Unwrap/DESIGN.md "Principles" 5 ("Smooth at display rate. Nothing on the main thread costs more than a frame's share (8.3 ms at 120 Hz, aiming at under 5 ms)") -->
 
@@ -1262,6 +1316,7 @@ goes because its state did, so a window and its feature cannot outlive each othe
 
 ### 4.1 What it does
 
+A command-line tool is used by scripts as well as people, so what it prints and how it ends are part of it.
 `unwrap ARCHIVE…` expands each archive beside itself, as Archive Utility does. The other subcommands inspect and extract
 without the app: `extract -d DIR` writes into a chosen folder, `list [-l]` lists entries, `cat` writes entries to
 standard output (or runs `--exec CMD` once per entry with the entry on its standard input), `test` verifies every
@@ -1283,59 +1338,78 @@ reaches the whole group.
 ### 4.2 Launch cost
 
 For most archives, `unwrap` finishes before a person could notice, so how long it takes to *start* is a large share of
-its time. Listing a one-file ZIP takes about 7 ms, several times what a small C tool such as `unzip` takes, and most of
-it is spent before `main`.
-<!-- src: Unwrap/RESULTS.md "2026-12-22, after 1.4.0: `unwrap` on the argument-parser branch" (about 7 ms) and "2026-12-18…" (unwrap and unar 5.6 ms against unzip 1.6 on an earlier build) -->
+its time. Before a program's `main` function runs, macOS's dynamic linker, **dyld**, loads the libraries the program
+links and points each of the program's calls into them at the right address; each library may also run setup code of
+its own. Listing a one-file ZIP takes 4.89 ms. Small C tools such as `unzip` take 2 to 3 ms for their smallest
+archives, where `unwrap` takes about 5.
+<!-- src: Unwrap/RESULTS.md "2026-12-30: the tools without Foundation…" (4.89 ms, medians of 400 runs); Unwrap/COMPARISONS.md "2026-12-31" ("ours needs about 5 ms for the smallest, unzip, tnef, gtar and unrar 2 to 3") -->
 
-A process's launch is instructions the CPU runs before your code does, and `time -l` counts them:
+A launch can be counted in **instructions**, which vary far less between runs than time does, and `time -l` reports
+them. The biggest single choice is which of Apple's libraries a program links. **Foundation** is the framework most
+Swift programs use for dates, files, and text, and **Core Foundation** is the C layer under it. The figure shows what
+linking each costs a program that does nothing but print a letter, and what `unwrap` saves by loading neither.
 
 <!-- viz: unw-launch -->
-Instructions for a whole run, or up to `main` (a text version of the figure):
+Instructions for a whole run, the kernel's included (a text version of the figure):
 
 | Program | Instructions |
 |---|---:|
-| A C program | 10.8 M |
-| A Swift program that imports Foundation | 25.1 M |
-| `unwrap`, up to `main` | about 46 M |
-| `unwrap list` on a one-file ZIP | 60.1 M |
+| Prints a letter | 24.2 M |
+| The same, linked with Core Foundation | 36.0 M |
+| The same, linked with Foundation | 37.0 M |
+| `unwrap list` on a one-file ZIP, loading Foundation | 69.3 M |
+| `unwrap list` on a one-file ZIP, without it | 57.0 M |
 <!-- /viz -->
-<!-- src: Unwrap/RESULTS.md "2026-12-22, after 1.4.0…" (C 10.8 M, Swift with Foundation 25.1 M, unwrap about 46 M before main; list 60.1 M, SwiftPM release build) -->
+<!-- src: Unwrap/RESULTS.md "2026-12-30: the tools without Foundation…" (a program that prints a letter 24.2 M, Core Foundation 36.0, Foundation 37.0; list one.zip 69.3 with the merged parser and Foundation, 57.0 without; fewest of 15 launches, kernel's instructions included) -->
 
-Most of the difference between a C program and a Swift one with Foundation is loading: 734 libraries, whose
-initializers run whether or not you use them. The rest of `unwrap`'s is **dyld**, the dynamic linker, resolving every
-symbol the binary imports, about 1,500 of them at about 1 µs each. This is CPU work, not I/O. Measured with C programs
-importing exactly the binary's symbols from one library, each of libSystem's costs about 39 K instructions (dyld
-searches its roughly 40 re-exported sub-libraries in turn) and each of libswiftCore's about 10 K, while Foundation's
-and Concurrency's cost next to nothing.
-<!-- src: Unwrap/RESULTS.md "2026-12-21: what a launch of the tool costs" (1,531 imported symbols, about 1 µs each) and "2026-12-22, after 1.4.0" (734 libraries); LESSONS.md "Verifying split folders, and what a Swift tool's launch costs (2026-12-18)" -->
+So Core Foundation alone costs about what all of Foundation does, and leaving it out takes 12.3 M instructions, about a
+sixth, from a launch. In time, `unwrap list` went from 6.21 to 4.89 ms, and from 8.4 to 5.9 MB of peak memory, with 99
+libraries loaded instead of 734. One `import Foundation` anywhere in a library the tool links would bring it all back,
+so the tool does the few things it used Foundation for by other means: Core Foundation is loaded only when the first
+name that is not plain ASCII turns up, progress counts are printed in English, and a key that has to be fetched over the
+network is fetched by the system's `curl`.
+<!-- src: Unwrap/RESULTS.md "2026-12-30…" (6.21 -> 4.89 ms; 8.4 -> 5.9 MB; 99 libraries, not 734; the list of changes); NativeArchives/ARCHITECTURE.md "The argument-parser branch" ("Without Foundation") -->
 
-Linking the libSystem sub-libraries directly, so that each import names `libsystem_kernel` or `libsystem_c` and not the
-umbrella, removes most of that walk: 3.8 M instructions a launch, 7%. We do not do it. A symbol that Apple moves between
-sub-libraries in a later macOS would fail the launch, where the umbrella would have found it, and a shipped tool should
-not trade compatibility for 0.4 ms. Lazy binding is worse, adding 3 M, since most imports are data (descriptors,
-metadata) that bind at load either way.
-<!-- src: LESSONS.md "Verifying split folders…"; Unwrap/RESULTS.md "2026-12-18…" -->
+The rest is the linker's own work, and it is CPU work, not disk reads. In a measurement made while the tool still loaded
+Foundation, binding its 1,543 imported symbols (the names it takes from libraries) was a large share of the launch:
+libswiftCore's 1,024 took 11.7 M instructions and libSystem's 166 took 8.1 M. libSystem is the library that holds the C
+library and the system calls; it is an umbrella over many smaller ones, and dyld searches them in turn for each name.
+<!-- src: Unwrap/RESULTS.md "2026-12-22, night: what a launch costs, by stage" (1,543 imported symbols; libswiftCore's 1,024 are 11.7 M, libSystem's 166 are 8.1) -->
 
-Subcommands have a price of their own, about 0.5 ms a launch: more imports, and Swift builds argument-parser's generic
-types for six option groups. No linker or compiler setting changes it. Each new format adds imports too.
-<!-- src: Unwrap/RESULTS.md "2026-12-21…" ("Left: 5.5 M instructions, 0.5 ms a launch, the price of the subcommands") -->
+Linking those smaller libraries directly removes most of that search: 3.8 M instructions a launch, 7% when measured.
+We do not do it. A name that Apple moves between them in a later macOS would stop the program from starting, where the
+umbrella would still find it, and a shipped tool should not trade compatibility for 0.4 ms. Subcommands (`list`, `test`,
+and the others) have a price of their own, about 0.5 ms a launch in more imported names and more types for Swift to
+build at start.
+<!-- src: LESSONS.md "Verifying split folders, and what a Swift tool's launch costs (2026-12-18)"; Unwrap/RESULTS.md "2026-12-18…" and "2026-12-21…" ("Left: 5.5 M instructions, 0.5 ms a launch, the price of the subcommands") -->
 
 ### 4.3 Argument parsing
 
-`unwrap` parses its command line with swift-argument-parser, which gives it help, errors, completions, and a typed
-command, at a cost that is part of every run. That cost is in describing the command, not in reading the arguments:
-one argument costs 4.42 M instructions where eight cost 4.56 M, because each parse builds the argument set by
-reflecting over the command's properties. The stock library builds it twice (78% of a warm parse) and then makes two
-more parsers to check for a completion-script request (10%).
-<!-- src: Writeups/SwiftArgumentParser-Performance-2026-12-18.md ("What it costs", "Where a warm parse goes"; measured on argument-parser 1.8.2) -->
+Reading a command line sounds free, and in a program that runs for 5 ms it is not. `unwrap` uses Apple's
+swift-argument-parser, which gives it help, errors, shell completions, and a typed description of each command. The
+library learns what a command's options are by examining the command's type while the program runs (**reflection**),
+so the cost is in describing the command, not in reading what you typed.
 
-Two changes keep it down. The tool builds against a branch of the library that builds one argument set per parse, makes
-the completion parsers only when their flag is given, and converts property names to option names by bytes (proposed
-upstream as pull requests 1023 to 1025). And it parses a command line as the one command it names (`expand` when it
-names none), not from the root, which reflects over the whole command tree first. Whatever that parse refuses is parsed
-again from the root, so help, errors, the version, and completions are the library's own. The second saves about
-2.2 M instructions, and the first about 2 to 3 M of 62 to 64 M, a difference too small to see in wall time.
-<!-- src: NativeArchives/Package.swift (argument-parser branch `unwrap`); NativeArchives/ARCHITECTURE.md "The argument-parser branch"; NativeArchives/Sources/UnwrapCommand/Unwrap.swift (`parseCommand`); Unwrap/RESULTS.md "2026-12-21…" (-2.2 M) and "2026-12-22, after 1.4.0" (list 62.0 -> 60.1 M, --version 63.3 -> 60.1 M) -->
+The tool builds against a branch of the library that does less of that work. It describes a command once rather than
+twice, builds the completion-script parser only when asked for one, and, with an added **macro** (code that writes code
+while the program is compiled), generates the code that finds and sets each option instead of discovering it at run
+time. The tool also parses a line as the one command it names (`expand` when it names none) rather than examining the
+whole tree of commands first; anything that fails is parsed again from the top, so help and errors are the library's
+own.
+<!-- src: NativeArchives/ARCHITECTURE.md "The argument-parser branch" (one argument set per parse; completion parsers only with the flag; `@DirectParsing`); NativeArchives/Sources/UnwrapCommand/Unwrap.swift (`parseCommand`) -->
+
+The table shows what the macro alone saves, on the same sources built with and without it.
+
+| Command | Without | With `@DirectParsing` |
+|---|---:|---:|
+| `unwrap --version` | 60.2 M | 53.4 M |
+| `unwrap list X.zip` | 60.8 M | 55.3 M |
+| `unwrap extract --help` | 77.3 M | 55.6 M |
+| `unwrap --generate-completion-script zsh` | 138.0 M | 63.1 M |
+
+Help and completions gain most, because the old way built descriptions of every command for them. These counts were
+taken while the tool still loaded Foundation.
+<!-- src: Unwrap/RESULTS.md "2026-12-22, evening: unwrap and nunzip with argument-parser's @DirectParsing" (table; 25 launches, minimum) -->
 
 The command also splits its arguments itself, in one place: everything after the first `--` is bound as selectors before
 the parser sees the rest, because a selector may look like an option.
@@ -1343,12 +1417,15 @@ the parser sees the rest, because a selector may look like an option.
 
 ### 4.4 Parallel expansion, and several archives at once
 
-The command's speed on a single large archive comes from the layers below it. In a ZIP, each of Disk's writers decodes
+One core decodes one stream at a few hundred megabytes a second, and this machine has 32 of them, so speed comes from
+finding work that can run side by side. On a single large archive that happens in the layers below the command. In a ZIP, each of Disk's writers decodes
 its own files (by default one writer per performance core, and never more than the archive has files); a 7z folder is
 split into runs at LZMA2 block boundaries, and the runs decode in parallel; a RAR volume set is found by opening
 candidate volumes speculatively in batches (4 at a time, doubling up to the core count, stopping at the first volume
 that does not continue the set), so a cold set's headers are read concurrently; and AEA and `.xip` archives use the
-chunk pipeline in [section 2.5](#25-the-pipeline-inside-a-format-chunks-a-walker-and-writers).
+chunk pipeline in [section 2.5](#25-the-pipeline-inside-a-format-chunks-a-walker-and-writers). A large file that is one
+compressed stream, in a ZIP, `.gz`, `.tar.gz`, `.deb`, 7z, or XAR archive, is decoded on several cores too: a 2 GB file
+in a 7z archive takes 1.06 s, where one decoder takes 7.90 s.
 <!-- src: NativeZipArchive/Sources/NativeZip/ZipArchive+Extraction.swift (`writers`: "Default: one per performance core", "No more writers than the archive has files"; each writer decoding its own); LESSONS.md "Verifying split folders…" and Native7z/RESULTS.md (LZMA2 runs); NativeRar/Sources/NativeRar/Volumes.swift (batches of 4, doubling up to a core's worth, `DispatchQueue.concurrentPerform`); LESSONS.md "The app against its command-line tool…" (header walks on cold files are latency-bound; independent volumes walked concurrently, speculation bounded) -->
 
 The interesting problem arrives with more than one archive. A lone Xcode archive leaves about two thirds of the cores
@@ -1397,62 +1474,67 @@ them.
 
 ### 4.5 Against the other tools
 
-Each comparison runs every command on a fresh folder, with every tool reading an archive already in the page cache
-(`unwrap` expands a clone beside itself; the others extract into an empty folder). hyperfine times them in two passes
-with the commands in opposite orders, and a second run counts instructions, cycles, and peak memory with `time -l`. The
-numbers are mean seconds on a quiet machine, and the ratio is the other tool's time over `unwrap`'s.
-<!-- src: Unwrap/COMPARISONS.md "How it's run" and "2026-12-22: 1.4.0…" -->
+Speed claims mean little without the rules they were measured by. Each tool extracts the same archive into a new, empty
+folder (`unwrap` expands a copy beside itself), with the archive already in memory, and the times are mean wall-clock
+seconds for the whole process, half the runs taken in the opposite order. `unwrap` uses every core, and so do the
+rivals that can.
+<!-- src: ~/Code/Unwrap/README.md "Performance" (how measured); Unwrap/COMPARISONS.md "How it's run" -->
+
+The figure sets `unwrap` against each format's usual tool; look at the ratio, which is the other tool's time over
+`unwrap`'s.
 
 <!-- viz: unw-compare -->
-Mean seconds, `unwrap` against each format's usual tool (a text version of the figure):
+Mean seconds, `unwrap` 1.6.0 against each format's usual tool (a text version of the figure):
 
 | Archive | `unwrap` | Other tool | Ratio |
-|---|---:|---|---:|
-| SDK zip (19.4 MB, 91 MB written) | 0.176 | `ditto -x -k` 1.639; `unzip` 1.072 | 9.3x; 6.1x |
-| SDK 7z | 0.251 | `7zz` 0.775 | 3.1x |
-| SDK aar | 0.167 | `aa extract` 1.032 | 6.2x |
-| SDK tar.gz | 0.174 | `bsdtar` 1.641 | 9.4x |
-| SDK tar.bz2 | 0.176 | `bsdtar` 2.660 | 15.1x |
-| SDK XAR (gzip) | 0.193 | `xar` 1.437 | 7.4x |
-| SDK 7z (Zstandard) | 0.171 | `7zz-zstd` 0.572 | 3.3x |
-| big.7z (4.8 GB written) | 0.950 | `7zz` 1.274 | 1.3x |
-| big.7z, verified | 0.332 | `7zz t` 0.558 | 1.7x |
-| VTK RAR5, solid (1.78 GB) | 1.000 | `unrar` 1.288; `unar` 4.006 | 1.3x; 4.0x |
-| sg2 RAR5, 7 volumes (2.66 GB) | 0.455 | `unrar` 7.559; `unar` 12.120 | 16.6x; 26.6x |
-| howfar, RAR 2.9 (29,210 items) | 0.994 | `unrar` 6.079; `7zz` 5.471 | 6.1x; 5.5x |
-| S3, RAR 2.9 PPMd | 0.109 | `unrar` 2.292; `7zz` 1.841 | 21.1x; 17.0x |
-| code4bench, RAR 2.9 (6.86 GB written) | 2.725 | `unrar` 7.952; `7zz` 8.075 | 2.9x; 3.0x |
-| deb, linux-headers | 0.429 | `dpkg-deb` 1.438 | 3.4x |
-| rpm, git-core | 0.025 | `rpm2cpio` and `bsdcpio` 0.151 | 6.0x |
-| cabinet, 10,000 small files | 0.203 | `7zz` 0.699; `cabextract` 0.875 | 3.4x; 4.3x |
-| LHA, lh5 | 0.079 | `lha` 1.164 | 14.8x |
-| BirdFluWAVE.sitx | 0.312 | `unar` 1.047 | 3.4x |
-| Xcode 27.3 RC `.xip` (9.57 GB) | 10.99 | `xip --expand` 49.64 | 4.5x |
+|---|---:|---|---|
+| SDK zip (19.4 MB, 91 MB written) | 0.186 | `ditto -x -k` 1.690; `unzip` 1.091 | 9.1x; 5.9x |
+| SDK 7z | 0.245 | `7zz` 0.785 | 3.2x |
+| SDK aar | 0.186 | `aa extract` 1.053 | 5.7x |
+| SDK tar.gz | 0.202 | `bsdtar` 0.644; `gtar` 0.543 | 3.2x; 2.7x |
+| SDK tar.bz2 | 0.216 | `bsdtar` 1.620 | 7.5x |
+| SDK XAR (gzip) | 0.196 | `xar` 1.367 | 7.0x |
+| SDK 7z (Zstandard) | 0.195 | `7zz-zstd` 0.616 | 3.2x |
+| big.7z (4.8 GB written) | 0.766 | `7zz` 1.192 | 1.6x |
+| big.7z, verified | 0.316 | `7zz t` 0.557 | 1.8x |
+| one 2 GB file, `xz -9` | 2.303 | `7zz` 1.575; `xz` 2.685 | 0.7x; 1.2x |
+| VTK RAR5, solid (1.8 GB) | 0.936 | `unrar` 1.244; `unar` 3.767 | 1.3x; 4.0x |
+| sg2 RAR5, 7 volumes (2.66 GB) | 0.424 | `unrar` 7.505; `unar` 11.805 | 17.7x; 27.8x |
+| howfar, RAR 4 (29,210 items) | 1.132 | `unrar` 6.068; `7zz` 5.379 | 5.4x; 4.8x |
+| S3, RAR 4 PPMd | 0.110 | `unrar` 2.264; `7zz` 1.812 | 20.6x; 16.5x |
+| code4bench, RAR 4 (6.86 GB written) | 2.671 | `unrar` 7.791; `7zz` 7.701 | 2.9x; 2.9x |
+| deb, linux-headers | 0.465 | `dpkg-deb` 1.382 | 3.0x |
+| rpm, git-core | 0.023 | `rpm2cpio` and `bsdcpio` 0.156 | 6.8x |
+| cabinet, 10,000 small files | 0.211 | `7zz` 0.716; `cabextract` 0.966 | 3.4x; 4.6x |
+| LHA, lh5 | 0.075 | `lha` 1.135 | 15.1x |
+| BirdFluWAVE.sitx | 0.303 | `unar` 1.032 | 3.4x |
+| Xcode 27.3 RC `.xip` (9.6 GB written) | 11.14 | `xip --expand` 50.05 | 4.5x |
+| Xcode 27.3 RC `.aea` (10.4 GB written) | 8.81 | `aa extract` 42.92; `xaea` 7.26 | 4.9x; 0.8x |
 <!-- /viz -->
-<!-- src: Unwrap/COMPARISONS.md "2026-12-22: 1.4.0, against 1.3.2 and every other tool" ("1.4.0 against every other tool"; all sets 10 runs, rar4 5, xcode 3) -->
+<!-- src: Unwrap/COMPARISONS.md "2026-12-31: 1.6.0, against 1.5.0 and every other tool" (table "1.6.0 against the other tools"; ratios are the other's time over unwrap's) -->
 
-The margins hold for the newer formats on one thread too: with one decoder and one writer, `unwrap` is still first
-against every single-threaded tool in every comparison but the small cabinet below.
-<!-- src: Unwrap/COMPARISONS.md 2026-12-22 ("On one thread it's first against every tool on one thread, but for that row") -->
-
-The one row we lose is a 3 MB cabinet, where `bsdtar` takes 14 ms to `unwrap`'s 18. That is start-up: `unwrap` spends
-about 21 M cycles before it opens anything, most of them in Foundation and argument-parser.
-<!-- src: Unwrap/COMPARISONS.md 2026-12-22 -->
+`unwrap` is ahead in most rows, by much where a format's usual tool uses one core and by little where a single stream
+decides. With one decoder and one writer it still leads the single-threaded tools on the large rows: the SDK ZIP takes
+0.480 s against `bsdtar`'s 0.774, and `howfar.rar` 3.61 s against `7zz`'s 5.38.
+<!-- src: Unwrap/COMPARISONS.md "2026-12-31" (SDK zip one decoder 0.480, bsdtar 0.774; howfar one decoder 3.611, 7zz 5.379) -->
 
 ### 4.6 Where the margins end
 
-Not every row is a big win, and the thin ones say what the limits are.
+Not every row is a win, and the rows that are not say what the limits are.
 
-- **VTK (RAR5, one solid 1.78 GB stream) is 1.3 times `unrar`.** One thread decodes a single solid stream, with writes
-  overlapped on the file-system lanes. In a profile the RAR5 decode loop is 59% of the busy time, the bit refill 9%,
-  and unaligned loads and stores 13%. A single solid stream cannot be split, so a faster decoder is the only lever.
-- **big.7z (LZMA2, one 4.8 GB file) is 1.3 times `7zz`.** 95% of samples are in the LZMA range decoder, and the wall
-  time is flat from 12 to 32 decoders, so decoding stops being the limit at about 12.
-- **A parallel path for one operation does not cover its sibling.** Verifying big.7z on one thread takes 7.48 s, 13
-  times `7zz t`. It takes 0.33 s when verification splits a folder the way extraction does and combines each entry's
-  CRC from its runs' pieces (CRC-32's combine operation). When a mode becomes parallel, list the other modes that read
-  the same data and time each against the reference tool.
-<!-- src: Unwrap/RESULTS.md "2026-12-18: the `.xip` fixed, howfar cleared, and what the margins are made of"; LESSONS.md "Verifying split folders…"; Unwrap/COMPARISONS.md 2026-12-22 (verify 0.332) -->
+- **Tiny archives.** For an archive of a few kilobytes, starting the program is nearly all of the time: `unwrap` needs
+  about 5 ms, and small C tools such as `unzip` and `tnef` 2 to 3 ms.
+- **A 2 GB file packed by `xz -9`: `7zz` is faster**, 1.58 s against 2.30. Each of the file's blocks needs a large
+  window of memory to decode, and `unwrap` allows itself 2 GiB for them (1,958 MiB used, against `7zz`'s 2,635).
+- **Xcode's `.aea`: `xaea` is faster**, 7.26 s against 8.81. It takes 4.9 GB of memory against 1.2, may compress what it
+  writes more lightly, and sets no dates.
+- **One solid RAR5 stream** (VTK, 1.8 GB) is 1.3 times as fast as `unrar` and no more. A solid stream compresses each file
+  against the ones before it, so one thread must decode it in order, and only a faster decoder helps.
+- **A parallel path for one operation does not cover its sibling.** Verifying big.7z with one decoder takes 7.52 s, as
+  `7zz t` on one thread does (7.74). It takes 0.32 s when verification splits the data the way extraction does and
+  combines each file's checksum from its pieces. When one mode becomes parallel, time every other mode that reads the
+  same data against the reference tool.
+<!-- src: Unwrap/COMPARISONS.md "2026-12-31" ("Where it's behind" and the notes after it; big.7z verify 0.316, one decoder 7.516, 7zz one thread 7.741; VTK 0.936 against 1.244); LESSONS.md "Verifying split folders…" -->
 
 **The order of claims matters.** In Xcode's `.xip`, the hard-link pass makes 32,169 links. Workers that claim
 consecutive items work on neighbors in one directory and contend on it, and the pass takes 6.2 s. Spreading the claims
@@ -1464,14 +1546,14 @@ the wall time shows it. [APFS.md](../Disk/APFS.md) covers the file-system side.
 ## 5. How it is built, tested, and released
 
 Building, testing, and releasing the app are each one command, so they run the same way every time. The pieces
-underneath are public tools: `xcodebuild build` and `test`, `xcodebuild archive` with `-exportArchive` for Developer ID
-signing, `xcrun notarytool` and `xcrun stapler` for notarization, and `hyperfine` for timing. Measure a Release build;
+underneath are public tools: `xcodebuild build` and `test`, `xcodebuild archive` with `-exportArchive` for **Developer
+ID** signing (the certificate Apple issues to developers who ship outside its App Store), `xcrun notarytool` and `xcrun stapler` for notarization, and `hyperfine` for timing. Measure a Release build;
 a Debug build's costs are different ones.
 
-**Three test sets.** Unit tests on scripted clients run in Debug (77 tests). Real-archive tests sweep a set of
-generated and downloaded archives through the live expander and inspector in Release (52 tests). UI tests drive the
-Release app through XCUIAutomation and take over the screen.
-<!-- src: Unwrap/RESULTS.md "2026-12-22: 1.4.0's app" (77 unit tests, 52 on real archives); LESSONS.md "Unwrap's three test sets (2026-12-19)" -->
+**Three test sets.** Unit tests on scripted clients run in Debug (144 tests). Real-archive tests sweep a set of
+generated and downloaded archives through the live expander and inspector in Release (39 tests). UI tests drive the
+Release app through XCUIAutomation and take over the screen (15 tests).
+<!-- src: Unwrap/RESULTS.md "2026-12-31: 1.6.0's app" (144 unit tests, 39 on real archives, 15 UI tests); LESSONS.md "Unwrap's three test sets (2026-12-19)" -->
 
 **Probes inside the app.** Launch arguments turn the app into its own test rig: `-FrameProbe YES` for a square that
 changes every refresh, `-MapZoomProbe YES` for the scripted zoom, and `-MapPanProbe YES` for a pan that UI tests drive
@@ -1485,7 +1567,7 @@ message is fatal to the runner. Xcode's parallel testing launches several runner
 off. They also catch what no other test does, such as an outline row with no VoiceOver label.
 <!-- src: LESSONS.md "Unwrap's three test sets (2026-12-19)" -->
 
-**Release.** Notarization is Apple's check of a signed build: you upload the exported app, wait for the verdict, and
+**Release.** **Notarization** is Apple's check of a signed build: you upload the exported app, wait for the verdict, and
 staple the ticket to the app. The ticket covers every signed binary in the submission by code hash, so the embedded
 `unwrap` copied out on its own passes the check and runs quarantined from Terminal, and shipping the tool needs no
 second submission (a bare Mach-O cannot be stapled anyway). The tool's download is therefore the notarized app's own
@@ -1508,6 +1590,28 @@ primitives in [CONCURRENCY.md's glossary](../Bytes/CONCURRENCY.md#glossary), and
 
 - **archive source**: what is opened, a file or the numbered parts it is one of, joined.
 - **aggregate**: a rectangle on the map standing for a run of items too small to draw, labeled with a count.
+- **APFS**: the Mac's file system.
+- **AppKit**: the Mac's object-based framework for windows, menus, toolbars, and events; `NSWindow` is its window.
+- **bundle**: the folder a Mac app is, which Finder shows as one icon.
+- **composite**: a reader for an archive made of archives, such as an installer package: parts, each with its own reader.
+- **Core Foundation**: the C layer under Foundation.
+- **Developer ID**: the certificate Apple issues to developers who ship apps outside its App Store.
+- **extended attributes**: small named pieces of data attached to a file.
+- **Finder**: the Mac's file browser.
+- **Foundation**: Apple's framework for dates, files, text, and other basics.
+- **frame**: one redraw of the screen; at 120 Hz there is one every 8.3 ms.
+- **Gatekeeper**: macOS's check on downloaded programs before they run.
+- **instructions**: how many machine instructions a run executes, a steadier measure than time.
+- **macro**: Swift code that writes other code while a program is compiled.
+- **main thread**: the one thread allowed to draw a window.
+- **notarization**: Apple's check of a signed build, whose ticket is attached to the app.
+- **quarantine**: a mark on a file that came from the internet.
+- **Quick Look**: the Mac's preview panel, opened with the Space bar.
+- **reflection**: a program examining its own types while it runs.
+- **scene**: SwiftUI's description of a window.
+- **SwiftUI**: Apple's framework in which views describe what the screen shows for the current state.
+- **TCA26**: the second version of the Composable Architecture, a library that organizes an app's state and effects.
+- **view**: a value that describes part of the screen.
 - **writer**: a task that compresses and writes one file at a time, entering the file system through a limit.
 - **walker**: the calling task, which parses decoded chunks in order into entries for a sink.
 - **transform**: the scale and origin from which the map is seen; panning and zooming change it, and the last snapshot
@@ -1535,3 +1639,13 @@ primitives in [CONCURRENCY.md's glossary](../Bytes/CONCURRENCY.md#glossary), and
 - **event**: in TCA26, a value a child feature posts for an ancestor to handle.
 - **chunk source**: the part of a format's pipeline that decodes an archive into large buffers with many decoder tasks,
   delivered in stream order.
+
+## Further reading
+
+- [Apple: SwiftUI](https://developer.apple.com/documentation/swiftui), [AppKit](https://developer.apple.com/documentation/appkit), and [Observation](https://developer.apple.com/documentation/observation).
+- [Apple: Quick Look UI](https://developer.apple.com/documentation/quicklookui), for `QLPreviewPanel`.
+- [Apple: Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
+- [The Composable Architecture](https://github.com/pointfreeco/swift-composable-architecture), TCA's repository.
+- [swift-argument-parser](https://github.com/apple/swift-argument-parser), the command-line library.
+- [APFS.md](../Disk/APFS.md) on the file system, [CONCURRENCY.md](../Bytes/CONCURRENCY.md) on tasks and waiting.
+- [Unwrap's releases](https://github.com/jshier/Unwrap).

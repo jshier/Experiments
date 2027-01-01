@@ -74,7 +74,7 @@ struct ParityTests {
     /// swing's own: ping refuses both.
     @Test func `help and version`() throws {
         let program = try #require(Self.swing)
-        for (arguments, output) in [(["--version"], "swing \(SwingTool.version)\n"), (["-q", "h", "--version", "-Z"], "swing \(SwingTool.version)\n"), (["--help"], "Usage: swing [options] host\n")] {
+        for (arguments, output) in [(["--version"], "swing \(SwingVersion.version) (\(SwingVersion.build))\n"), (["-q", "h", "--version", "-Z"], "swing \(SwingVersion.version) (\(SwingVersion.build))\n"), (["--help"], "Usage: swing [options] host\n")] {
             let result = try Program.run(program, arguments)
             #expect(result.exitCode == 0 && result.errors.isEmpty && result.output.hasPrefix(output))
         }

@@ -74,6 +74,11 @@ description = "Compare the release program with curl on real servers, by every p
 depends = ["build"]
 run = "./internet"
 
+[tasks.version]
+description = "Print the version and build number, or change them (--bump PART, --set X.Y.Z, --build N)"
+quiet = true
+run = "../Tools/release-cli swurl version"
+
 [tasks.release]
 description = "Release it: `mise run release build`, then `notarize`, then `publish` (each but `build` with --dry-run too; Tools/release-cli --help)"
 run = "../Tools/release-cli swurl"

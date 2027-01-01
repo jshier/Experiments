@@ -67,7 +67,7 @@ import Testing
 
     @Test func versionAndCompletions() throws {
         let program = try #require(ParityPrograms.swurl), version = try Program.run(program, ["--version"])
-        #expect(version.exitCode == 0 && version.output.hasPrefix("swurl \(SwurlTool.version) ("))
+        #expect(version.exitCode == 0 && version.output.hasPrefix("swurl \(SwurlVersion.version) (\(SwurlVersion.build)) "))
         #expect(try Program.run(program, ["-V"]).output == version.output)
         for (shell, start) in [("bash", "#!/bin/bash"), ("zsh", "#compdef swurl"), ("fish", "function __swurl")] {
             let script = try Program.run(program, ["--generate-completion-script", shell])

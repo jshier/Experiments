@@ -6,9 +6,6 @@ import SwurlCore
 
 /// The program: a command line in, an exit code out.
 public enum SwurlTool {
-    /// The release's (`Tools/release-cli` asks the program for it).
-    package static let version = "1.0.0"
-
     /// The options as the parser describes them, in JSON: what `Arguments`' tables are checked against.
     package static var optionsDescription: String { Swurl._dumpHelp() }
 
@@ -27,7 +24,7 @@ public enum SwurlTool {
         let options = operations[0]
         if options.showsVersion {
             writeAll(STDOUT_FILENO, [UInt8]("""
-            swurl \(version) (\(architecture)-apple-macos) HTTPBytes
+            swurl \(SwurlVersion.version) (\(SwurlVersion.build)) \(architecture)-apple-macos HTTPBytes
             Protocols: http https
             Features: alt-svc brotli HSTS HTTP2 HTTP3 HTTPS-proxy IPv6 Largefile libz SSL UnixSockets zstd
 

@@ -5,9 +5,6 @@ internal import SwingCore
 
 /// The program: a command line in, an exit code out.
 package enum SwingTool {
-    /// The release's (`Tools/release-cli` asks the program for it).
-    package static let version = "1.0.0"
-
     /// Runs the command line and ends the process.
     package static func main() -> Never {
         // Unsafe: C's text. Safe: it ends in a zero, and is copied.
@@ -23,7 +20,7 @@ package enum SwingTool {
                 put(Help.text(program), STDOUT_FILENO)
                 exit(EX_OK)
             case .version:
-                put("swing \(version)\n", STDOUT_FILENO)
+                put("swing \(SwingVersion.version) (\(SwingVersion.build))\n", STDOUT_FILENO)
                 exit(EX_OK)
             case let .failure(failure): throw failure
             case let .unreadable(message):

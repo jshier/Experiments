@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tools/release-cli on a made-up package and tap, with a `mise` and a `brew` that do nothing, and so without sending or
-# signing anything: `build` makes the stripped program, its dSYM, and a zip; `cask` fills in the version, the SHA-256, and
+# signing anything: `version` prints and changes the package's version; `build` makes the stripped program, its dSYM, and a zip; `cask` fills in the version, the SHA-256, and
 # the addresses; dry runs change nothing; and what mustn't be released is refused: a program with a path of this machine in
 # it, one for another macOS than the cask says, a cask that links what the zip doesn't have, an unsigned zip.
 set -u
@@ -9,7 +9,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/check-release-cli.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 check() { if [[ "$2" == "$3" ]]; then echo "ok: $1"; else echo "FAIL: $1: got '$2', want '$3'"; cat "$work/log"; exit 1; fi; }
 
-mkdir -p "$work/repo/Tools/lib" "$work/repo/swing/.build/release" "$work/bin" "$work/tap/Casks" "$work/brew/Library/Homebrew"
+mkdir -p "$work/repo/Tools/lib" "$work/repo/swing/.build/release" "$work/repo/swing/Sources/SwingCommand" "$work/bin" "$work/tap/Casks" "$work/brew/Library/Homebrew"
 cp "$tools/release-cli" "$work/repo/Tools/"
 cp "$tools/lib/common.sh" "$work/repo/Tools/lib/"
 printf '#!/bin/bash\n' > "$work/bin/mise"
@@ -32,9 +32,26 @@ EOF
 cp "$work/tap/Casks/swing.rb" "$work/swing.rb"
 export PATH="$work/bin:$PATH"
 run() { "$work/repo/Tools/release-cli" swing "$@" --output "$work/out" --tap "$work/tap" > "$work/log" 2>&1; }
-# compile MINIMUM_MACOS TEXT: the package's program, which has TEXT in it.
+cat > "$work/repo/swing/Sources/SwingCommand/Version.swift" << 'EOF'
+package enum SwingVersion {
+    package static let version = "1.2.3"
+    package static let build = "4"
+}
+EOF
+version() { "$work/repo/Tools/release-cli" swing version "$@" 2> "$work/log"; }
+check "version" "$(version)" "1.2.3 (4)"
+version --bump minor > /dev/null
+check "a minor one more" "$(version)" "1.3.0 (5)"
+version --set 2.0.0 > /dev/null
+check "a version given" "$(version)" "2.0.0 (6)"
+version --set 2.0 > /dev/null
+check "one that isn't one" "$?/$(version)" "2/2.0.0 (6)"
+version --bump major --build 9 > /dev/null
+check "both ways at once" "$?/$(version)" "2/2.0.0 (6)"
+version --set 1.2.3 --build 4 > /dev/null
+# compile MINIMUM_MACOS TEXT [VERSION]: the package's program, which has TEXT in it.
 compile() {
-    printf '#include <stdio.h>\nconst char *volatile text = "%s";\nint main(void) { puts("swing 1.2.3"); return text == 0; }\n' "$2" > "$work/swing.c"
+    printf '#include <stdio.h>\nconst char *volatile text = "%s";\nint main(void) { puts("swing %s"); return text == 0; }\n' "$2" "${3:-1.2.3 (4)}" > "$work/swing.c"
     xcrun clang -g -arch arm64 -mmacosx-version-min="$1" -o "$work/repo/swing/.build/release/swing" "$work/swing.c" 2> "$work/log"
 }
 
@@ -65,6 +82,9 @@ rm "$work/out/swing-1.2.3/swing-1.2.3.zip"
 compile 27.0 /Users/somebody/Code
 run build
 check "a path of this machine" "$?/$(grep -c '/Users/somebody/Code' "$work/log")" 1/1
+compile 27.0 plain "1.2.3 (3)"
+run build
+check "a program that says another version" "$?/$(grep -c 'Version.swift 1.2.3 (4)' "$work/log")" 1/1
 compile 26.0 plain
 run build
 check "another macOS than the cask's" "$?/$(grep -c 'needs macOS 26.0' "$work/log")" 1/1

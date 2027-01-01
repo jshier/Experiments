@@ -2,15 +2,19 @@
 # release-cli — build, sign, notarize, and publish one of the command-line tools (swurl, swing, swerf) as a GitHub
 # release and a Homebrew cask. Each tool's mise.toml calls it: `mise run release COMMAND …`.
 #
-# usage: Tools/release-cli TOOL build [--jobs N]
+# usage: Tools/release-cli TOOL version [--bump build|patch|minor|major | [--set MAJOR.MINOR.PATCH] [--build N]]
+#        Tools/release-cli TOOL build [--jobs N]
 #        Tools/release-cli TOOL notarize [--identity NAME] [--profile NAME] [--dry-run]
 #        Tools/release-cli TOOL cask [--dry-run]
 #        Tools/release-cli TOOL publish [--notes FILE] [--dry-run]
-#   every command: [--output DIR] (default ~/Scratch/cli-release.noindex) [--tap DIR] (default ~/Code/homebrew-tap)
+#   every command but version: [--output DIR] (default ~/Scratch/cli-release.noindex) [--tap DIR] (default ~/Code/homebrew-tap)
 #
+# version   Prints the version and build number, or changes them, as Unwrap's `mise run version` does: --bump raises the
+#           build number, and for patch, minor, or major that part of the version; --set takes a version, and the build
+#           number goes up by one unless --build gives one. They're literals in the package's Version.swift.
 # build     The package's own `mise run build`, then in DIR/TOOL-VERSION: the stripped program, its dSYM, its completions
-#           if it has any, and TOOL-VERSION-unsigned.zip, to look at. VERSION is what the program says it is. Fails if
-#           the program has a path of this machine in it, needs a library that isn't macOS's, or needs another macOS
+#           if it has any, and TOOL-VERSION-unsigned.zip, to look at. Fails if the program says another version than
+#           Version.swift, has a path of this machine in it, needs a library that isn't macOS's, or needs another macOS
 #           than the cask says. (The folder can be copied to another Mac, for the rest to be done there: the newest version
 #           in DIR is what the other commands take.)
 # notarize  Signs the program (Developer ID, Hardened Runtime, a secure timestamp) and makes TOOL-VERSION.zip, the file to
@@ -25,7 +29,8 @@
 #
 # notarize needs a "Developer ID Application" certificate with its key in the keychain. (Unwrap's releases don't: Xcode
 # signs exported apps with one that Apple keeps, which `codesign` can't use.) Make one in Xcode, Settings, Accounts,
-# Manage Certificates, +. The notarytool profile is Unwrap's: --profile, else $UNWRAP_NOTARY_PROFILE, else "unwrap".
+# Manage Certificates, + (only the team's Account Holder can). The notarytool profile is Unwrap's: --profile, else
+# $UNWRAP_NOTARY_PROFILE, else "unwrap", else "nunarchiver", which was saved before the app's rename.
 source "$(dirname "$0")/lib/common.sh" || exit 2
 
 # Where a tool's releases go, for everything here and for the cask's url and homepage.
@@ -38,22 +43,25 @@ TAP_BRANCH=main
 tool="$1" command="$2"
 shift 2
 case "$tool" in swurl | swing | swerf) ;; *) die "no tool named $tool (swurl, swing, or swerf)" ;; esac
-case "$command" in build | notarize | cask | publish) ;; *) die "no command named $command (build, notarize, cask, or publish)" ;; esac
+case "$command" in version | build | notarize | cask | publish) ;; *) die "no command named $command (version, build, notarize, cask, or publish)" ;; esac
 
 out="$HOME/Scratch/cli-release.noindex" tap="$HOME/Code/homebrew-tap" jobs='' identity='' notes=''
-profile="${UNWRAP_NOTARY_PROFILE:-unwrap}" dry_run=false
+profile="${UNWRAP_NOTARY_PROFILE:-}" dry_run=false bump='' new_version='' new_build=''
 # mise runs tasks in the package: a relative path is the caller's.
 from_caller() { case "$1" in /*) echo "$1" ;; *) echo "${MISE_ORIGINAL_CWD:-$PWD}/$1" ;; esac; }
 only_for() { [[ "$command" == "$1" ]] || die "$2 is for $1"; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --bump) need_value "$@"; only_for version "$1"; bump="$2"; shift ;;
+        --set) need_value "$@"; only_for version "$1"; new_version="$2"; shift ;;
+        --build) need_value "$@"; only_for version "$1"; new_build="$2"; shift ;;
         --output) need_value "$@"; out="$(from_caller "$2")"; shift ;;
         --tap) need_value "$@"; tap="$(from_caller "$2")"; shift ;;
         --jobs) need_value "$@"; only_for build "$1"; need_number "$1" "$2"; jobs="$2"; shift ;;
         --identity) need_value "$@"; only_for notarize "$1"; identity="$2"; shift ;;
         --profile) need_value "$@"; only_for notarize "$1"; profile="$2"; shift ;;
         --notes) need_value "$@"; only_for publish "$1"; notes="$(from_caller "$2")"; shift ;;
-        --dry-run) [[ "$command" != build ]] || die "build sends nothing: it has no --dry-run"; dry_run=true ;;
+        --dry-run) [[ "$command" != build && "$command" != version ]] || die "$command sends nothing: it has no --dry-run"; dry_run=true ;;
         -h | --help) usage ;;
         *) die "unknown argument $1" ;;
     esac
@@ -62,7 +70,19 @@ done
 package="$EXPERIMENTS_DIR/$tool" cask="$tap/Casks/$tool.rb"
 scratch_dir
 
-# The version a program says it is: the second word of `--version` ("swurl 1.0.0 (…").
+# The package's version and build number, tab-separated: the literals of its Version.swift.
+version_file() { echo "$package/Sources/$(perl -e 'print ucfirst shift' "$tool")Command/Version.swift"; }
+source_version() {
+    local file
+    file="$(version_file)"
+    [[ -f "$file" ]] || die "no $file"
+    perl -ne '
+        $v = $1 if /^\s*package static let version = "(\d+\.\d+\.\d+)"\s*$/;
+        $b = $1 if /^\s*package static let build = "([1-9]\d*)"\s*$/;
+        END { defined $v && defined $b or exit 1; print "$v\t$b\n" }' "$file" || fail "$file doesn't have a version and a build number"
+}
+
+# The version a program says it is: the second word of `--version` ("swurl 1.0.0 (1) …").
 version_of() {
     local version
     # (All of it is read: a pipe closed early would be a failure here.)
@@ -121,14 +141,69 @@ is_notarized() {
         codesign --verify --strict --check-notarization -R='notarized' "$1" 2> /dev/null
 }
 
+# Whether Apple accepted this very program before, by the log of its submission (a ticket is for a code directory's hash,
+# so nothing has to be signed or sent again).
+was_accepted() {
+    local hash
+    hash="$(codesign -dvvv "$1/$tool" 2>&1 | sed -n 's/^CDHash=//p')"
+    [[ -n "$hash" && -f "$1/notary-log.json" ]] &&
+        jq -e --arg hash "$hash" '.status == "Accepted" and any(.ticketContents[]?; .cdhash == $hash)' "$1/notary-log.json" > /dev/null 2>&1
+}
+
+# Waits until Apple vouches for a program it accepted. The ticket takes some seconds to get around, and who asks before
+# that is told "no" for the next five minutes (macOS keeps the answer: max-age=300), so the first question waits a little.
+wait_for_ticket() {
+    local waited=30
+    note "accepted: waiting for the ticket (up to 7 minutes)"
+    sleep 30
+    until is_notarized "$1"; do
+        [[ "$waited" -lt 420 ]] || return 1
+        sleep 15
+        waited=$((waited + 15))
+    done
+}
+
+version() {
+    local current version build major minor patch file
+    current="$(source_version)" file="$(version_file)"
+    IFS=$'\t' read -r version build <<< "$current"
+    if [[ -z "$bump$new_version$new_build" ]]; then
+        echo "$version ($build)"
+        return
+    fi
+    [[ -z "$bump" || -z "$new_version$new_build" ]] || die "--bump, or --set and --build, not both"
+    if [[ -n "$bump" ]]; then
+        IFS=. read -r major minor patch <<< "$version"
+        case "$bump" in
+            build) ;;
+            patch) patch=$((patch + 1)) ;;
+            minor) minor=$((minor + 1)) patch=0 ;;
+            major) major=$((major + 1)) minor=0 patch=0 ;;
+            *) die "--bump takes build, patch, minor, or major, not $bump" ;;
+        esac
+        new_version="$major.$minor.$patch"
+    fi
+    new_version="${new_version:-$version}" new_build="${new_build:-$((build + 1))}"
+    [[ "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$new_version isn't MAJOR.MINOR.PATCH"
+    [[ "$new_build" =~ ^[1-9][0-9]*$ ]] || die "build $new_build isn't a positive integer"
+    VERSION="$new_version" BUILD="$new_build" perl -pe '
+        s/^(\s*package static let version = ")[^"]*/$1$ENV{VERSION}/;
+        s/^(\s*package static let build = ")[^"]*/$1$ENV{BUILD}/' "$file" > "$SCRATCH/Version.swift"
+    # (Rewritten in place: the file keeps its mode.)
+    cat "$SCRATCH/Version.swift" > "$file"
+    echo "$tool: $version ($build) -> $new_version ($new_build)"
+    [[ "$new_build" -ge "$build" ]] || note "build numbers should only go up"
+}
+
 build() {
-    local developer built version dir shell name
+    local developer built version dir shell name number
     developer="${DEVELOPER_DIR:-$(xcode-select -p)}"
     [[ ! -f "$developer/../Resources/BetaVersion.plist" ]] || die "$developer is a beta: name a release Xcode in DEVELOPER_DIR"
     have mise || die "needs mise"
     mise -C "$package" run build ${jobs:+--jobs "$jobs"} >&2 || fail "$tool doesn't build"
     built="$package/.build/release/$tool"
-    version="$(version_of "$built")"
+    IFS=$'\t' read -r version number <<< "$(source_version)"
+    [[ "$("$built" --version | sed -n 1p)" == "$tool $version ($number)"* ]] || fail "$built says \"$("$built" --version | sed -n 1p)\", and Version.swift $version ($number)"
     dir="$out/$tool-$version"
     # (A signed zip there is another build's: its program would be this one.)
     [[ ! -e "$dir/$tool-$version.zip" ]] || die "$dir/$tool-$version.zip is there: remove it if it wasn't published, or raise the version"
@@ -149,7 +224,17 @@ build() {
         done
     fi
     make_zip "$dir" "$dir/$tool-$version-unsigned.zip"
-    echo "$tool $version: $dir"
+    echo "$tool $version ($number): $dir"
+}
+
+# The notarytool profile to use: the one asked for, else Unwrap's, under its name of today or the one before.
+notary_profile() {
+    local name
+    if [[ -n "$profile" ]]; then echo "$profile"; return; fi
+    for name in unwrap nunarchiver; do
+        if xcrun notarytool history --keychain-profile "$name" > /dev/null 2>&1; then echo "$name"; return; fi
+    done
+    echo unwrap
 }
 
 notarize() {
@@ -161,6 +246,11 @@ notarize() {
         echo "$tool $version: notarized already: $zip"
         return
     fi
+    if [[ "$dry_run" != true ]] && was_accepted "$dir"; then
+        id="$(jq -r '.jobId // empty' "$dir/notary-log.json")"
+        finish_notarizing
+        return
+    fi
     if [[ -z "$identity" ]]; then
         security find-identity -v -p codesigning | perl -ne 'print "$1\n" if /"(Developer ID Application: [^"]+)"/' | sort -u > "$SCRATCH/identities.txt"
         count="$(wc -l < "$SCRATCH/identities.txt" | tr -d ' ')"
@@ -168,9 +258,10 @@ notarize() {
         identity="$(cat "$SCRATCH/identities.txt")"
     fi
     if [[ "$dry_run" == true ]]; then
-        echo "dry run: nothing signed, nothing sent. Would sign $dir/$tool as com.jonshier.$tool with ${identity:-a Developer ID Application certificate (there is none in this keychain)}, zip it as $zip, and submit that with the profile \"$profile\""
+        echo "dry run: nothing signed, nothing sent. Would sign $dir/$tool as com.jonshier.$tool with ${identity:-a Developer ID Application certificate (there is none in this keychain)}, zip it as $zip, and submit that with the profile ${profile:-unwrap, or nunarchiver where there is no such one}"
         return
     fi
+    profile="$(notary_profile)"
     [[ -n "$identity" ]] || die "no Developer ID Application certificate in the keychain: make one in Xcode, Settings, Accounts, Manage Certificates (Tools/release-cli --help)"
     xcrun notarytool history --keychain-profile "$profile" > /dev/null 2>&1 ||
         die "the keychain profile \"$profile\" doesn't work: xcrun notarytool store-credentials $profile --apple-id APPLE_ID --team-id TEAM"
@@ -185,8 +276,14 @@ notarize() {
     [[ -n "$id" ]] || { cat "$dir/notary-submit.json" >&2; fail "nothing was submitted"; }
     xcrun notarytool log "$id" --keychain-profile "$profile" "$dir/notary-log.json" > /dev/null 2>&1 || note "no log yet: xcrun notarytool log $id --keychain-profile $profile"
     [[ "$state" == Accepted ]] || fail "submission $id: ${state:-no status} ($dir/notary-log.json says why)"
-    is_notarized "$dir/$tool" || fail "accepted ($id), but Apple doesn't vouch for $dir/$tool yet: run this again in a minute"
-    mv "$SCRATCH/$tool-$version.zip" "$zip"
+    finish_notarizing
+}
+
+# The rest of notarize(), with its variables: an accepted program, vouched for and zipped.
+finish_notarizing() {
+    wait_for_ticket "$dir/$tool" || fail "accepted ($id), but Apple doesn't vouch for $dir/$tool after 7 minutes: run this again later, nothing is sent twice"
+    make_zip "$dir" "$SCRATCH/vouched.zip"
+    mv "$SCRATCH/vouched.zip" "$zip"
     echo "$tool $version: notarized ($id): $zip, SHA-256 $(sha_of "$zip")"
 }
 
@@ -298,6 +395,7 @@ publish() {
 }
 
 case "$command" in
+    version) version ;;
     build) build ;;
     notarize) notarize ;;
     cask) write_cask ;;

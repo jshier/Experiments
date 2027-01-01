@@ -442,16 +442,17 @@ value and end at its largest, with every bin keeping its bounds (one with zeros 
 after every `baseline update`. Which files need it is checked in batches, four at once (all 1,132 in 10–20 s); one that jq
 can't read is named and skipped.
 
-**`Tools/release-cli swurl|swing|swerf build [--jobs N] | notarize [--identity NAME] [--profile NAME] | cask | publish [--notes FILE]`**
-(all with `--output DIR`, `--tap DIR`; all but `build` with `--dry-run`, which sends nothing and asks nobody) — a
+**`Tools/release-cli swurl|swing|swerf version [--bump PART | --set X.Y.Z] [--build N] | build [--jobs N] | notarize [--identity NAME] [--profile NAME] | cask | publish [--notes FILE]`**
+(the last four with `--output DIR`, `--tap DIR`; all but `version` and `build` with `--dry-run`, which sends nothing and asks nobody) — a
 command-line tool's release, as `mise run release COMMAND` in its package. `build` runs the package's `build` task and
 keeps, in `~/Scratch/cli-release.noindex/TOOL-VERSION`, the stripped program, its dSYM, swurl's completions, and an unsigned
 zip; it fails on a path of this machine in the program, a library that isn't macOS's, or another minimum macOS than the
-cask's. The version is what `TOOL --version` says (`static let version` in each package's `Tool.swift`, swing's
-`SwingTool.swift`: the only place). The rest takes the newest version in that folder, so it can be copied to the Mac that
+cask's. The version and build number are literals in each package's `Version.swift`, the only place; `version` (`mise run version`) prints or
+raises them as Unwrap's task does, and `build` fails if `TOOL --version` says anything else. The rest takes the newest version in that folder, so it can be copied to the Mac that
 signs. `notarize` signs with a Developer ID Application certificate from the keychain
-(Unwrap's cloud-managed one never gets there), and the zip it submits is the one to distribute: a bare program can't be
-stapled, so Gatekeeper asks Apple. `publish` makes the release `vVERSION`, downloads it back, and commits and pushes the
+(Unwrap's cloud-managed one never gets there), and a bare program can't be
+stapled, so Gatekeeper asks Apple. After Apple accepts it, it waits up to 7 minutes for the ticket, then makes the zip; run again, it signs and sends
+nothing that was accepted before. Its notarytool profile is Unwrap's (`unwrap`, else `nunarchiver`). `publish` makes the release `vVERSION`, downloads it back, and commits and pushes the
 one cask. Where releases go is `release_repo` at its top; the casks' `url` and `homepage` are written from it.
 
 **`Tools/debuggable PROGRAM`** — prints `PROGRAM-debuggable`, signed with `get-task-allow`.

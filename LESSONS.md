@@ -7,6 +7,7 @@ before working in it.
 
 Where to look:
 
+- A Developer ID certificate for `codesign`: which team, which keychain, and why it must not be "always trusted": "A Developer ID certificate on this Mac (2026-12-31)".
 - SwiftUI's customizable toolbar in an AppKit window, settings that a launch argument writes: "A toolbar the person can change (2026-12-31)".
 - Settings that follow the machine, what holds from 10 cores to 32 and what doesn't, efficiency cores: "Sizes chosen on 10 cores, measured on 32 (2026-12-30)".
 - Inlining lost to one more field, shuffles that LLVM takes apart, chains of dependent scans, comparing builds by their symbols, optimizing for one kind of data, choosing by a count, output handed over in order, fragmentation, ports that are taken: "Where ours lost on the M3 Ultra, and why (2026-12-31)".
@@ -5466,3 +5467,14 @@ Unwrap's inspector window is an `NSWindow` with an `NSHostingView` (`Unwrap/DESI
 - **AppKit saves a toolbar arrangement that came from the launch arguments** (`-NSToolbar Configuration NAME`) with the app's settings. Tests that
   need one give the toolbar another identifier.
 - A scene's commands don't see AppKit's windows as focused values: the window's delegate says which is the main one.
+
+## A Developer ID certificate on this Mac (2026-12-31)
+
+`Tools/release-cli notarize` signs with a key of our own, where Unwrap's export uses the one that Apple keeps.
+
+- **"You are not the Account Holder" can mean the wrong team.** The account is in two: Detroit Labs' and the user's own (555RUP2XT7), which is the one to choose, in Xcode and on developer.apple.com.
+- **A request without Keychain Access**: `openssl genrsa` and `openssl req -new`, then `security import key.pem -k login.keychain-db -t priv -T /usr/bin/codesign`. The certificate pairs with the key by itself once it's in the same keychain.
+- **Error −25294 on opening the `.cer`**: Keychain Access had iCloud selected, which takes no certificates. Select login, or `security import FILE -k ~/Library/Keychains/login.keychain-db`.
+- **Never "Always Trust" it.** The certificate then counts as a root, the chain ends there, and `codesign` fails with "unable to build chain to self-signed root" and `errSecInternalComponent`. Use System Defaults (`security remove-trusted-cert`).
+- **After "Accepted", don't ask at once whether it's notarized.** The ticket needs some seconds to get around, and `codesign --check-notarization` (through `syspolicyd`) keeps a "no" for 300 s (`cloudkit request cache info: … max-age=300` in its log), for copies of the program too. `Tools/release-cli` waits 30 s before its first question, then asks for 7 minutes. Whether the ticket is really there, without that cache: look up `2/2/CDHASH` at `api.apple-cloudkit.com/database/1/com.apple.gk.ticket-delivery/production/public/records/lookup`.
+- **A ticket belongs to a code directory's hash** (`ticketContents[].cdhash` in the submission's log), not to a zip: a program that was accepted can be zipped again without signing or sending anything, which is what `notarize` does when it's run again.

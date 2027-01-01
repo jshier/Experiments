@@ -75,7 +75,7 @@ Found by running both over the same command lines, and by giving 40,000 made-up 
 
 | | ping | swing |
 |---|---|---|
-| `--help`, `--version` | unrecognized options, and the usage | what each option does; `swing 1.0.0` (as the originals of swurl and swerf have them; mistakes are still answered with ping's usage) |
+| `--help`, `--version` | unrecognized options, and the usage | what each option does; `swing 1.0.0 (1)`, the version and the build number (as the originals of swurl and swerf have them; mistakes are still answered with ping's usage) |
 | Round trips | by the time of day, from the time that the answer brings back | by a clock that nobody sets, from when it left as remembered here; what the answer says only when it isn't one of the last 1,024 |
 | How long to wait at the end | twice the longest round trip, whatever an answer claimed: a forged one makes it wait for minutes | twice the longest one measured here |
 | `stddev` of one packet | often `nan` | `0.000` |

@@ -212,7 +212,7 @@ final class Session {
         transfer.redirects.keepsPost303 = options.post303
 
         var request = RequestOptions()
-        request.userAgent = [UInt8]((options.userAgent ?? "swurl/\(SwurlTool.version)").utf8)
+        request.userAgent = [UInt8]((options.userAgent ?? "swurl/\(SwurlVersion.version)").utf8)
         if options.version == .http1_0 { request.version = .http1_0 }
         request.acceptsCompression = options.compressed
         request.acceptsTransferCompression = options.transferCompressed
