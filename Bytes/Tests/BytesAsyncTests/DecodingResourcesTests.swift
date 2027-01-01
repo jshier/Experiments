@@ -1,7 +1,7 @@
 import BytesAsync
 import Testing
 
-/// Decoders and memory for described machines (`Writeups/Decoder-Widths-Plan-2026-12-21.md`).
+/// Decoders and memory for described machines (`NativeArchives/RESULTS.md`, "The sweeps behind the rules").
 @Suite struct DecodingResourcesTests {
     static let machines: [SystemResources] = [
         SystemResourcesTests.m1, SystemResourcesTests.m5Max, SystemResourcesTests.m3Ultra,

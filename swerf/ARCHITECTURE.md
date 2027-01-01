@@ -1,6 +1,6 @@
 # swerf's design
 
-Decisions and their reasons. The plan they came from, and its review: `../Writeups/Swerf-Plan-2026-12-24.md`. Numbers: `RESULTS.md`. The reference is iperf3 3.22.2.
+Decisions and their reasons. Numbers: `RESULTS.md`. The reference is iperf3 3.22.2.
 
 ## Where things are
 
@@ -35,6 +35,8 @@ streams (`--threads N` for more). They share a `TransferControl` (stop, restart,
   until all were: of 16 streams, 8 had 1 MB where the others had 724.
 - **A worker allocates only when it starts**: gated by `Benchmarks`, where 1 GB costs as many mallocs as 64 MB.
 - **`-Z` is `sendfile`** from a file without a name; `-F` is `sendfile` too, unless it's a pipe.
+- **What makes no difference** over loopback, tried in C before this was written: `sendfile`, other buffer sizes, `TCP_NODELAY`, `SO_RCVLOWAT`, `SO_SNDLOWAT`, `MSG_WAITALL`, `MSG_TRUNC`, IPv6. Streams on threads of their own are slower, as they fight over the interface: 4 streams 29.5 Gbit/s so, 50.7 on one
+  thread at each end (M1 Max, a busy machine: compare them with each other only).
 - **Pacing counts from the test's beginning**: what should have gone by now, less what has. A late wake-up is made up for, and errors don't add up. (The workers' quality of service, user-interactive, has their timers kept.)
 
 ## The end of a test

@@ -13,6 +13,15 @@ Disk/bench syscalls        # + Disk syscalls
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-31: files written in any order (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 8)
+
+A source whose parts are decoded in no order can write each where it belongs: `FileOutput.takesAnyOrder()`, then `write(_:at:)`. One 2 GB file in a 7z archive took 6.59 s with its parts written in order and takes 1.06 (`../Native7z/RESULTS.md`).
+
+- **Only for a source that has to wait otherwise.** For one whose parts came nearly in order it cost: 4.8 GB in a median of 0.88 to 1.15 s where in order took 0.76 to 0.93, with single runs of up to 5.9 s and the same CPU time. Setting the file's size first changed nothing.
+- **Not on exFAT or FAT**, which write zeros up to where a write begins (4 MB at 400 MB: 177 ms, 408 MB written), nor on servers: `takesAnyOrder()` says no there, and for files that may be stored compressed, have a resource fork, or are gathered first.
+- **The file is made at the first write**, not when the question is asked: what it replaces stays until there's something to replace it with. (A review found the first version deleting the old file for a wrong password.)
+- **Runs that write gigabytes one after another measure the disk.** The same program on the same 4.8 GB took 0.73 to 2.7 s in one session; only versions in turn, with `sync` before each run, could be told apart.
+
 ## 2026-12-30: five lanes and six passes, again (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
 
 Whole programs extracting, by the file system's lanes; the default here is 5:
@@ -249,7 +258,6 @@ Entries compressed one by one, read in pieces to an async body: stored, decoded 
 NativeLha's extraction is the first on it: 60 mallocs for 200 stored files with one writer, 64 for 2,000 (`NativeLha/Thresholds/`). No code of
 Disk's own changed.
 
-
 ## 2026-12-22: one closure for every worker (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5.67; mallocs)
 
 A closure written in a task group's `addTask` is boxed for every task, whatever it captures: the operation is
@@ -425,7 +433,7 @@ the real tree's long paths and shared folders.
 
 ## 2026-12-11 malloc round (baselines `a2-before` → `a2-step2` → `a2-after` under load; round total `sweep-after` → `round-after` on a quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
-Plan: `Writeups/Malloc-Syscall-Plan-2026-12-11.md`; lessons: `LESSONS.md`, "Mallocs and system calls toward zero".
+Lessons: `LESSONS.md`, "Mallocs and system calls toward zero".
 
 - **Lane jobs without allocations** (`Lanes.swift`): a job's values and a capture-free body go into a reused
   `LaneJob` node from a free list under the lanes' Mutex (224 bytes: 160 for the call, 64 for the result), the call

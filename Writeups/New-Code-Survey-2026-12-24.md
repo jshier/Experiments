@@ -1,6 +1,6 @@
 # Survey of the new code: what's missing in Bytes, what isn't used, what could be faster (2026-12-24, M1 Max)
 
-A list to choose from. Sections 1 to 3 and 4a, 4c to 4f were built the same day; what differs, and what's left: `Shared-API-Plan-2026-12-24.md`, "Outcome". (1c's claim about curl is wrong: see there.) It covers swurl, HTTPBytes, BytesTLS, BytesQUIC, and BytesCrypto's new files, read by six agents. Sizes: S under 100 lines changed, M under 500, L more. "Measured", "probed",
+A list to choose from. Sections 1 to 3 and 4a, 4c to 4f were built the same day; what's left: `Open-Work.md`. (1c's claim about curl is wrong: brew's curl resends any method after a reset, and nothing after a clean HTTP/2 end. swurl does the same, but that it still resends what's idempotent after a clean end.) It covers swurl, HTTPBytes, BytesTLS, BytesQUIC, and BytesCrypto's new files, read by six agents. Sizes: S under 100 lines changed, M under 500, L more. "Measured", "probed",
 and "confirmed" say who ran what; everything else is from reading. SC = `swurl/Sources/SwurlCore`, SX = `swurl/Sources/SwurlCommand`, HB = `HTTPBytes/Sources`, C, T, Q = `Bytes/Sources/BytesCrypto`, `BytesTLS`, `BytesQUIC`.
 
 ## 1. Faults
@@ -57,7 +57,7 @@ sealing → `append(writingUpTo:)`; `TLSSessionTicket.Key` → `SecretBytes`; HP
 
 ## 4. Performance
 
-**Built the same day: 4a, 4c, 4d, 4e, 4f** (`Swurl-Performance-Plan-2026-12-24.md`; numbers in `swurl/RESULTS.md`, "2026-12-24: TLS downloads in batches").
+**Built the same day: 4a, 4c, 4d, 4e, 4f** (numbers in `swurl/RESULTS.md`, "2026-12-24: TLS downloads in batches").
 
 | ID | What | Gain | Size, risk |
 |---|---|---|---|

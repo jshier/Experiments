@@ -1,6 +1,6 @@
 # NativeStuffIt results
 
-The plan and its progress: `Writeups/StuffIt-Plan-2026-12-12.md`. The codec's own numbers (method 13, memory to memory)
+What was decided, and what's left: the last section. The codec's own numbers (method 13, memory to memory)
 are BytesCompression's (`BytesCompression/RESULTS.md`, "StuffIt method 13").
 
 ## 2026-12-25: dates without `mktime` (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–17 from another agent: counts only)
@@ -228,3 +228,28 @@ errors, on 400 random inputs cut at every length, and on numbers at the limits.
 
 The recorded +4.7% (OrgPlus) and +2.2% (YellowView) of the command-line tool weren't StuffIt's: every archive cost the
 tool the same 8–9 M more since 1.2.1 (`Unwrap/RESULTS.md`, 2026-12-21).
+
+## Decisions, and what's left (from the plan of 2026-12-12)
+
+- **A stated size shorter than the stream ends it** (2026-12-12, the user's decision: keep it). StuffIt's decoders stop
+  at the entry header's size and report `.finished`, as XADMaster does, though the stream goes on; the shared decoder
+  shape says a size the container states is exact, so more output past it is `.mismatch`. Changing it means: the
+  decoders keep decoding past the size to the end code and fail if anything follows (method 13 has an end code; methods
+  without one, Huffman and LZW, end at the size anyway); check the corpus first (all 433 method-13 forks end at their
+  size today, so the change would refuse none of them, but archives from other writers may differ).
+- **StuffIt X's English preprocessor isn't supported** (the user's decision, 2026-12-12): its dictionary is XADMaster's, LGPL data. It's refused by name (`unsupportedMethod`). XADMaster is LGPL-2.1: what it says about the formats is used, its code isn't copied.
+- **Dates differ from `unar`'s by an hour across daylight saving time**, on purpose. Classic and StuffIt 5 dates are seconds since 1904 in local time without a zone; ours takes the zone's offset at that date, as MacBinary's do, `unar` the offset now. So manifests and comparisons run under one `TZ`. StuffIt X stores UTC.
+- **Without a sample that uses a method, it isn't written**: there's nothing to test it against. CRC-32 covers what a preprocessor made, so a wrong guess is caught.
+
+Not supported, each refused by name:
+
+| What | What's known |
+|---|---|
+| StuffIt X method 4, Blend | Sub-blocks are found by markers of 0x77, and each sub-decoder has to say exactly how much input it took. No sample |
+| StuffIt X method 7 | Probably JPEG; samples from 2009 and 2010, no reference |
+| StuffIt X preprocessor M68k | One sample, behind Darkhorse: its stream decodes to its exact size and a consistent resource fork, but the filter wasn't found. Rewriting BSR and JSR between absolute and relative in every variant tried misses the CRC. Next: a state machine as x86's, positions counted for each resource, or a StuffIt X to compare with |
+| StuffIt X preprocessors x86, BIFF, PEFF, SPARC, TIFF, WAV, WRT | No samples |
+| StuffIt X encryption (AES, Blowfish, RC4), encrypted catalogs | Samples, no reference |
+| StuffIt 1's "new DES" (methods 19 and 24 without an encryption bit) | `unar` fails too |
+
+**Split files** (`B0 56 00`, NativeMacEncodings' `StuffItSplit.swift`) were never checked against a real one: the corpus has none. Several parts of one set opened together expand it once for each.

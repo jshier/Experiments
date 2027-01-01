@@ -13,7 +13,7 @@ import Glibc
 // Runs one of BytesCrypto's secret-handling operations many times with a chosen secret and prints what the loop
 // retired (`count NAME VALUE` lines, from `proc_pid_rusage`): `Tools/ct-check` runs it once per secret and compares.
 // Constant-time code retires the same instructions for every secret; a difference per operation is a secret-dependent
-// branch or loop. (Decision 3 of Writeups/Codecs-Crypto-Plan-2026-11-28.md.)
+// branch or loop. (CryptoComparison/RESULTS.md, "Method".)
 
 @main
 struct CryptoTiming {

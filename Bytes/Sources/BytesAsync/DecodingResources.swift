@@ -1,5 +1,5 @@
-// How many decoders, and how much memory, decoding can use on a described machine. The rule (measured in
-// Writeups/Decoder-Widths-Plan-2026-12-21.md): decoders help until together they outrun whatever takes their output in
+// How many decoders, and how much memory, decoding can use on a described machine. The rule (measured:
+// NativeArchives/RESULTS.md, "The sweeps behind the rules"): decoders help until together they outrun whatever takes their output in
 // order. With nothing in order that's every core; writing, it's the ratio of the writes' rate to one core's decoding
 // rate. Both sides of a ratio of two things a core does scale with the core, so it carries from an M1 to an Ultra; a
 // disk's rate doesn't, and comes from `SystemResources.storage`.

@@ -1,6 +1,6 @@
 // decoder-widths: what verifying or extracting archives takes by the number of decoders, against the number the formats
 // choose themselves (`default`): the sweep behind `SystemResources.decoders(decodingAt:into:)`, for checking it on
-// another Mac (Writeups/Decoder-Widths-Plan-2026-12-21.md). Widths take turns, so a drift in the machine's speed falls
+// another Mac (NativeArchives/RESULTS.md, "The sweeps behind the rules"). Widths take turns, so a drift in the machine's speed falls
 // on them all; `Tools/compare-runs` compares whole processes instead.
 import ArgumentParser
 import BytesAsync

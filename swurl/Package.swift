@@ -19,7 +19,7 @@ let commonSettings: [SwiftSetting] = [
 // Everything but the tests: every `unsafe` expression marked, with its reason.
 let strictSettings: [SwiftSetting] = commonSettings + [.strictMemorySafety()]
 
-// curl in Swift: HTTP on HTTPBytes and the Bytes libraries (Writeups/Swurl-Plan-2026-12-23.md).
+// curl in Swift: HTTP on HTTPBytes and the Bytes libraries.
 let package = Package(
     name: "swurl",
     platforms: [.macOS(.v27)],

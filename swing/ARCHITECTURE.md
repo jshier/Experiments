@@ -1,6 +1,6 @@
 # swing's design
 
-Decisions and their reasons. The plan they came from, and its review: `../Writeups/Swing-Plan-2026-12-25.md`. Numbers: `RESULTS.md`. The reference is the `/sbin/ping` of macOS 27.3.1; where Apple's published source says something
+Decisions and their reasons. Numbers: `RESULTS.md`. The reference is the `/sbin/ping` of macOS 27.3.1; where Apple's published source says something
 else, the program is right (it has no IPsec: `-P` is taken, and nothing else). For IPv6 it's `/sbin/ping6`.
 
 ## Where things are

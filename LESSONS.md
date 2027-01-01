@@ -1889,7 +1889,7 @@ NativeZipArchive/Benchmarks/RESULTS.md, Bytes/Benchmarks/RESULTS.md.
 
 ## One AEAD protocol, fixed-size keys, and secrets (2026-11-28, later)
 
-Writeups/Codecs-Crypto-Plan-2026-11-28.md (phase 2); numbers in Bytes/Benchmarks/RESULTS.md.
+Numbers in Bytes/Benchmarks/RESULTS.md.
 
 - **An enum over two ciphers costs nothing when its methods are `@inline(__always)`**: TLS's and HPKE's switch moved
   into one `KeyedAEAD` with the same instructions on every row; a protocol existential would have dispatched per call.
@@ -1909,7 +1909,7 @@ Writeups/Codecs-Crypto-Plan-2026-11-28.md (phase 2); numbers in Bytes/Benchmarks
 
 ## Signing, constant time by counts, and partial specialization (2026-11-28, latest)
 
-Writeups/Codecs-Crypto-Plan-2026-11-28.md (phase 3); numbers in Bytes/Benchmarks/RESULTS.md.
+Numbers in Bytes/Benchmarks/RESULTS.md.
 
 - **One generic parameter left unbound keeps everything below it unspecialized**: `signature<H>(digest:hashedWith:)`
   called from another module with `H` generic ran its curve arithmetic unspecialized too, though the curve was concrete:
@@ -2858,8 +2858,8 @@ Ultra, macOS 27.2.1, Xcode 27.3 (27C47), small C, Objective-C, and Swift program
 
 ## Mallocs and system calls toward zero (2026-12-11)
 
-A round across Bytes, BytesCompression, Disk, and every format (plan and decisions:
-`Writeups/Malloc-Syscall-Plan-2026-12-11.md`; research: `Writeups/Growth-Research-2026-12-11.md`; numbers in each
+A round across Bytes, BytesCompression, Disk, and every format (research:
+ `Writeups/Growth-Research-2026-12-11.md`; numbers in each
 package's RESULTS.md, "2026-12-11" sections). Apple M3 Ultra (24P+8E), macOS 27.2.1, Swift 6.4.4.
 
 Growth and the stack:
@@ -3105,7 +3105,7 @@ Why `unwrap` expanded Xcode 27.3's RC `.aea` slower than the app on the same cod
 
 ## StuffIt's method 13: staging, `.finish`, and a sliding window (2026-12-12)
 
-`StuffIt13Decoder` (BytesCompression/RESULTS.md, "2026-12-12 StuffIt method 13"; Writeups/StuffIt-Plan-2026-12-12.md).
+`StuffIt13Decoder` (BytesCompression/RESULTS.md, "2026-12-12 StuffIt method 13").
 
 - **A decoder that stages its input ends the stream only when all of `input` is staged.** Given 130 KB with `.finish`,
   it staged 64 KiB and decoded as if the stream ended there: reads past it hit the staging's zeros and threw
@@ -3138,8 +3138,7 @@ Why `unwrap` expanded Xcode 27.3's RC `.aea` slower than the app on the same cod
 
 ## StuffIt 5, StuffIt X, encryption, and split files: where the reference tool is wrong (2026-12-12)
 
-NativeStuffIt (`NativeStuffIt/RESULTS.md`; `BytesCompression/RESULTS.md`, the StuffIt sections;
-`Writeups/StuffIt-Plan-2026-12-12.md`, its Progress).
+NativeStuffIt (`NativeStuffIt/RESULTS.md`; `BytesCompression/RESULTS.md`, the StuffIt sections).
 
 - **The reference tool fails where the format is simple, so test against the archives, not just the tool.** unar
   1.10.8 fails every StuffIt 7 Mac `.sitx`: in a catalog's key 10 (a count of strings), each string starts at a whole
@@ -4151,7 +4150,7 @@ Numbers in `CryptoComparison/RESULTS.md`, "2026-12-21: RSA Montgomery products";
 
 ## Decoder counts from what takes the output (2026-12-21)
 
-`Writeups/Decoder-Widths-Plan-2026-12-21.md`; `NativeArchives/RESULTS.md`, same date.
+`NativeArchives/RESULTS.md`, same date.
 
 - **The useful decoders are the rate of whatever takes the output in order over one core's decoding rate**, not a property
   of the format: LZ4 with a content checksum is flat from 4–6 decoders, Zstandard into one file from 6–8, and both use all
@@ -4457,7 +4456,7 @@ Numbers: `Disk/RESULTS.md`, "cold archives", and each format's.
 
 ## swurl: curl in Swift in a night (2026-12-23)
 
-Numbers: `swurl/RESULTS.md`. Design: `swurl/ARCHITECTURE.md`. Plan and review: `Writeups/Swurl-Plan-2026-12-23.md`.
+Numbers: `swurl/RESULTS.md`. Design: `swurl/ARCHITECTURE.md`.
 
 - **A table of command lines run through the original and the copy finds what reading its source doesn't.** About 720 lines through curl
   and swurl against one scripted server, comparing requests, output, messages, files, connections, and exit codes, take three
@@ -4519,7 +4518,7 @@ Numbers: `swurl/RESULTS.md`. Design: `swurl/ARCHITECTURE.md`. Plan and review: `
 
 ## swurl on the internet, uploads, and a race of two protocols (2026-12-23, M1 Max)
 
-Numbers: `swurl/RESULTS.md`. Plan and what its review changed: `Writeups/Swurl-Next-Plan-2026-12-23.md`.
+Numbers: `swurl/RESULTS.md`.
 
 - **The first answer isn't a connection.** The plan let QUIC win the race once the server had answered, and closed TCP. Anyone on the way can write a first packet, and the
   rest of a handshake can be lost: keep the loser until the winner is really through. Count the patience from the *first* answer; counted from the last, a peer that repeats
@@ -4537,7 +4536,7 @@ Numbers: `swurl/RESULTS.md`. Plan and what its review changed: `Writeups/Swurl-N
 
 ## AES-GCM past the assembly, and uploads past AsyncHTTPClient (2026-12-23, M1 Max)
 
-Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`. Plan: `Writeups/AES-GCM-Upload-Plan-2026-12-23.md`.
+Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`.
 
 - **Read the machine code for the order, not only the mix.** The source interleaved AES rounds with GHASH; LLVM's scheduler had put each block's ten rounds in a row, with the same
   instructions. An empty `asm` statement with the values as operands is no instruction and keeps the order: most of 64 → 41 cycles a group, at equal instruction counts.
@@ -4556,7 +4555,7 @@ Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`. Plan: `Writeups/AES-
 
 ## Every TLS method, QUIC in batches, and many transfers on one thread (2026-12-24, M1 Max)
 
-Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`. Plan: `Writeups/Crypto-HTTP-Night-Plan-2026-12-23.md`.
+Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`.
 
 - **A QUIC stream's receive window needs two round trips' worth, not one**: after a loss nothing is read for a round trip, and the server stands still when the window is full. A trace of a relay's traffic per round
   trip showed it in a minute (one row next to empty); guesses about acknowledgements didn't, and measured as nothing once the window was right. Test against a second server (Caddy): nginx never filled the path.
@@ -4591,7 +4590,7 @@ Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`. Plan: `Writeups/Cryp
 
 ## Batches over TLS, and files written when they change (2026-12-24)
 
-`swurl/RESULTS.md`, "2026-12-24: TLS downloads in batches"; plan in `Writeups/Swurl-Performance-Plan-2026-12-24.md`.
+`swurl/RESULTS.md`, "2026-12-24: TLS downloads in batches".
 
 - **A low-water mark needs an end of its own.** `NOTE_LOWAT` with a timeout of 2 ms makes every wrong guess (about the body, the window, the socket's buffer) cost that, not a hang. `SO_RCVLOWAT` has no timeout and stays on the socket.
 - **`SO_RCVBUF` isn't what a socket holds.** A new connection said 408,300 and its sender stalled with 131,072 bytes readable; with 20-byte writes 44,864. Begin low, halve after a wait that expired, double after some that didn't.
@@ -4605,7 +4604,7 @@ Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`. Plan: `Writeups/Cryp
 
 ## Shared API for swurl, TLS, and the archives (2026-12-24)
 
-Plan and outcome: `Writeups/Shared-API-Plan-2026-12-24.md`.
+What's left of it: `Writeups/Open-Work.md`.
 
 - **macOS' `inet_pton` is looser than it says**: it takes zeros in front (`127.0.0.01`), IPv6 groups over four digits, and zones
   (`fe80::1%en0`, the scope put inside the address). Bytes' `IPAddress` is strict; what a user types goes on to `getaddrinfo` with
@@ -4623,7 +4622,7 @@ Plan and outcome: `Writeups/Shared-API-Plan-2026-12-24.md`.
 
 ## Clearing keys, and finding the copies nobody wrote (2026-12-24)
 
-Plan and audit: `Writeups/Secret-Clearing-Plan-2026-12-24.md`; before and after: `Bytes/Benchmarks/RESULTS.md`.
+Before and after, and what it doesn't promise: `Bytes/Benchmarks/RESULTS.md`.
 
 - **Reading the source finds half of it.** Code that cleared every named key still left hundreds of words of them on the stack: a returned structure, a `guard let` of a stored optional,
   a call that takes a large value are each a copy. Only a search of the process's memory shows them (`Bytes/Benchmarks/SecretScan`). The searcher must know the secret only masked, and get
@@ -4649,7 +4648,7 @@ Plan and audit: `Writeups/Secret-Clearing-Plan-2026-12-24.md`; before and after:
 
 ## swerf, and small items (2026-12-25)
 
-iperf3 in Swift (`swerf/RESULTS.md`, `swerf/ARCHITECTURE.md`), and what the evening's survey had left (`Writeups/Small-Items-Plan-2026-12-24.md`).
+iperf3 in Swift (`swerf/RESULTS.md`, `swerf/ARCHITECTURE.md`), and what the evening's survey had left.
 
 Sockets:
 
@@ -4697,7 +4696,7 @@ macOS' ping (`swing/RESULTS.md`, `swing/ARCHITECTURE.md`).
 
 ## The review's fixes (2026-12-25)
 
-What a review of the week's network and JSON code found, and fixing it (`Writeups/Review-Fixes-Plan-2026-12-25.md`).
+What a review of the week's network and JSON code found, and fixing it.
 
 Sockets:
 
@@ -4754,7 +4753,7 @@ Measuring:
 - One-minute limits fail on a slower machine's full run: async tests take `.ownThreads(timeLimit: .minutes(5))`, and a debug sweep leaves out what has its own test.
 - `find -exec … {} + -exec … {} +` runs the last one first on macOS.
 
-## The fastest JSON (2026-12-25; `JSONComparison/RESULTS.md`, `Writeups/JSON-Plan-2026-12-25.md`)
+## The fastest JSON (2026-12-25; `JSONComparison/RESULTS.md`)
 
 Speed:
 
@@ -4792,7 +4791,7 @@ Swift:
 - A view can't depend on a variable that a closure captures: pass it `inout` to a function.
 - `Decodable`'s cost is the runtime's: generic metadata, existentials, `Array.init(from:)` that nobody specializes. Asking for `[Double]`, `[String]`, and `[Int]` by type before calling `init(from:)` avoids the worst of it.
 
-## Typed JSON and writing it, past direct-json and glaze (2026-12-26; `JSONComparison/RESULTS.md`, `Writeups/JSON-Typed-Plan-2026-12-25.md`)
+## Typed JSON and writing it, past direct-json and glaze (2026-12-26; `JSONComparison/RESULTS.md`)
 
 What made it fast:
 
@@ -4827,7 +4826,7 @@ What the review found, after every test had passed:
 - **A large tuple is expensive to compile.** Region isolation asks whether it's `Sendable` at every use, and each time asks all of its elements: 300 members took 248 s, the same in a nested struct 37 s. (`sample` on `swift-frontend` found
   it in a minute, after two wrong guesses.) For up to about 48 the tuple makes better code: the struct cost 7% of reading speed.
 
-## The survey's bugs and quick wins (2026-12-26; `Writeups/Survey-Fixes-Plan-2026-12-26.md`)
+## The survey's bugs and quick wins (2026-12-26)
 
 - **Where a text is wrong is one byte: the first with which it can't be right any more.** With that as the rule there's an oracle for it that isn't the reader: cut the text there and some ending makes it valid, one byte later none does.
   A reader has to look at a byte before it goes past it, or its place is one too far.
@@ -4857,7 +4856,7 @@ What the review found, after every test had passed:
 - **Look at whether a comparison compared anything**: three of the four tools don't have the hidden help dump the script took the options from, and "0
   differ" of 13 lines looks as good as of 1,888. A failed build looks good too: the tests ran the build before it.
 
-## Waiting for small responses, remembered chains, and tests on another Mac (2026-12-26; `Writeups/Survey-Items-9-12-Plan-2026-12-26.md`)
+## Waiting for small responses, remembered chains, and tests on another Mac (2026-12-26)
 
 - **A deadline that's looked at after the work it was for has always passed.** The wait for a batch ended full, using the batch took longer than the wait may last, and the same turn of the loop then counted it as expired: batching backed off on a busy
   machine, where it was needed most. Every test passed and the gate was met; counters of real and false expiries showed it.
@@ -5041,7 +5040,7 @@ What the review found, after every test had passed:
 
 ## A comb for every NIST curve (2026-12-28)
 
-`Bytes/Benchmarks/RESULTS-ecc.md` has the numbers, `Writeups/P384-Plan-2026-12-27.md` the plan and what became of it.
+`Bytes/Benchmarks/RESULTS-ecc.md` has the numbers.
 
 - **A fixed base wants a table before it wants a faster multiplication.** P-384's key generation went from 514 K cycles to 68 K: the comb does a sixth of the ladder's products. The new field and inversion alone, which ECDH shows, are 39%.
 - **Signed digits make a comb without special cases.** With every digit ±1 (k or n − k, made odd), no sum in the loop is ever zero or equal to what's added, so the plain mixed addition is enough: no masks, no doubling computed along. The argument needs all the
@@ -5056,7 +5055,7 @@ What the review found, after every test had passed:
 - **A count of products decides before any code does.** Ed25519's and X25519's combs were left alone: 12 fewer additions are worth about 85 products, and the entries to scan for them cost as much.
 - **Random tests don't reach the last rounds of divsteps.** 150,000 inputs needed 14 of 15 rounds, or 19 of 21. The proven bound sets the number, and a test pins it.
 
-## What a second review of the network code found (2026-12-28; `Writeups/Network-Survey-2026-12-28.md`, `Network-Improvements-Plan-2026-12-28.md`, `swurl/RESULTS.md`)
+## What a second review of the network code found (2026-12-28; `Writeups/Network-Survey-2026-12-28.md`, `swurl/RESULTS.md`)
 
 - **A resumed TLS connection asks nothing about the certificate.** What was found out about it is only as good as when it was found out: a revocation list that has come to name it, or a chain that has ended since, has to
   be asked about before a ticket is offered. A cache for a whole process makes such a gap larger, so look for it before sharing.
@@ -5153,6 +5152,7 @@ Numbers: `Bytes/Benchmarks/RESULTS.md` and `JSONComparison/RESULTS.md`, 2026-12-
 - **A test process that dies without a word**: run `swiftpm-testing-helper` in `lldb --batch` with `bt 900` and count the frames by name. Under Address Sanitizer that needs its runtime in `DYLD_INSERT_LIBRARIES`. Three such deaths were recursion
   in tests' own readers or in code that wasn't new, at 150 to 560 levels.
 - Swift 6.4.4 crashes in release on an `async` test with a loop around an `await` and typed state (`emitSetAndGetSwiftErrorValueAround`): `@_optimize(none)` on the one function (`DueTimesTests.many`). Fast sets don't notice; `BULK_TESTS=1 swift test -c release` does.
+- Tried and dropped: masks kept in vector registers (more latency, no fewer instructions); brackets and grammar in one pass (10 instructions more).
 
 ## DEFLATE two symbols at a time (2026-12-28)
 
@@ -5221,7 +5221,7 @@ Design: `swurl/ARCHITECTURE.md`, "Sharing one at the same time"; numbers: `WebTr
 
 ## One DEFLATE stream on several cores (2026-12-29)
 
-`BytesImage/RESULTS.md` ("Several threads"), `BytesImage/ARCHITECTURE.md`, `Writeups/BytesImage-Parallel-Plan-2026-12-29.md`.
+`BytesImage/RESULTS.md` ("Several threads"), `BytesImage/ARCHITECTURE.md`.
 
 - **What was decoded wrong can be put right by doing the cheap part again.** Behind 32 KB of zeros literals are right and matches copy garbage. Noted, and copied again in order once the true bytes are there, they're right too: no second decoder with 16-bit output, and copying costs a tenth to a half of decoding.
 - **A guess is checked by whoever arrives at it**, not by whoever made it: a piece counts when the one before ends exactly at its start. Then a bad guess costs time and never a wrong byte.
@@ -5246,7 +5246,7 @@ Design: `swurl/ARCHITECTURE.md`, "Sharing one at the same time"; numbers: `WebTr
 
 ## A client for one backend (2026-12-29)
 
-`AsyncClient` for an app that asks one server: `swurl/RESULTS.md` and `Writeups/AsyncClient-One-Backend-Plan-2026-12-29.md`.
+`AsyncClient` for an app that asks one server: `swurl/RESULTS.md`, `swurl/ARCHITECTURE.md`.
 
 - **The question was which socket, and the answer was which connection.** Four ways to come by a UDP socket differed in CPU (up to twice) and in nothing that anybody waits for; the protocol made 24 ms of 63, and a dead connection 20 s of none. Measure the case that was named (one server, one client, a network with a delay) before tuning what the question is about.
 - **Silence says nothing, a missing acknowledgement does.** A server that thinks and a path that's gone look the same to whoever waits for an answer. The system knows: `TCP_CONNECTION_INFO` has what's unacknowledged and how often it was sent again. (`tcpi_snd_sbbytes` counts what was never sent, too: alone it would doubt a slow upload.)
@@ -5263,7 +5263,7 @@ Design: `swurl/ARCHITECTURE.md`, "Sharing one at the same time"; numbers: `WebTr
 
 ## Archives' large streams on several cores (2026-12-29)
 
-`BytesCompression/RESULTS.md`, `Writeups/Survey-Work-Plan-2026-12-29.md`.
+`BytesCompression/RESULTS.md`, `swurl/RESULTS.md`.
 
 - **A fall-back hides that the fast path never runs.** 7z's folders fell back to one decoder at once, every time, with the right bytes and every test green: only wall time equal to CPU time said so. Whoever gives up tells a hook, and tests count both.
 - **Share the machine by what's left to decode, not by workers**: an item gets its part of the bytes that nobody has decoded. The last one, or the only one, gets every core, one of many alike one. Count bytes off as they're decoded, not as an item begins or ends: at its beginning the next ones think the machine idle,
@@ -5304,7 +5304,7 @@ Numbers: `swurl/RESULTS.md`, "windows that follow the path". The rule: `Bytes/So
 
 ## Memory of archives, and what's buffered (2026-12-29)
 
-Numbers: `Native7z/RESULTS.md` ("a compact catalog"), `NativeAEA/RESULTS.md`. The plan: `Writeups/Next-Work-Plan-2026-12-29.md`.
+Numbers: `Native7z/RESULTS.md` ("a compact catalog"), `NativeAEA/RESULTS.md`.
 
 - **Measure the footprint, not the resident size.** An archive that's mapped counts as resident for as long as its pages stay: the 2.65 GB that an `.aea` "needed" were 694 MB of its own (`/usr/bin/time -l`'s "peak memory footprint").
 - **The peak is often one moment.** A smaller catalog didn't lower 7z's peak at all, because the header was still decoded into a buffer that grew by copying. Its size is stated: reserve it once.

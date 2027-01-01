@@ -9,7 +9,7 @@ import Testing
 /// A framed stream's decoders start as its producer queues blocks (`WorkerStarts`): one per block, up to the count. Before,
 /// every framed stream (a `pbz` stream in an upstream source's blocks, as in AEA segments; a `pbz` file past the blocks
 /// described up front, or one whose headers don't frame it) started the count, 32 with NativeAEA's every core, for
-/// however few blocks it had (Writeups/R3-Second-Pass-Plan-2026-12-21.md). An indexed stream starts
+/// however few blocks it had (RESULTS.md, "#4 second pass"). An indexed stream starts
 /// `min(decoders, blocks)` up front, as before.
 @Suite struct BlockDecoderStartTests {
     static let text = BlockDecoderTests.text

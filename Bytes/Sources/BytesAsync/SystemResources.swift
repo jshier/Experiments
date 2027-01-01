@@ -17,7 +17,7 @@ private func schedulerAffinity(_ process: Int32, _ size: Int, _ set: UnsafeMutab
 /// for the workers and memory it can use.
 ///
 /// It says what the machine *is*, never how busy it is: two calls on one machine get the same answer.
-/// `Writeups/Decoder-Widths-Plan-2026-12-21.md` has the measurements behind its rules.
+/// The measurements behind its rules: `NativeArchives/RESULTS.md`, "The sweeps behind the rules".
 public struct SystemResources: Sendable, Hashable {
     /// Cores of one kind (`hw.perflevelN`).
     public struct CoreLevel: Sendable, Hashable {

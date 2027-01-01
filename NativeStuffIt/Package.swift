@@ -16,7 +16,7 @@ let testSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
 ]
 
-// StuffIt archives (Writeups/StuffIt-Plan-2026-12-12.md): the classic container (StuffIt 1.5–4.5) and its methods,
+// StuffIt archives: the classic container (StuffIt 1.5–4.5) and its methods,
 // then StuffIt 5, self-extractors, and StuffIt X; and Compact Pro's container, which holds what they do. The codecs are BytesCompression's, reached through `Decompressor`.
 // All Swift.
 let package = Package(

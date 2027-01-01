@@ -8,6 +8,18 @@ its experimental ones, and extraction through Disk. M1 Max, macOS 27.2, Xcode 27
 cores), so walls moved 2x between identical runs. Instructions, CPU time, mallocs, and the comparisons with 7-Zip's
 output are what this record stands on; the times are to be taken again on an idle machine.
 
+## 2026-12-31, evening: every archive against 7-Zip, all three ways (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2 to 6)
+
+`./compare --mode extract`, `test`, and `one`, the 64 archives of `native7z-speed` against `7zz` 26.07. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. Taken before the last change to files in any order ("Later the same day", below). 7-Zip's time divided by ours:
+
+| | Faster on | Geometric mean | Least | Most |
+|---|--:|--:|---|---|
+| Extracting, every core | 64 of 64 | 2.30 | 1.06, `large-lzma-aes` | 24.1, `large-bzip2` |
+| Testing, every core | 63 of 64 | 2.42 | 0.99, `large-lzma2-aes` | 47.1, `files-lz4` |
+| Extracting, one thread | 61 of 64 | 1.39 | 0.96, `code-bcj2` | 3.65, `large-deflate64` |
+
+The two behind on one thread are `code-bcj2` and `code-bcj2-aes` (142 ms and 137; 147 and 142), where 7-Zip has more CPU time than wall time, so isn't on one; a third (`code-arm64-aes`) is level. CPU time is less than 7-Zip's in each way on average: 1.32, 1.66, and 1.52 times.
+
 ## 2026-12-31: one large file, written in any order (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 7)
 
 **A single large file packed with 7-Zip's own settings took six to seven times as long as 7-Zip needs**, in every version with runs, Unwrap 1.5.0 too, and no comparison had one: the largest file in `native7z-speed` was 128 MB, one block. `unwrap extract` and `7zz x` in turn, medians of 3 to 5; peak memory in MiB:
@@ -16,7 +28,7 @@ output are what this record stands on; the times are to be taken again on an idl
 |---|--:|--:|--:|
 | 2 GB, `native7z-speed/one-file.7z`, blocks of 128 MB | 6.59 s, 775 (1.5.0: 7.15 s) | **1.06 s**, 638 | 1.16 s, 2,638 |
 | 4 GB of Xcode's platforms, blocks of 128 MB | 12.34 s, 1,363 | **1.61 s**, 1,167 | 1.77 s, 4,458 |
-| `big.7z`, 4.8 GB in runs of 16 MB | 0.74 s, 761 | **0.73 s**, 765 | 1.00 s, 45 |
+| `big.7z`, 4.8 GB in runs of 16 MB (too few runs: below, "Later the same day") | 0.74 s, 761 | **0.73 s**, 765 | 1.00 s, 45 |
 
 - **Why**: every run reserves at most `capacity / decoders` chunks (6 of 4 MiB here, 16 at most), and the file's one writer took the chunks in the file's order. A run of 32 chunks stood still after its first 6 until the writer had come to it, so that the runs decoded one after another. For the same reason `big.7z`, whose
   runs are 4 chunks, fell from 0.75 to 3.8 s between 512 and 320 MiB of chunks: no slope, a cliff where a run stops fitting.

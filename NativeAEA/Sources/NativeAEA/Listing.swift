@@ -31,7 +31,7 @@ public struct AEAReadOptions: Sendable {
 
     /// ``decodeThreads``, or as many as keep busy decoding `format` (`nil`: stored) into `output` on ``resources``: all
     /// the cores with nothing written; as many as the writes take in otherwise (LZFSE 11 and LZMA every one of an M3
-    /// Ultra's 32 for a tree of files; Writeups/Decoder-Widths-Plan-2026-12-21.md).
+    /// Ultra's 32 for a tree of files; NativeArchives/RESULTS.md, "The sweeps behind the rules").
     ///
     /// - Parameter checked: Whether each block is authenticated and checksummed too, as an AEA segment is.
     package func decoders(for format: DecompressionFormat?, into output: DecodedOutput, checked: Bool = false) -> Int {

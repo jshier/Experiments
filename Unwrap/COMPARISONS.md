@@ -8,11 +8,12 @@ in `RESULTS.md`; comparisons before 2026-12-17 are in its dated sections (2026-1
 
 **`mise run compare [SET…]`** (`Scripts/compare-cli`; `--list` names the sets: `sdk`, `xar`, `big`, `rar4`,
 `stuffit`, `packages`, `cabinets`, `lha`, `split`, `small` by default, `xcode` opt-in). Each section times old `unwrap` (default `/Applications/Unwrap.app`'s helper),
-new (the `mise run build --release` product), and each format's usual tool with hyperfine: every run on a fresh folder
+new (the `mise run build --release` product; once more with one decoder and one writer, for the tools that use one thread), and each format's usual tool and its fastest rivals with hyperfine
+(those Homebrew lacks are built by `Scripts/compare-tools`; macOS's and Homebrew's `bsdtar` run with `--nopreserveHFSCompression`, or they compress again what was stored compressed): every run on a fresh folder
 made by an untimed `--prepare` (`unwrap` expands an APFS clone beside itself, the others extract into an empty folder),
 in two passes with the commands in opposite orders, half the runs each, pooled. A command runs once to warm up, then as often as 3 seconds
 allow (`--budget`): `unwrap` 4 to 10 times, another tool 2 to 10, twice that under 0.1 s. That and hyperfine 2's own counts of instructions,
-cycles and peak memory (before 2026-12-23, three more rounds with `Tools/compare-runs`) take 20 minutes for 74 sections, where 50 took 47. A single program runs
+cycles and peak memory (before 2026-12-23, three more rounds with `Tools/compare-runs`) took 20 minutes for 74 sections (2026-12-22); with every rival and archives of 2 GB, 82 take 56 (2026-12-31). Each tool's own memory (footprint) is from a run under `time -l`, and what each wrote is compared item by item with ours. A single program runs
 without a shell; a pipeline has no counts. Output goes to `~/Scratch/unwrap-compare.noindex/DATE`:
 `info.txt` (machine, load, binaries' versions and SHA-256, tools' versions), `results.tsv`, hyperfine's JSON,
 `log.txt`, and `summary.md`, which flags a row where new is more than 5% slower and by more than old's σ, or runs more
@@ -172,6 +173,9 @@ and one writer: planning and checksums still overlap. Some rivals do less, as th
 | zip shrink-text-large | **0.029** (1.0), 5 MiB | **0.029** (1.0), 5 MiB | `7zz` 0.143 (1.0), 3 MiB; `unzip` 0.195 (1.0), 3 MiB | 4.88x | 4.98x (`7zz`) |
 | Xcode_27.3_Release_Candidate.xip | **11.140** (12.7), 1257 MiB | 79.313 (1.5), 276 MiB | `unxip -c (nor compresses)` 20.572 (6.1), 2755 MiB; `unxip (checks nothing, no dates)` 22.725 (8.7), 2854 MiB; `xip` 50.049 (3.8) | 1.85x |  |
 | Xcode_27.3_Release_Candidate.aea | 8.814 (12.6), 1237 MiB | 54.325 (1.6), 279 MiB | `xaea (LZ4 too, no dates)` **7.262** (13.6), 4932 MiB; `xaea, LZBITMAP (no dates)` 7.401 (13.8), 4854 MiB; `aa` 42.923 (9.7), 1277 MiB | 0.82x |  |
+
+**The released build** (20:38, `2026-12-31-released`; its only differences here are large 7z files): `big.7z` 0.777 ± 0.046 s, `7zz` 1.260; one 2 GB file.7z 1.064 ± 0.012, `7zz` 1.225. The README has these two, MITgcm from the recheck, and the rest from the table above. In that run `old` was 1.6.0 too (it had been installed by then), and took 0.738 ± 0.007
+for `big.7z`: that's how far the same program moves.
 
 **Where it's behind**, by the median and by the least of the runs, both:
 
@@ -344,8 +348,8 @@ nor runs 3% more instructions.
 ## 2026-12-22: 1.4.0, against 1.3.2 and every other tool
 
 Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4. Old: the released 1.3.2 (10). New: `mise run build --release` of
-today's tree, 1.4.0 (11): cabinets, LHA, Debian and RPM packages, `ar`, split sets, 7z's Zstandard, Brotli and LZ4
-(`Writeups/New-Formats-Plan-2026-12-22.md`), and read-ahead for archives not in the page cache. All sets, 10 runs (`rar4` 5,
+today's tree, 1.4.0 (11): cabinets, LHA, Debian and RPM packages, `ar`, split sets, 7z's Zstandard, Brotli and LZ4,
+and read-ahead for archives not in the page cache. All sets, 10 runs (`rar4` 5,
 `xcode` 3), two passes, on a quiet machine: `~/Scratch/unwrap-compare.noindex/2026-12-22-all/`, `-xcode/`. **No row was flagged**, so none was
 re-run.
 
@@ -390,7 +394,7 @@ every tool a fresh clone instead (below).
 | Xcode_27.3_Release_Candidate.xip | 11.353 ± 0.781 | 10.990 ± 1.008 | −3% | 1,420 G | 1,420 G | 0 | 1354 → 1342 |
 | Xcode_27.3_Release_Candidate.aea | 8.316 ± 0.313 | 8.546 ± 0.772 | +3% | 1,030 G | 1,030 G | 0 | 1256 → 1237 |
 
-- **Testing `big.7z` is 12% faster**: its LZMA2 blocks take every core (24 before; `Writeups/Decoder-Widths-Plan-2026-12-21.md`), for 17 MiB more.
+- **Testing `big.7z` is 12% faster**: its LZMA2 blocks take every core (24 before; `NativeArchives/RESULTS.md`, "The sweeps behind the rules"), for 17 MiB more.
 - Peak memory is down in nearly every row, by about the same 8–10 MiB (not looked into); MITgcm's by 38. `tar.lz4` takes 15 MiB more.
 
 **Not in the page cache** (`--cold`, `2026-12-22-cold/`): as an archive just copied, or opened after a restart.
@@ -462,7 +466,7 @@ the tools that use one.
 
 - **`unwrap` is first in every row but one**: a 3 MB cabinet, where `bsdtar` takes 14 ms to its 18 (and `unar` ties). It's start-up: `unwrap` spends
   about 21 M cycles before it opens anything, most of it Foundation and argument-parser
-  (`Writeups/New-Formats-Plan-2026-12-22.md`, "The user's decision").
+  (`NativeArchives/ARCHITECTURE.md`, "The argument-parser branch").
 - On one thread it's first against every tool on one thread, but for that row.
 
 ## 2026-12-19: archive inspection, the selection followups, and the `.aea`'s mapping, against 1.2.1 and every other tool

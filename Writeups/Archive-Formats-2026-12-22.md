@@ -2,7 +2,7 @@
 
 **Revised twice that day.** Items 2 to 6 of the morning's list (below, kept for its findings) went into 1.4.0; the six small ones the
 afternoon added or left (sparse tars, `.pkg` and `.mpkg`, 7z's and RAR's self-extractors, `winmail.dat`, Compact Pro, ZIP's Shrink, Reduce, and
-Implode) were built that evening (`Small-Formats-Plan-2026-12-22.md`). This is the list now.
+Implode) were built that evening. This is the list now.
 
 ## What's left, in priority order
 
@@ -16,7 +16,7 @@ Checked by making one of each and running `unwrap test`, by `7zz i` and Archive 
 | 3 | ARJ, Zoo, ARC; LHA's lh2, lh3, PMarc | DOS and CP/M; 10 of our LHA samples | Containers, small decoders | Medium |
 | 4 | `.msi` | Usually cabinets in a compound file; Keka reads it | The compound file and its tables | Medium |
 
-**Needs samples or reverse engineering**: StuffIt X's encryption and method 7 (`StuffIt-Plan-2026-12-12.md`); RAR 1.3's compression. **No other
+**Needs samples or reverse engineering**: StuffIt X's encryption and method 7 (`../NativeStuffIt/RESULTS.md`); RAR 1.3's compression. **No other
 user found**: 7z's LZ5, Lizard, and Brotli with large windows.
 
 **The user's call**: `.iso`. Images have been out of scope, and macOS mounts it, but The Unarchiver, Keka, BetterZip, and 7-Zip all extract
@@ -47,7 +47,7 @@ macOS 27.3.1. Demand is judgement, not measurement: no usage numbers were found.
 | 9 | ZIP Shrink, Reduce, Implode (1–6) | Three small 1990s decoders | Small | `unar`, `7zz` |
 | 10 | ARJ, Zoo, ARC | Containers; ARJ and Zoo share most of LHA's decoder, so after 6 | Medium | `7zz` (ARJ), `unar` |
 
-StuffIt's leftovers (encryption, method 7, Blend, the preprocessors) stay in `StuffIt-Plan-2026-12-12.md`: they need
+StuffIt's leftovers (encryption, method 7, Blend, the preprocessors) stay in `../NativeStuffIt/RESULTS.md`: they need
 samples or reverse engineering.
 
 ## Findings that change the work

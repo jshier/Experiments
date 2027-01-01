@@ -19,6 +19,32 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-31, evening: Base64 against simdutf and Foundation (`BytesBase64`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 falling to 4)
+
+`Tools/bench-rivals Bytes Base64Benchmarks`, three rounds in turn. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. By cycles of our best form against the best other, which is simdutf in every row that isn't won:
+
+| | Rows | Ahead | Level | Behind | Our cycles, best other = 1 |
+|---|--:|--:|--:|--:|---|
+| Encode | 9 | 0 | 0 | 9 | 1.08 to 1.48 |
+| Decode | 10 | 9 | 0 | 1 | 0.47 to 1.14 |
+| **all** | **19** | **9** | **0** | **10** | |
+
+| Behind | Cycles | Time | Against |
+|---|--:|--:|---|
+| Encode 64 B (`Bytes (BytesReader → BytesWriter)`) | 1.48 | 1.50 | simdutf |
+| Encode 40 B (`Bytes (BytesReader → BytesWriter)`) | 1.31 | 1.35 | simdutf |
+| Encode 47 B (`Bytes (BytesReader → BytesWriter)`) | 1.18 | 1.23 | simdutf |
+| Encode 1 KB (`Bytes (BytesReader → BytesWriter)`) | 1.16 | 1.16 | simdutf |
+| Decode 16 KB, 76-column lines (`Bytes ignoringWhitespace`) | 1.14 | 1.05 (level) | simdutf |
+| Encode 95 B (`Bytes (BytesReader → BytesWriter)`) | 1.13 | 1.08 | simdutf |
+| Encode 1000 B (`Bytes (BytesReader → BytesWriter)`) | 1.12 | 1.12 | simdutf |
+| Encode 16 KB (`Bytes (BytesReader → BytesWriter)`) | 1.11 | 1.11 | simdutf |
+| Encode 1 MB (`Bytes (BytesReader → BytesWriter)`) | 1.11 | 1.13 | simdutf |
+| Encode 64 MB (`Bytes (BytesReader → BytesWriter)`) | 1.08 | 1.04 (level) | simdutf |
+
+- **Decoding is ahead** but for text in lines. **Encoding is behind in every row**: 8 to 16% on 95 bytes and more, where the loop is what counts, 18 to 48% on 40 to 64 bytes, where the call and the last block are.
+- `encodedString` and `decodedBytes` take 2.1 to 2.9 (decoding) and up to 8.4 times simdutf's cycles on short input: they allocate what they return, and simdutf is given its memory. The rows with the portable kernel are another build's business and left out.
+
 ## 2026-12-31: Base64 in lines, a line at a time (`BytesBase64`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 `Tools/bench-rivals Bytes Base64Benchmarks 'Decode 16 KB, 76.*'`, thousands of cycles and instructions of the row's iteration:
@@ -284,7 +310,7 @@ What a transfer costs beside its packets: waking up, and system calls. Measured 
 
 ## 2026-12-27: a stream a message, datagrams, reliable resets (`BytesQUIC`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other agents building)
 
-For WebTransport (`Writeups/HTTP-WebSocket-WebTransport-Plan-2026-12-27.md`, 3a). `CryptoBenchmarks`' QUIC rows, with AES-128-GCM unless they say otherwise: the fewest instructions of
+For WebTransport. `CryptoBenchmarks`' QUIC rows, with AES-128-GCM unless they say otherwise: the fewest instructions of
 a run's iterations; the old code ran the new stream rows in a copy of the package. No times: the machine was at work.
 
 | Row | Before | Now |
@@ -480,7 +506,14 @@ What it costs, before and after (p50):
 | TLS client, 4 MB sent / received | the same | the same |
 
 Before and after ran one after the other, with other builds going: go by the instructions. Making a cipher clears its locals: an AES key 1,979 → 2,130 instructions, a CBC decryptor 2,563 → 2,719, sealing with a new GCM key 6,169 → 6,496. Allocation
-thresholds, `codegen-gates.tsv` (79), and `ct-gates.tsv`: all as before. Reasons and design: `Writeups/Secret-Clearing-Plan-2026-12-24.md`.
+thresholds, `codegen-gates.tsv` (79), and `ct-gates.tsv`: all as before.
+
+**What clearing doesn't promise:** copies that a caller makes (a `sharedSecret`, a `rawRepresentation`, a password as `String`); copies on another thread's stack, if a connection moves between threads (only the one it ends on is cleared; lanes that seal in parallel clear their own); registers,
+and what the system spills of them; padding, which can carry up to seven bytes of a secret that was on the stack before; a process that's killed or leaves by `_exit`.
+
+- **Not cleared on purpose**: passwords handed over as `String`; `HMAC`'s inner digest (it gives away neither key nor MAC, and costs 4% of a short one); HTTP/2 output not yet sent when a connection dies.
+- **Checked only by reading**: swurl's `-Z`, proxies, SOCKS, and client certificates (its other paths were scanned: the password was found in ten of ten scenarios before, in none after); the archive packages, but for RAR's reader and ZIP's failed start, which have tests.
+- **Decided against**: a heap box for each key (mallocs for each connection and entry), clearing after every record (0.4 µs each, and the key is in use anyway), and `mlock`.
 
 ## 2026-12-24: short TLS records (`BytesCrypto`; `short-before` → `short-after`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
@@ -579,8 +612,7 @@ below that, and by 16 in portable builds.
 `CodePage932`'s table is 18.8 KB of constant data. Its `Evidence` was tried on 40 French, German, Spanish, and Nordic words in code pages 437 and 850, Latin-1,
 and Mac Roman, each alone and all together: none is taken for Japanese; of ten Japanese names, eight are alone, and all ten together.
 
-
-## 2026-12-21: `CryptoBenchmarks`, BytesCrypto's rows in one target (G3/G4 of `Writeups/BytesCrypto-Plan-2026-12-21.md`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4, other agents building: counts only)
+## 2026-12-21: `CryptoBenchmarks`, BytesCrypto's rows in one target (M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4, other agents building: counts only)
 
 **Where the rows went.** BytesCrypto's benchmarks are the `CryptoBenchmarks` target here
 (`Benchmarks/CryptoBenchmarks/`, `./bench --target CryptoBenchmarks`). They were:
@@ -629,7 +661,7 @@ fourth 1.2 s run would pass 5 s; the same code as 2^14).
 
 ## 2026-12-21: SE-0525 safe loads (Bytes core) (`bc-se525-before` → `bc-se525-after`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
 
-Wave 0 of `Writeups/BytesCrypto-Plan-2026-12-21.md` (E2, E3 for Bytes' core). The rule: convert only where SE-0525's
+In Bytes' core. The rule: convert only where SE-0525's
 checked form (`RawSpan.chunks(of: InlineArray<n, UInt8>.self)` read by `bitCast`, or `load`/`storeBytes`) compiles the
 same or better. One run each, under other agents' load: judge by instructions. New rows: `Adler-32 checksum(_:)` at
 16 B, 64 B (512 Ki checksums an iteration) and 1 MB (32 an iteration). `bc-se525-after` measured the views, since
@@ -664,7 +696,7 @@ reverted.
 
 ## 2026-12-20: small CRC-32, short-match copies without division, SE-0524 (`ci-w0-before` → `ci-w0-after`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
 
-Wave 0 of `Writeups/Codec-Improvements-Plan-2026-12-20.md` (items #3, C5, SE-0524). One run each, the machine
+Three items of the codecs' round of 2026-12-20. One run each, the machine
 otherwise lightly loaded (load ~3): instructions are exact, times ±5–10%. The CRC rows are 512 Ki checksums of the
 same input per iteration (new rows, added before the baseline), so they measure back-to-back throughput, where
 out-of-order execution overlaps one call's chain with the next.
@@ -731,7 +763,7 @@ touched: no time claims.
 
 ## 2026-12-11, mallocs round A1: lazy `WaiterQueue`, `forEachClaimed` by the work, one-allocation `RawStorage` (baselines `a1-before` → `a1-after`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under other agents' load: counts only)
 
-Plan: `Writeups/Malloc-Syscall-Plan-2026-12-11.md` (A1, "Decisions after review").
+Lessons: `LESSONS.md`, "Mallocs and system calls toward zero".
 
 - **`WaiterQueue`**: the oldest element waits in a slot of its own; the ring behind it is made the first time two
   wait at once, at the capacity `init` reserved (it doubled up from 1 before the plan's review caught it), and doubles
@@ -937,7 +969,7 @@ cloned beside it with its BoringSSL target made a product); p50:
 
 ## 2026-11-28, latest: ECDSA signing, RSA-PSS, SHA-224, and constant time checked (M1 Max)
 
-Writeups/Codecs-Crypto-Plan-2026-11-28.md, phase 3. Signing, RSA-PSS, and SHA-224 are `package` (no client outside
+Signing, RSA-PSS, and SHA-224 are `package` (no client outside
 Bytes), so their rows are in `BytesBenchmarks` here (baseline `cc-phase3`; SHA-224's numbers below were measured in
 BytesCompression's `CompressionBenchmarks`, baseline `cc-sha224`, before it became `package` and its rows moved here).
 
@@ -977,8 +1009,8 @@ secrets go through it).
 
 ## 2026-11-28, later: one AEAD protocol for TLS and HPKE; fixed-size key forms; `SecretBytes` (M1 Max)
 
-Writeups/Codecs-Crypto-Plan-2026-11-28.md, phase 2 (baselines `cc-before-aead` → `cc-after-aead` in
-BytesCompression's `CompressionBenchmarks`). TLS's and HPKE's ciphers dispatch through one `KeyedAEAD` enum and one
+(Baselines `cc-before-aead` → `cc-after-aead` in
+BytesCompression's `CompressionBenchmarks`.) TLS's and HPKE's ciphers dispatch through one `KeyedAEAD` enum and one
 nonce helper; ChaCha20-Poly1305 compares tags with `constantTimeEquals`; X.509 and PEM compare names with
 `bytesEqual`. Instructions are the same on all 28 AEAD, TLS, and HPKE rows (AES-128-GCM seal 16 KB 2.976 M, ChaCha
 seal 16 KB 8.774 M, HPKE open 1.97 M, TLS seal 4 MB 13 M AES and 36 M ChaCha); the four allocation gates stay at 0.
@@ -2256,7 +2288,6 @@ over Bytes'. Instructions are exact (in millions, so to about 0.1/B here).
 | Apple seg255 (16.0 MB) | 160 | 124 | 129 | **1.29x** | **1.24x** | 70.8 | 65.1 | 58.9 |
 | Apple seg60 (16.0 MB) | 430 | 323 | 357 | **1.33x** | **1.21x** | 26.0 | 23.5 | 21.0 |
 
-
 Faster than both on every input: 1.09–1.28x Compression and 1.18–1.70x liblzma. On the Apple segments, 1.14–1.24x
 Compression in this run; the interleaved harness below, which alternates the decoders in one process, measures
 1.21–1.24x on all five (seg0 112 against 90 MB/s, seg60 435 against 357, seg130 226 against 186, seg200 431 against
@@ -2286,7 +2317,6 @@ Silesia rows −2 to −13% instructions, the Apple segments (no check) unchange
 | 7. Normalization deferred into the next bit (shift chosen before the multiply) | 37.6 / 10.3 / 28.0 | 107.7 / 26.8 / 75.7 |
 | 8. Children loaded ahead in every tree (lengths, slots, reverse trees) | 36.7 / 9.4 / 25.8 | 108.8 / 27.5 / 76.4 |
 | 9. Literal and matched-literal trees written out | 36.1 / 9.3 / 25.3 | 99.7 / 26.0 / 71.1 |
-
 
 Not kept:
 

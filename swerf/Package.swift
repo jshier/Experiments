@@ -16,7 +16,7 @@ let commonSettings: [SwiftSetting] = [
 // Everything but the tests: every `unsafe` expression marked, with its reason.
 let strictSettings: [SwiftSetting] = commonSettings + [.strictMemorySafety()]
 
-// iperf3 in Swift: client and server (Writeups/Swerf-Plan-2026-12-24.md).
+// iperf3 in Swift: client and server.
 let package = Package(
     name: "swerf",
     platforms: [.macOS(.v27)],

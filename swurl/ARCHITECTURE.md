@@ -1,6 +1,6 @@
 # swurl's design
 
-Decisions and their reasons. The plan they came from, and its review: `../Writeups/Swurl-Plan-2026-12-23.md`. Numbers: `RESULTS.md`.
+Decisions and their reasons. Numbers: `RESULTS.md`.
 
 ## Where things are
 
@@ -115,12 +115,26 @@ serves TCP and QUIC.
     A request that isn't idempotent isn't made again after its connection was in doubt, however that ends (`ParallelTransfer.wasDoubted`): the server may have had it, and only the answer been lost. Undoubted, a kept connection's reset has it repeated, as curl does. The 15 s are a timer of ours, not `TCP_RXT_CONNDROPTIME`: it's one rule for all three protocols.
 - **A connection that nobody needs yet** (`AsyncClient.prepareConnection`; ParallelPreparation.swift) is made by the same kind of job. The first request that comes while it's made waits for it, over HTTP/1.1 too. It's a hint: nobody hears how it went. When the client goes, so do these jobs' handshakes.
 - **How long a connection was idle is told by a clock that goes on while the Mac sleeps** (`SessionStore.time`, `CLOCK_MONOTONIC_RAW`), for QUIC's own idle timeout too: the usual one stands still, and after a night "idle for 10 s" would be wrong.
-- **For one backend** (`TransferOptions.api`): one connection for everything, so HTTP/2, or HTTP/3 where the backend has it, for the round trip less. `.own` for the UDP socket: one connection has nothing to share. The table is in RESULTS.md, 2026-12-29.
+- **For one backend** (`TransferOptions.api`): one connection for everything, so HTTP/2, or HTTP/3 where the backend has it, for the round trip less. `.own` for the UDP socket: one connection has nothing to share, and a datagram from a socket that isn't connected costs 7.6 µs, not 3.6. (Load balancers that choose by addresses send all of a shared socket's connections to one place.) The table is in RESULTS.md, 2026-12-29.
 - **A least speed is looked at once a second** (`checkSlowness`), a highest one in every turn of the loop (`isPaced`): `api` has the first for every request. Where silence is watched, an upload's speed is that at which it arrives (`Arrival`: TCP's acknowledged bytes up to the request's last, or the QUIC stream's), not that at which
   the system or QUIC takes it: either may hold all of a small one, and be minutes sending it. The command counts as curl does.
 - **A cancelled request ends where it is** (`ParallelClient.cancel`): it's taken from whatever list it waits in, its stream is reset, or its connection closed; a response that's all there stands,
   but nothing follows it. A connection being made that nobody else waits for is aborted (`HandshakeAbort`), and doesn't count for its host any more, though its thread does until it's done: `getaddrinfo` can't be ended.
-- **A streamed body is kept as it was sent, and decoded by its reader** (`ResponseBody`): a receive of zstd can be gigabytes. The loop adds what comes to the request's buffer; once a quarter of
+  What cancelling does, by where the request is:
+
+  | Where | What happens |
+  |---|---|
+  | *start* not seen yet, or `upcoming` | never started; answered directly (it isn't in `running`, so not through `end`) |
+  | `unplaced`, `waitingForHost`, a QUIC connection's `waiting` | taken out of the list, ended |
+  | its connection is being made | ended; if nobody else wants the connection, the attempt is **aborted** (as `HandshakeAbort` does for WebSockets), and gives its host's place back at once |
+  | early data with a helper | ended; the helper's connection is closed when it's done. The request may still reach the server after `await` returned: documented |
+  | under way on HTTP/2, HTTP/3 | the stream is reset; the others go on |
+  | under way on HTTP/1.1 | the connection is closed |
+  | ended, `settle` not reached | complete: the result is there. Anything that would go on: cancelled |
+  | over | nothing: its number is gone |
+
+  Early data is the case to know: the request may still reach the server after `await` has returned.
+- **A streamed body is kept as it was sent, and decoded by its reader** (`ResponseBody`): a receive of zstd can be gigabytes (128 KB of output take 4 bytes). The loop adds what comes to the request's buffer; once a quarter of
   `bodyBufferSize` is there unread it holds the server back, and the reader, who exchanges his buffer for that one, says when to go on. So neither allocates for a piece. Transfers held back count
   neither for `maximumCount` nor, over HTTP/1.1, for their host's connections, and nobody waits for a stream on a QUIC connection where all are (`ParallelClient.didHoldBack`): what they'd keep from
   starting may be what their readers wait for. `maximumPausedCount` bounds them instead, asked when a head comes: a body that's held back later than that isn't refused.
@@ -188,7 +202,7 @@ serves TCP and QUIC.
 - **A chain found good isn't checked again for five minutes** (`AcceptedChains`), for the same host, if each byte of it is the same and the time is still within every certificate's of the path. The verifier and what it accepted are one thing (`TrustedRoots.Judge`), handed out together,
   so other roots never see it. Not remembered: refusals, what macOS vouched for (`SystemTrust`), anything with revocation lists, which have times of their own. Looked at every time: that the server has the key (CertificateVerify), a pinned key, `--cert-status`. It's for connections
   without a ticket: after the first, those are resumed and have no certificates at all.
-- **A body in memory is sent from where it is** (`UploadWindow`): HTTP/2 seals it from the caller's array, HTTP/3 copies it once, into the ring QUIC sends again
+- **A body in memory is sent from where it is** (`UploadWindow`): HTTP/2 seals it from the caller's array, HTTP/3 copies it once, into the blocks QUIC sends again
   from. The window holds the array by a reference and lets go of it on every way out of a request, or a kept connection would keep the caller's body. Files and streams are read into
   its 256 KB buffer.
 - **An upload's batches of records grow** (`Connection.growBatch`): 128 KB at first, up to 512 KB once the socket has taken a full one whole, and back to 64 KB when the request is
@@ -238,6 +252,17 @@ and no time that shows, so there's no module of their own.
   its own. Only peers with more than 64 KB are counted, by the memory they really take (`ByteBuffer.heldByteCount`): a frame that's only announced has room, whose pages come with its bytes. A message that isn't whole has ten minutes (`messageTimeout`), and the connection says
   whether there's one, as its first frame may leave nothing in any buffer; one that has been given owes nothing, whatever memory it leaves. Peers are in chunks that never move (`WebSocketPeers`).
 - **A handshake runs on a thread of its own for tasks** (`connectOnThread`), since it's the blocking client's; cancelling shuts its socket down (`HandshakeAbort`), and wakes a connect that polls, TCP's or QUIC's, through the pipe it makes when first polled. Only looking up a name can't be cut short: `getaddrinfo` can't be.
+
+## Left out on purpose
+
+- **TLS**: the CBC suites (MAC-then-encrypt; they'd have forward secrecy with ECDHE), RSA key exchange and finite-field Diffie-Hellman, CCM, X448, ECH, compressed certificates, ML-DSA.
+- **Authentication**: NTLM, Negotiate, Kerberos, SRP.
+- **curl's options**: `--crlf`, `--tcp-fastopen`, `--mptcp`, `--vlan-priority`, `--ech`, `--ssl-sessions`, `--dns-*` (curl has them with c-ares only), `--proxy-http3`, and the protocols that aren't HTTP. `~/.curlrc` isn't read unless it's named (`-K`).
+- **Trust**: macOS is asked when no roots are named (the user's decision, 2026-12-24): `/etc/ssl/cert.pem` lacks some newer ones (Sectigo E46, GlobalSign R46), and of 60 well-known sites three were refused.
+- **All waiting requests as early data** (`AsyncClient`): it would save 20 responses one round trip of four, and each of the many would need a result, a deadline, a cancellation, and a 425 of its own on a connection that another thread works on. As it is, early data takes the one request the connection was made for: 20 at once take 84.4 ms with it and 84.6 without.
+- **Noticing a change of networks at once** (the system's path updates): a connection in doubt is noticed soon enough to begin with.
+
+Not built: host names beyond ASCII (no IDNA anywhere here), a public suffix list for cookies, several WebTransport sessions on one connection, a `shutdown()` for `AsyncClient` (its `deinit` ends it; tests have a hook).
 
 ## The command (`SwurlCommand`)
 

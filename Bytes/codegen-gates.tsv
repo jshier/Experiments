@@ -36,7 +36,7 @@ BytesCrypto	RSAModulus\.square\(	umulh,adcs,cinc	bl,brk	RSA's square: the cross 
 BytesCrypto	RSAModulus\.readTable\(	bit,cmeq	bl,brk	RSA signing's constant-time table read: every entry visited in vectors, the wanted one selected by a mask, no spills	\[sp
 BytesCrypto	RSAModulus\.reduce\(	umulh,adcs,cinc	bl,brk	RSA's Montgomery reduction: four rows of n to a window (85 instructions, 8 cinc), no spills in the window loop (the pass loop has 6–8, once a pass)	\[sp
 BytesCrypto	RSAModulus\.toMontgomery\(	umulh,adcs,sbcs	bl,brk	RSA's long division into Montgomery form: x·2⁶⁴ − q·n′ four limbs at a time (the only loop with sbcs and umulh), no spills in that loop (the digit loop around it has 4)	\[sp
-# P-256's field and order inversions (2026-12-21, #16 and #13b of Writeups/BytesCrypto-Plan-2026-12-21.md): their squaring
+# P-256's field and order inversions (2026-12-21): their squaring
 # loops are the products' straight-line code repeated, so a loop gate sees the product: Builtin carry chains, no flags saved
 # through general registers (mrs/msr NZCV), no calls, no stack operands. P-384's Residue.power still has 56 mrs/msr (its
 # 6-limb square's UInt128 carries), so it isn't gated.
@@ -58,7 +58,7 @@ Bytes	RawSpan\.firstByteOffset\(of:from:\)	vector128	bl,blr	Substring search: fi
 Bytes	static _ASCIIDigits\.checkedValue\(of:\)	ldrb	bl,blr	Decimal fields: digits loaded by byte(at:) inline, no calls
 Bytes	static _ASCIIDigits\.octalField\(	ldrb	bl,blr	Octal fields (tar, ar): byte(at:) inline, no calls
 Bytes	static CRC32\.updateRegister\(_:bytes:\)	crc32x,ldp	bl,brk	CRC-32 of a span through the register: 16-byte blocks by a chunks(of:) view (SE-0525, 2026-12-21), two crc32x, no traps
-# BytesCrypto's remaining gates (2026-12-21, G1 of Writeups/BytesCrypto-Plan-2026-12-21.md): the rows of
+# BytesCrypto's remaining gates (2026-12-21): the rows of
 # CryptoComparison/codegen.txt that weren't here (retired), and the kernels nobody gated. A third field of `none` or
 # `nobranch` checks whole functions by Tools/calls: no call to a callee matching the fourth field, or no conditional
 # branch whose mnemonic does. The two `none` rows' patterns: the crypto types' functions, and the hot ones (table

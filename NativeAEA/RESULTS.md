@@ -231,7 +231,7 @@ lowered to the new counts:
 
 BytesCompression's `ParallelStreamSource` and `ParallelBlockDecoder`'s framed streams now start a decoder per unit or
 block queued, up to `decodeThreads`, rather than all of them up front. The numbers and the design are in
-`../BytesCompression/RESULTS.md` ("2026-12-21: #4 second pass") and `../Writeups/R3-Second-Pass-Plan-2026-12-21.md`.
+`../BytesCompression/RESULTS.md` ("2026-12-21: #4 second pass").
 NativeAEA's sources needed no change. Mallocs per extraction:
 
 | Row (`thresholds`) | Before | After |

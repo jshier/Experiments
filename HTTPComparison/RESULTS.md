@@ -4,6 +4,85 @@ HTTPBytes against the HTTP code of C, C++, Rust, and Zig that's written to be fa
 
 Each cell is ns / instructions / cycles for one unit of work: the least of 15 rounds in which everyone takes turns, another one first each round. One core, half a second each in all. The least of a row is in bold. Allocations are counted in a run of their own. Before anything is timed, everyone's result has to be the same: every field's place and length, the status or target, and the head's length; every slice of a body, or every byte of a decoded copy; what's decoded against the corpus itself; what an encoder wrote, decoded by HTTPBytes to the sets it was given; the fields and bytes of every exchange.
 
+## 2026-12-31: everything on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7.5 falling to 3.5)
+
+One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. The first run on this Mac. **HTTPBytes is first in 35 of the 39 rows**; the instructions are the M1 Max's (below) within 0.5% in most, so the order is too.
+
+Where it isn't, by cycles:
+
+- **Tiny requests of 38 B**: hparse 1.99 times as fast, cursed-http 1.09. hparse checks less.
+- **HTTP/2, 16 MB received**: cursed-http 1.05 times. 1,000 exchanges are level (692 and 690 cycles), with 19% more instructions.
+- **Chunks of 16 B to 4 KB, varied**: httparse's sizes 1.38 times (1.03 on the M1 Max): a wrong guess costs the same, and the rest got faster. It reads sizes and decodes no body.
+
+Two differences in what's compared, since the tables below: encoding from text is the row that's ranked now, as everybody else's input is text (the one that had its names identified before is shown beside it), and cursed-http's copying decoder of chunks was added.
+
+| HTTP/1 heads: ns / instructions / cycles | per  | HTTPBytes                      | cursed-http         | picohttpparser       | llhttp              | httparse            | hparse                        | verilith-http      | verilith-http as httparse |
+|------------------------------------------|------|-------------------------------:|--------------------:|---------------------:|--------------------:|--------------------:|------------------------------:|-------------------:|--------------------------:|
+| 401 requests, 232 KB                     | head | **52.0** / **1,160** / **210** | 73.6 / 1,376 / 297  | 167 / 4,555 / 674    | 173 / 3,950 / 697   | 111 / 1,793 / 449   | 246 / 1,320 / 994             | 71.9 / 1,576 / 290 | 79.8 / 1,739 / 322        |
+| 383 responses, 365 KB                    | head | **87.6** / **1,895** / **354** | 101 / 2,387 / 403   | 254 / 6,995 / 1,023  | 271 / 6,260 / 1,096 | 184 / 2,959 / 741   | 489 / 2,352 / 1,977           | 133 / 2,932 / 536  | 141 / 3,147 / 570         |
+| top-1k, 3,533 requests                   | head | **108** / **2,176** / **435**  | 159 / 2,894 / 640   | 359 / 9,049 / 1,451  | 364 / 7,592 / 1,471 | 251 / 3,373 / 1,015 | refused                       | refused            | 173 / 3,396 / 699         |
+| top-1k, 2,054 responses                  | head | **152** / **2,899** / **612**  | 167 / 3,558 / 673   | 519 / 13,226 / 2,097 | 475 / 8,828 / 1,916 | 334 / 4,657 / 1,349 | refused                       | 230 / 4,554 / 931  | 237 / 4,835 / 958         |
+| tiny requests, 38 B                      | head | 11.9 / 361 / 44.8              | 10.6 / 294 / 41.3   | 14.6 / 426 / 55.7    | 36.8 / 900 / 149    | 14.1 / 409 / 53.1   | **5.86** / **198** / **22.5** | 12.9 / 419 / 48.7  | 14.2 / 463 / 53.2         |
+| requests of 20 fields of 128 B           | head | **182** / **3,752** / **736**  | 264 / 4,212 / 1,068 | 593 / 17,692 / 2,400 | 336 / 9,210 / 1,357 | 244 / 5,404 / 988   | 1,425 / 5,337 / 5,759         | refused            | 235 / 5,438 / 949         |
+
+| HPACK decoded: ns / instructions / cycles | per     | HTTPBytes                       | cursed-http         | ls-hpack                           | nghttp2                             | loona-hpack                                | httlib-hpack                           |
+|-------------------------------------------|---------|--------------------------------:|--------------------:|-----------------------------------:|------------------------------------:|-------------------------------------------:|---------------------------------------:|
+| 401 requests                              | section | **233** / **2,748** / **940**   | 312 / 3,944 / 1,260 | 416 / 5,224 / 1,683 (0.35 mallocs) | 562 / 6,014 / 2,270 (2.39 mallocs)  | 39,024 / 540,231 / 157,734 (124 mallocs)   | 1,675 / 26,515 / 6,765 (43.0 mallocs)  |
+| 383 responses                             | section | **399** / **4,947** / **1,613** | 549 / 7,086 / 2,219 | 735 / 8,929 / 2,968 (4.09 mallocs) | 979 / 11,001 / 3,954 (9.64 mallocs) | 93,276 / 1,226,449 / 377,322 (330 mallocs) | 2,594 / 42,768 / 10,487 (67.6 mallocs) |
+| story 30, 646 responses                   | section | **229** / **3,398** / **927**   | 321 / 4,964 / 1,297 | 427 / 6,363 / 1,727 (3.07 mallocs) | 545 / 7,498 / 2,197 (7.68 mallocs)  | 67,094 / 888,339 / 263,898 (273 mallocs)   | 1,529 / 27,546 / 6,177 (56.5 mallocs)  |
+
+| HPACK encoded: ns / instructions / cycles | per     | HTTPBytes from text             | HTTPBytes, store made too | HTTPBytes, names identified before (not ranked) | nghttp2                             | cursed-http          | ls-hpack                            | loona-hpack                         | httlib-hpack                           |
+|-------------------------------------------|---------|--------------------------------:|--------------------------:|------------------------------------------------:|------------------------------------:|---------------------:|------------------------------------:|------------------------------------:|---------------------------------------:|
+| 401 requests                              | section | **193** / **5,016** / **735**   | 417 / 9,935 / 1,648       | 160 / 4,145 / 628                               | 297 / 6,528 / 1,155 (1.71 mallocs)  | 423 / 7,421 / 1,704  | 385 / 7,307 / 1,555 (2.34 mallocs)  | 543 / 12,685 / 2,194 (0.02 mallocs) | 1,864 / 40,212 / 7,523 (38.9 mallocs)  |
+| 383 responses                             | section | **325** / **7,804** / **1,269** | 590 / 13,771 / 2,354      | 283 / 6,608 / 1,095                             | 724 / 13,858 / 2,892 (9.87 mallocs) | 658 / 10,452 / 2,659 | 620 / 10,675 / 2,494 (4.99 mallocs) | 863 / 20,333 / 3,479 (0.09 mallocs) | 2,669 / 59,569 / 10,770 (60.1 mallocs) |
+| story 30, 646 responses                   | section | **239** / **5,597** / **925**   | 481 / 10,735 / 1,889      | 201 / 4,700 / 789                               | 521 / 9,491 / 2,098 (7.44 mallocs)  | 453 / 7,494 / 1,828  | 449 / 7,796 / 1,809 (4.54 mallocs)  | 969 / 21,323 / 3,897 (0.09 mallocs) | 2,649 / 54,882 / 10,672 (50.8 mallocs) |
+
+| HTTP/2 client: ns / instructions / cycles | per         | HTTPBytes                     | nghttp2                            | cursed-http                   | h2                                    |
+|-------------------------------------------|-------------|------------------------------:|-----------------------------------:|------------------------------:|--------------------------------------:|
+| 1,000 exchanges                           | exchange    | 178 / 4,625 / 692             | 366 / 7,998 / 1,481 (7.00 mallocs) | **172** / **3,899** / **690** | 1,050 / 20,875 / 4,074 (10.0 mallocs) |
+| 16 MB received                            | 16 KB frame | 6.97 / 156 / 26.3             | 19.3 / 531 / 74.4                  | **6.61** / **148** / **25.1** | 543 / 8,241 / 2,192 (3.00 mallocs)    |
+| 16 MB sent                                | 16 KB frame | **11.8** / **336** / **44.4** | 24.6 / 620 / 93.3 (0.01 mallocs)   | 231 / 3,243 / 933             | 164 / 3,835 / 630 (0.01 mallocs)      |
+
+| Chunked body, 1 MB: ns / instructions / cycles | per   | HTTPBytes                      | llhttp            | httparse's sizes           | picohttpparser (copies) | cursed-http (copies) | verilith-http (copies) |
+|------------------------------------------------|-------|-------------------------------:|------------------:|---------------------------:|------------------------:|---------------------:|-----------------------:|
+| chunks of 64 B                                 | chunk | **1.59** / **49.0** / **6.02** | 6.95 / 162 / 28.0 | 3.47 / 86.0 / 14.0         | 5.82 / 158 / 22.5       | 4.79 / 160 / 18.0    | 17.0 / 300 / 67.6      |
+| chunks of 1 KB                                 | chunk | **1.89** / **49.6** / **7.06** | 7.33 / 185 / 29.4 | 4.99 / 104 / 20.1          | 31.3 / 529 / 124        | 13.7 / 346 / 53.0    | 37.2 / 694 / 150       |
+| chunks of 4 KB                                 | chunk | **1.63** / **51.2** / **6.39** | 8.04 / 210 / 32.4 | 5.51 / 123 / 22.3          | 115 / 1,697 / 462       | 56.7 / 934 / 227     | 118 / 1,886 / 477      |
+| chunks of 16 B to 4 KB, varied                 | chunk | 7.03 / **89.0** / 28.4         | 20.1 / 175 / 81.3 | **5.15** / 96.7 / **20.6** | 19.4 / 345 / 78.5       | 13.0 / 256 / 52.0    | 33.0 / 500 / 133       |
+
+| QPACK decoded: ns / instructions / cycles | per     | HTTPBytes                       | cursed-http            | ls-qpack                            | nghttp3                               | quiche                                |
+|-------------------------------------------|---------|--------------------------------:|-----------------------:|------------------------------------:|--------------------------------------:|--------------------------------------:|
+| 401 requests, static                      | section | **463** / **5,749** / **1,869** | 735 / 8,454 / 2,973    | 718 / 9,214 / 2,900                 | 1,439 / 12,757 / 5,811 (8.55 mallocs) | 1,650 / 23,652 / 6,667 (26.8 mallocs) |
+| 383 responses, static                     | section | **714** / **8,338** / **2,889** | 1,043 / 11,380 / 4,219 | 1,089 / 12,332 / 4,398              | 2,115 / 18,214 / 8,556 (12.8 mallocs) | 2,339 / 32,237 / 9,451 (32.8 mallocs) |
+| 401 requests, 4 KB table                  | section | **219** / **2,959** / **885**   | 319 / 3,958 / 1,288    | 405 / 5,236 / 1,630 (0.26 mallocs)  | 612 / 6,123 / 2,474 (2.32 mallocs)    |                                       |
+| 383 responses, 4 KB table                 | section | **225** / **3,489** / **908**   | 390 / 5,243 / 1,572    | 522 / 6,471 / 2,112 (0.83 mallocs)  | 676 / 7,606 / 2,733 (4.36 mallocs)    |                                       |
+| fb-resp-hq by nghttp3, 4 KB table         | section | **511** / **6,361** / **2,067** | 783 / 9,204 / 3,160    | 901 / 10,728 / 3,632 (3.05 mallocs) | 1,467 / 13,699 / 5,918 (10.2 mallocs) |                                       |
+
+| QPACK encoded: ns / instructions / cycles | per     | HTTPBytes from text              | HTTPBytes, names identified before (not ranked) | cursed-http          | ls-qpack                              | nghttp3                             | quiche               |
+|-------------------------------------------|---------|---------------------------------:|------------------------------------------------:|---------------------:|--------------------------------------:|------------------------------------:|---------------------:|
+| 401 requests, static                      | section | **290** / **7,322** / **1,092**  | 270 / 6,993 / 1,036                             | 365 / 8,185 / 1,450  | 628 / 13,675 / 2,507 (0.01 mallocs)   | 445 / 10,570 / 1,723                | 463 / 10,647 / 1,765 |
+| 383 responses, static                     | section | **426** / **10,653** / **1,639** | 390 / 10,140 / 1,526                            | 595 / 11,805 / 2,383 | 864 / 18,614 / 3,442 (0.01 mallocs)   | 677 / 15,286 / 2,582                | 730 / 16,278 / 2,754 |
+| 401 requests, 4 KB table                  | section | **220** / **5,375** / **852**    | 204 / 5,043 / 796                               | 410 / 7,276 / 1,654  | 1,402 / 22,980 / 5,640 (0.30 mallocs) | 380 / 8,756 / 1,477 (4.58 mallocs)  |                      |
+| 383 responses, 4 KB table                 | section | **294** / **6,863** / **1,170**  | 266 / 6,348 / 1,069                             | 631 / 10,166 / 2,548 | 2,380 / 37,008 / 9,549 (0.83 mallocs) | 518 / 11,102 / 2,072 (5.65 mallocs) |                      |
+
+| HTTP/3 client: ns / instructions / cycles | per         | HTTPBytes                     | nghttp3                             |
+|-------------------------------------------|-------------|------------------------------:|------------------------------------:|
+| 1,000 exchanges                           | exchange    | **203** / **5,345** / **794** | 454 / 10,134 / 1,802 (8.00 mallocs) |
+| 1,000 exchanges, table                    | exchange    | **214** / **5,294** / **818** | 405 / 8,796 / 1,588 (5.00 mallocs)  |
+| 16 MB received                            | 16 KB frame | **5.01** / **110** / **20.2** | 9.14 / 199 / 35.4                   |
+| 16 MB sent                                | 16 KB frame | **17.6** / **454** / **69.0** | 47.3 / 1,137 / 182 (0.01 mallocs)   |
+
+| Field values and URLs: ns / instructions / cycles                                             | per   | HTTPBytes                                   | httpdate         | ada                               | url                                | cookie              | sfv                              |
+|-----------------------------------------------------------------------------------------------|-------|--------------------------------------------:|-----------------:|----------------------------------:|-----------------------------------:|--------------------:|---------------------------------:|
+| dates read (Date, Last-Modified)                                                              | date  | **8.73** / **222** / **34.0**               | 35.1 / 798 / 141 |                                   |                                    |                     |                                  |
+| dates written                                                                                 | date  | **13.2** / **320** / **53.1**               | 26.4 / 567 / 105 |                                   |                                    |                     |                                  |
+| URLs of requests (ada and url normalize by WHATWG; HTTPURL follows curl's rules, and doesn't) | URL   | **36.6** / **835** / **148** (0.35 mallocs) |                  | 49.8 / 1,064 / 201 (0.81 mallocs) | 414 / 8,585 / 1,675 (1.00 mallocs) |                     |                                  |
+| cookies (Cookie)                                                                              | field | **60.2** / **1,328** / **244**              |                  |                                   |                                    | 266 / 4,435 / 1,070 |                                  |
+| Priority                                                                                      | field | **12.8** / **345** / **50.2**               |                  |                                   |                                    |                     | 17.2 / 420 / 69.1                |
+| dictionary of 6 members                                                                       | field | **98.2** / **2,525** / **383**              |                  |                                   |                                    |                     | 154 / 3,835 / 605 (1.00 mallocs) |
+| list of 5 members                                                                             | field | **67.5** / **1,669** / **271**              |                  |                                   |                                    |                     | 102 / 2,387 / 412                |
+
+
 ## 2026-12-28: Rust 1.101 for 1.100.1 changes nothing (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4.1)
 
 The program as recorded below against one built again with everything as it is today (Rust 1.101.0; nghttp3 1.20.0 and the rest were current already), in turn (old, new, new, old), the better of each one's two runs, by cycles:

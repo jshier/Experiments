@@ -123,8 +123,8 @@ the same wall). The small files' gap isn't the coders': the same tree in LZMA2 i
 
 ## 2026-12-21: decoders from a description of the machine (M3 Ultra 24P+8E, 256 GB, macOS 27.3, idle; `Fixtures/DecoderWidths`)
 
-Each format asks `ArchiveOptions.resources` for its decoders and memory (ARCHITECTURE.md, §2; the plan and the sweeps
-behind the rules: `../Writeups/Decoder-Widths-Plan-2026-12-21.md`). Old defaults (32 decoders; 24 for 7z and RAR) against
+Each format asks `ArchiveOptions.resources` for its decoders and memory (ARCHITECTURE.md, §2; the sweeps
+behind the rules are below). Old defaults (32 decoders; 24 for 7z and RAR) against
 new, medians of 3–5 rounds, the two builds alternated twice (the mean of the two here; Xcode once):
 
 | Archive | | Time, ms | CPU, ms | Peak, MB |
@@ -153,6 +153,106 @@ Extracting 7z with every core rather than the performance ones gains nothing her
 M1's efficiency cores should be a larger part of its decoding (4 of 8; estimated, not measured), and its budgets (768 MiB with 8 GB) are
 smaller than the old ones. `DescribedMachineTests` extracts nine archives (AAR, AEA, ZIP, 7z, RAR) as one core with 1 GB, as an M1 with a
 10 MB/s disk, and as a 36-core machine: the trees are this machine's.
+
+### The sweeps behind the rules
+
+Milliseconds by the number of decoders, same machine and day, unless a row says otherwise.
+
+**Verifying (nothing written)**
+
+| Input | 4 | 8 | 16 | 24 | 32 | Limit |
+|---|---|---|---|---|---|---|
+| zstd, 512 KiB frames | | | 48.3 | 37.8 | 36.4 | cores |
+| zstd, 4 MiB frames | | | 55.4 | 39.8 | 35.4 | cores |
+| lz4, 4 MiB blocks, content checksum | 101 | ~101 | ~101 | ~101 | ~101 | XXH32, in order |
+| lz4, 64 KiB blocks, content checksum | 116 | ~105 | ~105 | ~105 | ~105 | XXH32 (6: 104.8) |
+| lz4, no content checksum | | | 24.1 | 19.0 | 18.7 | cores |
+| `.aar` lzfse / zlib / lzma, 4 MiB | | | 41.8 / 62.9 / 411 | 28.6 / 42.6 / 274 | 24.8 / 35.7 / 243 | cores |
+| 7z LZMA files / bzip2 | | | 612 / 376 | 507 / 321 | 480 / 303 | cores (24 today) |
+| RAR5, 28 volumes' streams | 832 | 428 | 218 | 148 | 129 | cores (24 today) |
+| ZIP, Silesia ×5 / SDK tree | | / 8.8 | 65.7 / 4.8 | 57.8 / 3.6 | 60.8 / 3.2 | cores; largest entry |
+| Xcode 27.3 RC `.aea` / `.xip` | | | 3197 / 2676 | 2167 / 1818 | 1871 / 1599 | cores |
+
+Small inputs are limited by their units (4 MB: flat), which the sources already count. The lz4 content checksum costs
+29% more CPU at 32 decoders than at 4 (381 → 492 ms) for nothing.
+
+**Extracting**
+
+| Input | 1 | 2 | 4 | 6 | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|---|---|---|
+| zstd to one file | 662 | 340 | 171 | 121 | 124–152 | 134 | 148 | 153 | 145 |
+| zstd to one file, 212 MB | | | | | 23.2 | | | | 29.1 |
+| lz4 to one file, 212 MB | | | 24.3 | | | | | | 26.8 |
+| bzip2 / xz to one file, 212 MB | | | | | | | | 59.5 / 83.3 | 50.0 / 78.2 |
+| `.aar` lzfse, 120 files | 609 | 315 | 166 | 132 | 128 | 130 | 125 | 128 | 126 |
+| `.aar` zlib, 120 files | 900 | 478 | 248 | 171 | 134 | 124 | 124 | | |
+| `.aar` lzma, 120 files | | | | | 822 | | 424 | 303 | 290 |
+| tar.zst, 120 files | | | 181 | | 130 | 133 | 131 | 126 | 128 |
+| 7z LZMA / bzip2 | | | | | 843 / 536 | | 563 / 347 | 486 / 305 | 472 / 301 |
+| zstd to one file, on a ~1 GB/s disk image | 1076 | 1029 | 1048 | | 1024 | | 1019 | | 1018 |
+
+The SDK tree (thousands of small files) varies 20–40% between runs with no trend by width.
+
+**Peak memory** (a process each, MB, at 4 / 16 / 32): verifying zstd 4 MiB frames 54 / 185 / 343; xz 24 MiB blocks
+206 / 623 / 1181; `.aar` 16 MiB blocks 303 / 1136 / 1284 (its budget); 7z extraction 262 / 536 / 905.
+
+**What they say**
+
+1. A width isn't a property of the format: it's the ratio of **whatever consumes the decoded bytes in order** to **one
+   core's decoding rate**. With nothing in order, every core helps, efficiency cores included (+3–16% speed for 6–12%
+   more CPU). Yesterday's "zstd peaks at 16–24" didn't reproduce through the real client.
+2. In-order stages found: LZ4's content checksum (~10.5 GB/s), one file's writes (~8.5 GB/s on this SSD), and a tree's
+   writes (~8.5 GB/s of large files, 5 lanes).
+3. The first is a ratio of two things a core does, so it carries across chips. The disk's isn't, and must be observed.
+4. Too many decoders cost 5–25% time at worst, plus CPU and memory. Too few cost time in proportion. Estimates err high.
+
+One core's decoding rates here (GB/s, decoded bytes over CPU time): lz4 2.4–2.8, lzbitmap 3, lzfse 1.7, zstd 1.4,
+zlib 1.2, RAR5 0.3, bzip2 0.16, LZMA/xz 0.15.
+
+**More, for what a review found missing** (extraction):
+
+| Input | 6 | 8 | 12 | 16 | 24 | 32 | |
+|---|---|---|---|---|---|---|---|
+| Xcode 27.3 RC `.xip` | 11,247 | | 10,061 | 9,849 | 10,007 | 9,774 | one run each; an earlier 12,240 at 32 didn't repeat |
+| RAR5, 28 volumes | | 361 | | 404 | 405 | 392 | 8 runs from 16 |
+| 7z LZMA | | 843 | | 560 | 487 | 474 | 8 runs from 16 |
+| ZIP, Silesia ×5, by writers | | 148 | | 141 | 138 | 133 | within the noise: ZIP's writers stay as they are |
+
+Corrections: ZIP verification and archives of a few large blocks don't gain from efficiency cores (their largest item, or
+their count, decides). Extracting 7z at 32 rather than 24 gains 3% for about a third more memory, which its budgets bound.
+
+**From building it:**
+
+1. **Dictionaries stay at 1 GiB here** (32 MiB a core rather than 64; at most memory / 16, at least 256 MiB). At 2 GiB
+   `dict64.7z` took 1,052 ms against 1,025, for 1.7 GB rather than 1.1.
+2. **Memory limits 7z's and RAR's decoders too.** With 1 GiB and all 32 cores the same archive took 1,109 ms: the
+   budget runs about 16 of its decoders at once, and some of those turns fell to efficiency cores. Where the average
+   decoder's memory means the budget can't run them all, only as many as it runs, or the performance cores if that's
+   more, are started (`archiveDecoders(into:each:within:)`). RAR's verification doesn't use it: its windows aren't known
+   before it starts.
+3. **The write rate counts whole files too.** Only pieces of large files were timed at first; with whole files written
+   beside them, a disk doing 6–14 GB/s read as 2.2–4.9, and the next extraction ran 4–7 zstd decoders for 13 (13–29%
+   slower). Timed together, mixed trees read 6.0–13.7 GB/s here and 0.9–1.5 on the disk image. The better of the last two
+   windows of 1 GiB stands. Xcode's files are stored compressed (attributes, not plain writes), so it gives no rate.
+4. The look-ahead of a capped LZ4 stream isn't cut with its decoders: 78 MiB at most, and memory halved anyway.
+
+**Other Macs**
+
+`hw.perflevel0` isn't "the performance cores" any more (sysctl values from a public gist,
+https://gist.github.com/chockenberry/1d08129bdf41bfb70e98c3a75ce74578):
+
+| | Level 0 | Level 1 |
+|---|---|---|
+| M4 Max | 12 Performance, clusters of 6 | 4 Efficiency |
+| M5 | 4 Super (or "Performance", older macOS) | 6 Efficiency |
+| M5 Pro | 5 or 6 Super | 10 or 12 Performance, clusters of 5 or 6 |
+| M5 Max | 6 Super | 12 Performance, clusters of 6 |
+
+So `DiskDefaults.writers` is 6 on an 18-core M5 Max, and `fileSystemWidth` 2. No M5 Ultra values are known; the
+description reads however many levels there are.
+
+Since then the memory was measured again on 32 cores (`../Native7z/RESULTS.md` and `../NativeAEA/RESULTS.md`, 2026-12-30 and 31). Not measured: any other kind of Mac. The speed of an M5's performance cores against its super cores (0.7) is an assumption.
+`swift run -c release decoder-widths --width default 4 8 … -- ARCHIVES` (`Fixtures/DecoderWidths`) repeats the sweep.
 
 ## The inspector's tree and catalog feed (2026-12-19, inspector)
 

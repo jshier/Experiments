@@ -6,7 +6,7 @@ import Testing
 
 /// The Montgomery products of the curves' fields and orders (`Residue`'s generic rows, `P256Scalar`) against
 /// `Reference`, the generic product as it was before 2026-12-21 (CIOS rows with `UInt128` carries), limb for limb on
-/// edge values and random ones (Writeups/BytesCrypto-Plan-2026-12-21.md, #16).
+/// edge values and random ones.
 @Suite struct ECMontgomeryTests {
     /// The CIOS product `Residue` computed before its rows became two `Builtin` carry chains, over arrays: the
     /// reference the new rows must match.

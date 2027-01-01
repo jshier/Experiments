@@ -328,8 +328,8 @@ let package = Package(
             swiftSettings: commonSettings + portableSwiftSettings
         ),
         // One secret-handling operation of BytesCrypto run many times with a chosen secret, printing the instructions
-        // and cycles it took: `Tools/ct-check` compares them across secrets (constant time, decision 3 of
-        // Writeups/Codecs-Crypto-Plan-2026-11-28.md). Here, not in BytesCompression, for the `package` signing hooks.
+        // and cycles it took: `Tools/ct-check` compares them across secrets (constant time,
+        // CryptoComparison/RESULTS.md, "Method"). Here, not in BytesCompression, for the `package` signing hooks.
         .executableTarget(
             name: "CryptoTiming",
             dependencies: [

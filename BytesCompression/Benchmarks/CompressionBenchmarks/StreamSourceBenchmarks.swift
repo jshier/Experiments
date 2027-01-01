@@ -236,7 +236,7 @@ func registerStreamSourceAllocationBenchmarks() {
     }
     // Streams of a few units (2–5) with every core asked for, as NativeAEA asks: a decoder starts per unit queued, so
     // the count follows the units on any Mac of 5 cores or more (before, each decoder not needed was ~6 mallocs:
-    // Writeups/R3-Second-Pass-Plan-2026-12-21.md).
+    // RESULTS.md, "#4 second pass").
     for format in StreamSourceFixtures.formats where format != "xz" {
         let megabytes = StreamSourceFixtures.smallMegabytes(format)
         let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }

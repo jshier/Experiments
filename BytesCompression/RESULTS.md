@@ -8,6 +8,94 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-31, night: every codec against its rivals, on the final code (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3 to 4)
+
+`Tools/bench-rivals BytesCompression CompressionBenchmarks`: 666 rows in processes of their own, three rounds in turn, medians. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. One core. Each of the 287 things compared by the cycles of our best form (whole input, in pieces, as a message) against the best of libdeflate, zlib, zlib-ng, libzstd, Google's brotli, liblz4,
+liblzma, libbz2, and Apple's Compression. For encoders **speed alone is compared here, not size**; sizes level by level are in the sections below and in `../Writeups/Comparisons-Plan-2026-12-30.md` (I9).
+
+| | Rows | Ahead | Level | Behind | Our cycles, best other = 1 |
+|---|--:|--:|--:|--:|---|
+| Adler-32 | 2 | 2 | 0 | 0 | 0.51 to 0.72 |
+| CRC-32, CRC-64 | 5 | 3 | 2 | 0 | 0.03 to 1.00 |
+| XXH64 | 2 | 1 | 0 | 1 | 0.97 to 1.03 |
+| Inflate | 21 | 7 | 1 | 13 | 0.50 to 1.10 |
+| Inflate zlib | 1 | 0 | 0 | 1 | 1.07 |
+| Deflate 1 | 12 | 0 | 0 | 12 | 1.04 to 1.17 |
+| Deflate 6 | 13 | 2 | 0 | 11 | 0.39 to 1.24 |
+| Deflate 9 | 2 | 0 | 0 | 2 | 1.00 to 1.06 |
+| Brotli decode q5 | 8 | 6 | 0 | 2 | 0.68 to 1.17 |
+| Brotli decode q11 | 7 | 6 | 0 | 1 | 0.66 to 1.17 |
+| Brotli encode q1 | 8 | 8 | 0 | 0 | 0.59 to 0.88 |
+| Brotli encode q5 | 9 | 2 | 1 | 6 | 0.82 to 1.59 |
+| Brotli encode q9 | 2 | 2 | 0 | 0 | 0.64 to 0.68 |
+| Zstd decode | 37 | 37 | 0 | 0 | 0.79 to 0.94 |
+| Zstd encode L1 | 27 | 16 | 4 | 7 | 0.93 to 1.05 |
+| Zstd encode L3 | 34 | 20 | 10 | 4 | 0.68 to 1.07 |
+| Zstd encode L2 | 2 | 2 | 0 | 0 | 0.96 to 0.97 |
+| Zstd encode L4 | 2 | 2 | 0 | 0 | 0.98 to 0.98 |
+| LZMA decode | 5 | 5 | 0 | 0 | 0.70 to 0.77 |
+| LZRAVEN decode | 9 | 5 | 2 | 2 | 0.89 to 1.08 |
+| LZ4 decode | 12 | 10 | 2 | 0 | 0.92 to 1.00 |
+| LZFSE decode | 6 | 2 | 0 | 4 | 0.66 to 1.11 |
+| LZVN decode | 6 | 5 | 1 | 0 | 0.79 to 1.03 |
+| LZFSE encode | 12 | 12 | 0 | 0 | 0.30 to 0.79 |
+| LZVN encode | 12 | 11 | 0 | 1 | 0.30 to 1.05 |
+| LZBITMAP decode | 10 | 2 | 3 | 5 | 0.88 to 1.37 |
+| LZBITMAP encode | 14 | 14 | 0 | 0 | 0.78 to 0.92 |
+| BZip2 decode | 7 | 7 | 0 | 0 | 0.17 to 0.43 |
+| **all** | **287** | **189** | **26** | **72** | |
+
+**Behind by more than 5%** (42; 30 more are behind by less, which three rounds can't tell from a tie):
+
+| Behind | Cycles | Time | Against |
+|---|--:|--:|---|
+| Brotli encode q5 random (1.0 MB) | 1.59 | 1.62 | Google |
+| LZBITMAP decode mozilla (64 KB × 16) | 1.37 | 1.34 | Compression |
+| Deflate 6 JSON (1.6 KB) | 1.24 | 1.23 | zlib |
+| Deflate 6 x-ray (8.1 MB) | 1.20 | 1.20 | libdeflate |
+| Brotli encode q5 x-ray (8.1 MB) | 1.19 | 1.21 | Google |
+| Brotli decode q5 JSON (1.6 KB) | 1.17 | 1.12 | Apple Compression |
+| Brotli decode q11 JSON (1.6 KB) | 1.17 | 1.13 | Apple Compression |
+| Deflate 1 Main.css (375.7 KB) | 1.17 | 1.16 | libdeflate |
+| Deflate 1 JSON (119.0 KB) | 1.16 | 1.16 (level) | libdeflate |
+| Deflate 6 random (1.0 MB) | 1.16 | 1.10 (level) | libdeflate |
+| Deflate 1 small streams 50 × 4 KB dickens | 1.15 | 1.16 | libdeflate |
+| Deflate 1 JSON (1.6 KB) | 1.15 | 1.12 | zlib |
+| Deflate 1 small streams 200 × 1 KB dickens | 1.15 | 1.14 | libdeflate |
+| Deflate 6 Main.css (375.7 KB) | 1.15 | 1.15 | libdeflate |
+| Deflate 6 small streams 50 × 4 KB dickens | 1.14 | 1.13 | libdeflate |
+| Deflate 6 small streams 200 × 1 KB dickens | 1.12 | 1.12 | libdeflate |
+| Deflate 6 small streams 1000 × 64 B dickens | 1.12 | 1.08 (level) | libdeflate |
+| Deflate 6 xml (5.1 MB) | 1.11 | 1.11 | libdeflate |
+| Deflate 1 small streams 1000 × 64 B dickens | 1.11 | 1.14 | libdeflate |
+| Brotli encode q5 dickens (9.7 MB) | 1.11 | 1.12 | Google |
+| LZFSE decode xml (5.1 MB) | 1.11 | 1.11 | Compression |
+| Inflate flushed every 256 B (`Bytes, as a message`) | 1.10 | 1.01 (level) | libdeflate |
+| Deflate 6 dickens (9.7 MB) | 1.10 | 1.10 | libdeflate |
+| Deflate 6 samba (20.6 MB) | 1.10 | 1.09 | libdeflate |
+| LZFSE decode dickens (9.7 MB) | 1.09 | 1.07 | Compression |
+| Inflate xml (5.1 MB) | 1.09 | 1.06 | libdeflate |
+| Inflate flushed every 16 KB | 1.09 | 1.10 (level) | libdeflate |
+| Inflate gzip xml (5.1 MB) | 1.08 | 1.02 (level) | libdeflate |
+| Deflate 6 Main.js (3.8 MB) | 1.08 | 1.08 (level) | libdeflate |
+| LZRAVEN decode JSON (1.6 KB) | 1.08 | 1.06 | Compression |
+| Inflate Main.js (3.8 MB) | 1.08 | 1.08 (level) | libdeflate |
+| Deflate 1 Main.js (3.8 MB) | 1.08 | 1.07 (level) | libdeflate |
+| Brotli encode q5 xml (5.1 MB) | 1.08 | 1.09 | Google |
+| Inflate gzip Main.js (3.8 MB) | 1.07 | 1.07 (level) | libdeflate |
+| Inflate zlib Main.js (3.8 MB) | 1.07 | 1.06 | libdeflate |
+| Deflate 1 xml (5.1 MB) | 1.07 | 1.02 (level) | libdeflate |
+| Deflate 1 samba (20.6 MB) | 1.07 | 1.02 (level) | libdeflate |
+| Zstd encode L3 Main.css (375.7 KB) | 1.07 | 1.06 | libzstd |
+| Deflate 1 x-ray (8.1 MB) | 1.06 | 1.06 | libdeflate |
+| Deflate 9 dickens (9.7 MB) | 1.06 | 1.06 | libdeflate |
+| LZFSE decode samba (20.6 MB) | 1.06 | 1.04 (level) | Compression |
+| Brotli encode q5 samba (20.6 MB) | 1.06 | 1.05 | Google |
+
+- **DEFLATE against libdeflate is what's left**: decoding 1.01 to 1.10 (ahead on other files, on small ones, and on gzip's members), encoding 1.04 to 1.17 at level 1, 1.08 to 1.24 at level 6, 1.06 at most at level 9.
+- **Brotli**: level 1 is ahead on every file (0.59 to 0.88). The rows `Bytes, engine`, 1.15 to 1.76 times Google's on seven of the eight, are the encoder for streams of unknown length, not what one call uses. Level 5 is behind on most, by 59% on random data.
+- **Zstandard decoding, LZMA, bzip2, LZ4, and every encoder of Apple's formats but one row of LZVN** are ahead or level throughout.
+
 ## 2026-12-31, evening: `.xz` files in blocks of 192 MiB (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 10)
 
 A block over 128 MiB decoded in order, and `xz -9` makes blocks of 192: everything packed by `xz -9 -T0` took one core. The limit for `.xz` blocks and lzip members is 192 MiB now (`ParallelStreamSource.maximumIndexedUnitSize`); the memory allowed says how many decode at once, as before. And when every block has a slot of its own, there are
@@ -678,8 +766,7 @@ those bests:
 
 ## 2026-12-21: quiet wall times for the 2026-12-20 round (baseline `quiet-1221`; M3 Ultra 24P+8E, macOS 27.3, Xcode 27.3's Swift; idle machine, load under 3, no other agent)
 
-The round's items measured instructions under load and left wall times for a quiet pass
-(`../Writeups/Codec-Improvements-Plan-2026-12-20.md`, wave 4). Old binaries of bzip2's and Brotli's decoders weren't
+The round's items measured instructions under load and left wall times for a quiet pass. Old binaries of bzip2's and Brotli's decoders weren't
 kept and can't be built beside the new from one tree, so those rows compare one quiet run of today's code with the
 saved baselines, which are **separate runs under load**: rows whose code didn't change read 8–12% faster quiet, so
 only differences well beyond that mean anything. Brotli quality 1 needs no old build: the engine it replaced is still
@@ -714,7 +801,7 @@ a row (`…: Bytes, engine`), timed in the same run.
 
 ## 2026-12-21: #4 second pass, decoders started as units arrive (baselines `r3a-before` → `r3a-after`; M3 Ultra 24P+8E, macOS 27.3, Xcode 27.3's Swift, load 4–11 from other agents: instructions and mallocs; wall times re-checked quietly, `r3a-after-quiet`)
 
-Plan, measurements, and the forms rejected: `../Writeups/R3-Second-Pass-Plan-2026-12-21.md`. The first pass ("#4 (R3):
+The first pass ("#4 (R3):
 designed, not built", below) priced per-stream setup at 20–40 µs. Most of the real per-stream cost was elsewhere:
 **decoder tasks that never got a unit**. `make` started `decoders` tasks whenever a stream's unit count wasn't known
 up front: `.zst` and `.lz4` read rather than mapped (NativeAEA's `ArchiveFileStage` reads), and every `.bz2`.
@@ -731,8 +818,15 @@ mallocs and 8–10 µs of CPU each.
   - Nothing is held across streams. The review's 5,760-run stress probe (cancellation, failing reads, trickled input
     and consumers, 2/3/32 decoders) found no hangs, leaks, or wrong results; it is
     `~/Scratch/r3-review.noindex/BytesCompression/Probes/R3Probe/Stress.swift`.
-- **Rejected forms:** a cache of stream resources, R3-lite, the full set, and folding `make`'s structures. The plan
-  gives the numbers. In short: after this change, reuse could save at most 15–20 mallocs and ≤ 10 µs per stream.
+- **Rejected forms:** a cache of stream resources, R3-lite, the full set, and folding `make`'s structures (the table
+  below). In short: after this change, reuse could save at most 15–20 mallocs and ≤ 10 µs per stream.
+
+| Form | Why not |
+|---|---|
+| A cache of stream resources in the library | At most 15 to 20 mallocs and 10 µs a stream once decoders start by the unit. It would keep 50 to 100 MiB resident after one `.bz2` (slots of 4 MiB, workspaces of 7.8 MB), bring decoders back in the middle of a cancelled stream, and make tests' counts depend on what ran before them |
+| `StreamResources` handed to `make` (R3-lite) | Saves the same, for a caller that decodes streams one after another: there is none |
+| The full set (`withStreamDecoders`) | Its gain was the tasks' mallocs, and most of those are gone |
+| `make`'s structures in fewer allocations | 21 to 25 mallocs whatever the count, 1 to 2 µs. Only beside other work on those types |
 
 Mallocs per decode (package-benchmark, 5 iterations). The 8 and 32 MiB rows run at **10 decoders** (as since
 2026-12-05), which is why they read about 100–120 where the plan's interposer read 259 at 32. The new small rows run
@@ -901,7 +995,7 @@ What stays here: the pipelines of codecs and TLS records (`Pipeline …`, `Two p
 (`Allocations:Pipeline_deflate_TLS_send`, `Allocations:Pipeline_TLS_inflate_receive`), since Bytes can't depend on
 BytesCompression. `Benchmarks/portable-subset.txt`'s cipher and hash lines moved with them.
 
-## 2026-12-21: SE-0525 checked loads (E5, `Writeups/BytesCrypto-Plan-2026-12-21.md`)
+## 2026-12-21: SE-0525 checked loads
 
 `BrotliStream`'s `isTrivial` scan now uses the checked `RawSpan.load(fromByteOffset:as: SIMD16<UInt8>.self)` in place
 of `unsafeLoadUnaligned`. In a `swiftc -O` probe, LLVM merged the checked and unchecked functions: the same
@@ -912,8 +1006,7 @@ hoist it. Neither change was measured on the Brotli benchmark rows.
 
 ## 2026-12-20: scheduler: signal after unlock, encoder copy, parking at once (baselines `ci-sched-before` → `ci-sched-after`, `ci-sched-waits` under load 8–28 from other agents; `ci-sched-quiet-1`…`3`, `ci-sched-final` on an idle machine, load 3.9 before the first round, the benchmark itself the only load after; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
 
-`ChunkScheduler` (`ParallelScheduler.swift`), the parallel DEFLATE and Brotli encoders' one-shot forms
-(`Writeups/Codec-Improvements-Plan-2026-12-20.md`, "Scheduler", decisions 13, 14, 16).
+`ChunkScheduler` (`ParallelScheduler.swift`), the parallel DEFLATE and Brotli encoders' one-shot forms.
 
 - **Signal after unlock.** A delivery frees one slot, and at most one worker waits for it: `record` (under the lock)
   clears that worker's registration and returns its index, and the semaphore is signalled after the lock, in
@@ -1257,7 +1350,7 @@ not), and qualities 1, 5, 9. Breaking the window gate (17) traps the fragment en
 
 ## 2026-12-20: stream source frames, locks, parallel .lz4 (baselines `ci-stream-before` → `ci-stream-after` → `ci-stream-r10a` → `ci-stream-after2` → `ci-stream-after3`; M3 Ultra 24P+8E, Swift 6.4.4, load 6–42 from other agents: mallocs, syscalls, instructions; times indicative)
 
-Plan items R10a and #2 (`Writeups/Codec-Improvements-Plan-2026-12-20.md`, "Stream source"; decisions 10, 11, 16). Built
+Built
 in a COW clone with the other agents' in-progress Brotli/bzip2 files at HEAD (the tree didn't build mid-edit).
 
 - **R10a**: `decode(_:)` split into one async function per plan (`decodeXZ`, `decodeLzip`, `decodeZstd`, `decodeBZip2`,
@@ -1444,7 +1537,7 @@ is after the `decodeBZip2Unit` fix, so the total is about 97.
 
 ## 2026-12-20: Brotli small-input decode (baselines `ci-brdec-before` → `ci-brdec-after`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4, other agents building: instructions and mallocs only)
 
-Plan item #9 (`Writeups/Codec-Improvements-Plan-2026-12-20.md`). Profile first (a probe decoding the 1.6 KB q5 stream in
+Profile first (a probe decoding the 1.6 KB q5 stream in
 a loop, `Tools/profile --calltree`): the compressed header 48% (code lengths 24%, `HuffmanTable` building 17%), the
 fast loop 33%, the careful loop 15% (the last 48 input bytes of every stream).
 
@@ -1822,7 +1915,7 @@ byte for byte.
 
 ## 2026-12-12 StuffIt method 13: `StuffIt13Decoder` (baselines `stuffit13-ring` → `stuffit13-window`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
-The first StuffIt codec (Writeups/StuffIt-Plan-2026-12-12.md), on the shared decoder shape: LZ77 over 64 KiB with three
+The first StuffIt codec, on the shared decoder shape: LZ77 over 64 KiB with three
 canonical codes read least significant bit first, decoded with `HuffmanTable.CanonicalCode` (a 10-bit primary lookup,
 the window bit-reversed with one `rbit`). The benchmark decodes stuffit-samples' three largest method-13 forks (2.43 MB)
 with one decoder, into a 1 MiB buffer; every fork's CRC-16 is checked in setup.
@@ -1865,7 +1958,7 @@ Wall times within the runs' drift (−10% to +4.6%).
 
 ## 2026-12-11 malloc round (baselines `a3-before-a1` → `a3-after-a1` under load; round total `sweep-after` → `round-after` on a quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
-Plan: `Writeups/Malloc-Syscall-Plan-2026-12-11.md`; lessons: `LESSONS.md`, "Mallocs and system calls toward zero".
+Lessons: `LESSONS.md`, "Mallocs and system calls toward zero".
 
 - **ParallelStreamSource**: an advisory atomic count (changed only under the lock, read relaxed) lets `copyAssigned`
   skip the lock when nothing is assigned; `publish` stores, advances, wakes, and takes the next copy in one critical

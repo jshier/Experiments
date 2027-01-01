@@ -250,7 +250,7 @@ another. That way no separators are needed, and it also means that nobody knows 
 
 The stream comes in **blocks**, each with its own codes, described at its start. An encoder begins a new block when the statistics change or its buffer is full, typically every 15 to 35 KB of compressed data in the images here.
 Blocks end at any bit, not at whole bytes, and nothing marks where. Matches reach across them.
-<!-- src: Writeups/BytesImage-Parallel-Plan-2026-12-29.md, "What was measured first" -->
+<!-- src: measured before ParallelInflater was built (2026-12-29) -->
 
 ### 2.5 The file
 
@@ -651,7 +651,7 @@ Two things stand in the way:
 2. **Matches reach back up to 32 KB**, into what the thread before is still working on.
 
 Some encoders help, by making pieces that stand alone. Apple's `iDOT` chunk, which told where the lower half of a screenshot begins, was such a help. In 2,848 test images we found one, and macOS doesn't write it any more. So BytesImage works with streams as they are.
-<!-- src: BytesImage/RESULTS.md "Not done"; Writeups/BytesImage-Parallel-Plan-2026-12-29.md -->
+<!-- src: BytesImage/RESULTS.md "Not done"; BytesImage/ARCHITECTURE.md, "ParallelInflater" -->
 
 The approach is a cousin of [pugz](https://arxiv.org/abs/1905.07224) and [rapidgzip](https://arxiv.org/abs/2308.08955): guess where blocks begin, decode with holes, fill the holes later, and prove at the end that the guesses were right.
 
@@ -699,7 +699,7 @@ Take a stream whose text so far is `the cat `, and a thread that begins after it
 
 The last match doesn't reach back beyond the piece, and still it's wrong, because what it copies was unknown. In real images such chains go on: with 192 KB of input to each piece, 11 to 39% of a piece's bytes came from before its start, by way of other matches, and most pieces never got clear of it. So there is no point from
 which the rest could be trusted.
-<!-- src: Writeups/BytesImage-Parallel-Plan-2026-12-29.md "What was measured first" -->
+<!-- src: measured before ParallelInflater was built (2026-12-29), on 58 images -->
 
 pugz and rapidgzip decode into 16-bit units, where an unknown byte is a number that says which of the 32,768 it is, and translate at the end. That takes a second kind of decoder and twice the memory traffic. BytesImage has a simpler rule, as the figure suggests: **remember every match, and when the true 32 KB are there, copy
 all of them again, in order.** At each one, everything before it is right already, so what it copies is right. The literals never were wrong.
@@ -716,7 +716,7 @@ Copying again costs far less than decoding, since there are no codes to read. In
 | Textures: photos | 0.53 | 4.6 |
 | Web screenshots | 0.33 | 1.3 |
 | Game screenshots | 1.11 | 1.9 |
-<!-- src: Writeups/BytesImage-Parallel-Plan-2026-12-29.md, table -->
+<!-- src: measured before ParallelInflater was built (2026-12-29), ms a megapixel -->
 
 ### 7.4 The chain
 

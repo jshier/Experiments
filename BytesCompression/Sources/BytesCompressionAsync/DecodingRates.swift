@@ -3,7 +3,7 @@ public import BytesCompression
 
 public extension DecompressionFormat {
     /// Decoded bytes a second one performance core of an M3 Ultra makes of this format, roughly (decoded bytes over CPU
-    /// time, Silesia's files, 2026-12-21; Writeups/Decoder-Widths-Plan-2026-12-21.md): what
+    /// time, Silesia's files, 2026-12-21; NativeArchives/RESULTS.md, "The sweeps behind the rules"): what
     /// `SystemResources.decoders(decodingAt:into:)` weighs against writing. Rounded down where content varies: a rate too
     /// low costs a few decoders waiting, one too high costs time.
     var decodingRate: Double {

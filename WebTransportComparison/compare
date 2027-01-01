@@ -118,7 +118,7 @@ echo "web-transport-quinn 0.15.1 (rind) and wtransport 0.7.2 (ring) on quinn, to
 echo "What UDP does here by itself (trips a second; datagrams of 1,452 B a second), to a socket that's connected to its sender and to one that isn't:"
 "$bin/udp-ceiling" | awk -F'\t' '{ printf "%s: %.0f/s\n", $2, $3 / $4 }'
 
-# (Many more records than sockets, and the kernel is slow at everything here: ../Writeups/Socket-Strategies-Plan-2026-12-28.md. Those of closed ones go after some seconds.)
+# (Many more records than sockets, and the kernel is slow at everything here: ../LESSONS.md, "One socket for many connections". Those of closed ones go after some seconds.)
 records() { echo "UDP records in the kernel: $(sysctl -n net.inet.udp.pcbcount), sockets: $(netstat -an -p udp | grep -c '^udp')."; }
 records
 [[ $(sysctl -n net.inet.udp.pcbcount) -lt 1000 ]] || echo "Not for the record: these slow every socket that isn't connected, quinn's and Go's among them, more than ours. Only a restart of the Mac clears them." >&2

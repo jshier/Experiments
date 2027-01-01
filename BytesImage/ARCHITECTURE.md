@@ -1,6 +1,6 @@
 # BytesImage: how it's built, and why
 
-The numbers are in `RESULTS.md`; the plan with its review in `../Writeups/BytesImage-PNG-Plan-2026-12-29.md`.
+The numbers are in `RESULTS.md`.
 
 ## PNG
 
@@ -10,7 +10,14 @@ The numbers are in `RESULTS.md`; the plan with its review in `../Writeups/BytesI
    bytes before its input does. What's wrong with a chunk (`failure`) is told after the rows before it are out.
 2. **`RowSink.swift`** takes rows of filtered bytes, wherever they are, and looks at the filters of the next 16 rows (8 for pixels of 6 or 8 bytes). All None: they're used where they are. Else `RowGroups.prediction` says by the measured costs whether the group's kernel is faster or the rows one by one (`Rows.swift`).
 3. **`RowGroups.swift`**: a pixel of each row in a lane of its own, each row a pixel behind the one above, so that left, above, and corner are all there already; four registers a step. Paeth's prediction takes ten instructions in 8 bits. Sub, Up, and None are Paeth's with the
-   other neighbours zero.
+   other neighbours zero. Average and Paeth wait for the pixel to the left, 4 and some 12 cycles each, with most of the core idle; the rows together fill it. Cycles a pixel for RGBA, in a prototype in C on the M1 Max:
+
+   | | 1 row | 4 | 8 | 12 | 16 |
+   |---|--:|--:|--:|--:|--:|
+   | Paeth | 17.6 | 4.4 | 2.3 | 1.6 | 1.3 |
+   | Average | 3.7 | 1.4 | 0.8 | 0.6 | 0.6 |
+   | any filter in any row, chosen by masks | | 6.3 | 3.2 | 2.2 | 1.8 |
+
 4. **`PixelConversion.swift`**, a row at a time: a copy, a lookup of whole pixels, or a move of bytes; then transparent colors, colors of another space, alpha multiplied, bytes dropped or doubled.
 
 With more than one lane, and 192 KB of file or more, **`ParallelData.swift`** goes first: the image's data as one piece (the file's only `IDAT`, or all copied together, checksums and all), decompressed by BytesCompression's `ParallelInflater`, whose
@@ -47,13 +54,16 @@ collected and written as columns, 4 × 4 pixels at a time, as each pixel alone w
 
 ### `ParallelInflater` (BytesCompression)
 
-Any raw DEFLATE stream on several threads; the plan with its review is `../Writeups/BytesImage-Parallel-Plan-2026-12-29.md`.
+Any raw DEFLATE stream on several threads.
 
 - **Windows** of 128 KB of input, less if that makes more than 1 MB, or if there are fewer than six (48 KB at least). `BlockSearch` finds the first place in each that looks like a dynamic block, at any bit.
 - **Decoding without the 32 KB before**: the usual loops, compiled a second time with one more store for each match (`MatchNotes`). Mending puts the true 32 KB there and copies all matches again, in order, with exact ends.
 - **The chain** starts with the first block and goes on where a piece ends exactly at the next one's start. Only what's on it is believed. A piece that comes to a window whose start nobody knows says that it's there; whoever searches it stops (`isPlaced`, asked before every candidate: a file can have many that take long to refuse).
 - **`lanes + 2` buffers** of 2 MB of output and 2 MB of notes, of which only what's written takes memory. A piece that fills its buffer waits until it's the chain's first and goes on with its history known, as one thread would. So a stream that can't be cut costs about what it costs on one.
 - **One lock, four jobs** (mend, give out, go on, begin), the first there is for whoever is free. A thread waits only while others work, so any number of threads will do, one included. Whoever takes a job wakes one other if there's one more; nobody wakes all but at the end.
+- **Why a search asks before each candidate whether the place is taken**: a file could make threads 50 to 280 times slower than one, with stored blocks full of dynamic headers that are refused only at their last table. The budget of candidates is in proportion to the window. 64 MB of that now: 3.0 ms with one lane, 3.6 with two, 4.1 with
+  four, 7 to 9 with eight. (With more to do than cores it can still be tens of times slower.)
+- **Not taken**: 16-bit output with marks for what's unknown (pugz, rapidgzip): a second decoder and twice the memory traffic. Unfiltering on another thread alone wins 20% at most.
 - It says `nil` for whatever is wrong, never what. `DeflateDecoder` does that.
 
 (For readers who want it explained from the start, with figures: `WRITEUP.md`.)

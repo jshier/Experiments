@@ -472,7 +472,7 @@ P-256 is assembly).
 
 ## 2026-12-21: standards (wave 0)
 
-Wave 0's standards and tooling items of `Writeups/BytesCrypto-Plan-2026-12-21.md` (M3 Ultra, Xcode 27.3, Swift 6.4.4).
+Standards and tooling (M3 Ultra, Xcode 27.3, Swift 6.4.4).
 No speed claims: what changed is checked by codegen and counts.
 
 - **DIT without inline assembly** (S5): `bytes_dit_read`/`bytes_dit_write` are `__builtin_arm_rsr64`/`wsr64` on
@@ -510,7 +510,7 @@ build runs the same portable BytesCrypto paths and wasn't run separately.
 
 ## 2026-12-21: PBKDF2 word loop and MD5
 
-Wave 1's hashes items of `Writeups/BytesCrypto-Plan-2026-12-21.md` (#14, MD5, E3's sites in `Secrets.swift` and
+The hashes (PBKDF2, MD5, E3's sites in `Secrets.swift` and
 `AESDecryption.swift`; M3 Ultra, Xcode 27.3, Swift 6.4.4). Counts from `CryptoTiming` (release), before and after
 built side by side; wall times wait for the plan's quiet pass.
 
@@ -590,7 +590,7 @@ failed the CommonCrypto and HMAC-chain differentials. BytesCrypto's suites pass 
 
 ## 2026-12-21: P-256 order and field products
 
-Wave 1's elliptic-curve items of `Writeups/BytesCrypto-Plan-2026-12-21.md` (#16 in two steps, #13b; M3 Ultra, Xcode
+The elliptic curves (P-256's order product in two steps, its field's square; M3 Ultra, Xcode
 27.3, Swift 6.4.4). `CryptoTiming` (release), each operation's minimum of 5 runs alternated with the "before" binary
 (wave 0 merged), per operation; other agents were building, so cycles carry about ±1%.
 
@@ -691,7 +691,7 @@ not work); P-384 stays the fastest of every library, now 0.58 of CryptoKit.
 
 ## 2026-12-21: RSA Montgomery products
 
-Wave 1's #13a of `Writeups/BytesCrypto-Plan-2026-12-21.md` (with decisions 5, 6, 7, 18; M3 Ultra, Xcode 27.3, Swift
+RSA's Montgomery products (M3 Ultra, Xcode 27.3, Swift
 6.4.4). `RSAModulus`' product scanning (a column of a·b + q·n at a time, 7.9–9.5 instructions a product) replaced by
 operand scanning in blocks of four limbs, every kernel at once (the square with the multiply, `reduce` too):
 
@@ -782,7 +782,7 @@ PSS's encoding check at 4096 bits (MGF1 over a 511-byte mask) is where to look; 
 
 ## 2026-12-21: AES-GCM batch loops
 
-Wave 2's #17 of `Writeups/BytesCrypto-Plan-2026-12-21.md` (M3 Ultra, Xcode 27.3, Swift 6.4.4): `AESGCM.sealBatches`,
+AES-GCM's batches (M3 Ultra, Xcode 27.3, Swift 6.4.4): `AESGCM.sealBatches`,
 `openBatches`, and `absorbBatches`. Judged by instructions (other agents were building); cycles are the minimum of 3
 runs, before and after binaries alternated, a few percent of noise.
 
@@ -971,7 +971,7 @@ ratio and the quiet cycles are above ("Quiet re-measure", "Against BoringSSL").
 ## 2026-12-23: AES-GCM past the assembly
 
 Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3–5. Not measured on the M3 Ultra of the sections around this one.
-Plan and probes: `Writeups/AES-GCM-Upload-Plan-2026-12-23.md`.
+Probes: `~/Scratch/swurl-m1.noindex/gcm.noindex`. The best layouts in assembly alone took 40.5 cycles a group for sealing (39 with 16 blocks) and 40.6 for opening; the prototype in Swift 41.4 and 40.2. Hashing the group just written costs 2 to 3 cycles more than the one before it, as its stores are still in flight.
 
 `sealBatches`, `openBatches`, and `absorbBatches` from what BoringSSL's assembly (`aes_gcm_…_kernel_eor3`) showed, and two things it doesn't do:
 
@@ -1025,7 +1025,7 @@ GCM and AES key row ("same"), a review with 25,000 differential cases against th
 
 ## 2026-12-21: gates (G1, G2)
 
-G1 and G2 of `Writeups/BytesCrypto-Plan-2026-12-21.md` (M3 Ultra, Xcode 27.3, Swift 6.4.4): BytesCrypto's machine-code
+Gates (M3 Ultra, Xcode 27.3, Swift 6.4.4): BytesCrypto's machine-code
 gates in one file, and its constant-time count checks as a list that fails.
 
 **G1: `Bytes/codegen-gates.tsv`.** `Tools/codegen-gates` takes two kinds of row that check whole functions through
@@ -1100,7 +1100,7 @@ the P-256 selects none; BLAKE2s compress only the stack guard; `HMAC.init` on th
 Left: none of the G1/G2 items. RSA's private operations aren't in the count list (verification and its public
 modulus only).
 
-## 2026-12-21: API surface (A1, S1, A2; `Writeups/BytesCrypto-Plan-2026-12-21.md`)
+## 2026-12-21: API surface
 
 M3 Ultra, Xcode's Swift 6.4, other agents building: instruction counts only, no times.
 
@@ -1440,3 +1440,57 @@ for a 256-bit key; hiding the zeros from it instead: 636): each result passes `b
 
 A faster inversion for every curve, a signed comb for Ed25519 and X25519's public key, and a shorter reduction and runs of doublings for P-256. What was measured, what was rejected, and what's left of the shared secret's gap:
 `Bytes/Benchmarks/RESULTS-ecc.md`, the section of the same day.
+
+## 2026-12-31, evening: every row on the final code (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3)
+
+`Tools/bench-rivals CryptoComparison CryptoComparisonBenchmarks`: 741 rows in processes of their own, three rounds in turn, medians. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. Each of the 154 things compared by the cycles of our best form against the best of CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto, and AWS-LC. **Ahead in 136, level in 9,
+behind in 9**, of which only the X25519 shared secret by more than 3%, and only it by time too.
+
+| | Rows | Ahead | Level | Behind | Our cycles, best other = 1 |
+|---|--:|--:|--:|--:|---|
+| SHA-1 | 2 | 1 | 1 | 0 | 0.95 to 1.00 |
+| HMAC | 10 | 5 | 3 | 2 | 0.81 to 1.03 |
+| SHA-224 | 2 | 0 | 2 | 0 | 0.99 to 1.00 |
+| SHA-256 | 2 | 0 | 2 | 0 | 0.99 to 1.00 |
+| SHA-384 | 2 | 2 | 0 | 0 | 0.97 to 0.99 |
+| SHA-512 | 2 | 2 | 0 | 0 | 0.96 to 0.99 |
+| SHA3 | 4 | 4 | 0 | 0 | 0.54 to 0.95 |
+| MD5 | 2 | 2 | 0 | 0 | 0.95 to 0.96 |
+| HKDF | 1 | 1 | 0 | 0 | 0.92 |
+| PBKDF2 | 3 | 3 | 0 | 0 | 0.69 to 0.71 |
+| AES-128-CTR | 4 | 4 | 0 | 0 | 0.90 to 0.96 |
+| AES-256-CTR | 4 | 3 | 1 | 0 | 0.91 to 1.01 |
+| AES-128-CBC | 2 | 2 | 0 | 0 | 0.89 to 0.98 |
+| QUIC | 3 | 3 | 0 | 0 | 0.85 to 0.89 |
+| AES-256-CBC | 2 | 2 | 0 | 0 | 0.91 to 0.92 |
+| AES-128-GCM | 14 | 14 | 0 | 0 | 0.41 to 0.88 |
+| AES-192-GCM | 14 | 14 | 0 | 0 | 0.42 to 0.88 |
+| AES-256-GCM | 14 | 14 | 0 | 0 | 0.44 to 0.89 |
+| ChaCha20-Poly1305 | 14 | 14 | 0 | 0 | 0.47 to 0.76 |
+| scrypt | 2 | 2 | 0 | 0 | 0.98 to 0.98 |
+| P-256 | 9 | 8 | 0 | 1 | 0.09 to 1.02 |
+| P-384 | 7 | 7 | 0 | 0 | 0.78 to 0.90 |
+| X25519 | 2 | 1 | 0 | 1 | 0.94 to 1.10 |
+| Ed25519 | 2 | 2 | 0 | 0 | 0.76 to 0.94 |
+| RSA-2048 | 6 | 4 | 0 | 2 | 0.50 to 1.03 |
+| RSA-3072 | 6 | 5 | 0 | 1 | 0.53 to 1.01 |
+| RSA-4096 | 6 | 4 | 0 | 2 | 0.56 to 1.02 |
+| P-521 | 4 | 4 | 0 | 0 | 0.06 to 0.31 |
+| HPKE | 2 | 2 | 0 | 0 | 0.78 to 0.78 |
+| ML-KEM-768 | 3 | 3 | 0 | 0 | 0.41 to 0.64 |
+| X.509 | 4 | 4 | 0 | 0 | 0.12 to 0.74 |
+| **all** | **154** | **136** | **9** | **9** | |
+
+| Behind | Cycles | Time | Against |
+|---|--:|--:|---|
+| X25519 shared secret | 1.10 | 1.12 | AWS-LC |
+| RSA-2048 sign PKCS #1 v1.5 SHA-256 | 1.03 | 1.06 (level) | AWS-LC |
+| HMAC-SHA-384 64 B | 1.03 | 1.05 (level) | BoringSSL |
+| HMAC-SHA-512 64 B | 1.03 | 1.03 (level) | BoringSSL |
+| RSA-2048 sign PSS SHA-256 | 1.03 | 1.00 (level) | AWS-LC |
+| P-256 public key from private | 1.02 | 1.02 (level) | AWS-LC |
+| RSA-4096 sign PKCS #1 v1.5 SHA-256 | 1.02 | 1.01 (level) | AWS-LC |
+| RSA-4096 sign PSS SHA-256 | 1.02 | 1.02 (level) | AWS-LC |
+| RSA-3072 sign PKCS #1 v1.5 SHA-256 | 1.01 | 1.01 (level) | BoringSSL |
+
+The hashes of 64 bytes and 1 MB that are level (SHA-1, SHA-224, SHA-256) are bound by the same instructions of the CPU. RSA signing and the two HMACs were left at that before (`../Writeups/Comparisons-Plan-2026-12-30.md`).

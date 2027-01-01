@@ -138,7 +138,7 @@ Our second reader followed that design, and the second stage was most of its tim
 tokens ran at 3.6. So the question was whether the second stage needs tokens at all. If a mask can say where the numbers
 are, another can say where they end, and a third what may stand there. The grammar becomes more masks, and the branches go. That
 validated the same texts at 3.00 GB/s, and is §3.
-<!-- src: Writeups/JSON-Plan-2026-12-25.md, first table (1.43, index 3.59); Bytes/Benchmarks/RESULTS.md: 1.43 → 3.00, over 17 texts -->
+<!-- src: measurements before it was built (1.43, index 3.59); Bytes/Benchmarks/RESULTS.md: 1.43 → 3.00, over 17 texts -->
 
 It is no answer for a program that wants every value. The masks say where values are, and reading them is then a second pass over the text. §5 goes the
 other way: once over the text, with branches, but arranged so that the CPU guesses them and the third cost, the waiting, disappears.
@@ -546,7 +546,7 @@ Visiting everything runs at 1.99 GB/s this way.
 
 It isn't better at everything. Nothing needs to be converted to validate a text, and there the masks are far ahead: in the prototype of the scanner 2.99 against 2.37. And
 the scanner depends on guessing, as the next section explains, which the masks don't. So both stay, each for its jobs.
-<!-- src: JSONComparison/RESULTS.md walk and find; Writeups/JSON-Typed-Plan-2026-12-25.md, first table -->
+<!-- src: JSONComparison/RESULTS.md walk and find; the prototypes before it was built -->
 
 ### 5.2 Lengths as branches
 

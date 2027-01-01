@@ -1790,7 +1790,7 @@ A response that was complete already stays valid, but no redirect is followed an
   With 100 at once `AsyncClient` is the cheaper of the two, because its requests share a connection, and blocking clients have one each.
 - **The command pays a little for what it doesn't use.** 10,000 small requests with `-Z` take 0.6 to 1.1% more instructions than before the client and bodies made on the way were added. The aim was at most 0.5%.
 <!-- src: swurl/RESULTS.md "2026-12-28: AsyncClient, HTTP for tasks" -->
-<!-- src: swurl/ARCHITECTURE.md "AsyncClient is that loop on a thread of its own" and the two after it; swurl AsyncClient.swift, AsyncClientMailbox.swift, ResponseBody.swift, ParallelClient.swift (cancel, abortUnwantedJobs, didHoldBack, goOnWithReleased); Writeups/Async-HTTP-Client-Plan-2026-12-28.md (zstd's 128 KB of 4 bytes) -->
+<!-- src: swurl/ARCHITECTURE.md "AsyncClient is that loop on a thread of its own" and the two after it; swurl AsyncClient.swift, AsyncClientMailbox.swift, ResponseBody.swift, ParallelClient.swift (cancel, abortUnwantedJobs, didHoldBack, goOnWithReleased) -->
 
 ### Many small responses, gathered
 

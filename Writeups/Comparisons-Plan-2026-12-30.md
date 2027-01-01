@@ -149,7 +149,7 @@ Not like for like, so no losses:
 
 ## Where this stands (2026-12-31, 21:00)
 
-**Unwrap 1.6.0 is published.** One final pass was run, not two (the user's decision): `~/Scratch/comparisons-1231.noindex/first`, and `~/Scratch/unwrap-compare.noindex/2026-12-31-first` with `-first-xcode` and the rechecks. Written up: Unwrap, Native7z, the network programs. Still to be written from that pass: HTTPComparison, JSONComparison, ImageComparison, CryptoComparison, WebTransportComparison, `Bytes/Benchmarks` (Base64), BytesCompression. No loss in it that isn't listed here already.
+**Unwrap 1.6.0 is published.** One final pass was run, not two (the user's decision): `~/Scratch/comparisons-1231.noindex/first`, and `~/Scratch/unwrap-compare.noindex/2026-12-31-first` with `-first-xcode` and the rechecks. All of it is written up, in each project's `RESULTS.md` under 2026-12-31 and in `Unwrap/COMPARISONS.md`. No loss in it that isn't listed here already; what's left, the largest first: DEFLATE encoding (1.04 to 1.24 times libdeflate's cycles) and decoding (up to 1.10), Brotli level 5 (up to 1.21 on files, 1.59 on random data, and larger), `xz -9` (ARC3), Xcode's `.aea` against xaea (I11), Base64 encoding (1.08 to 1.48), JSON's `find` and two types (I8), the X25519 shared secret (1.10).
 
 Earlier:
 

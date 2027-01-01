@@ -4,7 +4,7 @@ public import BytesAsync
 // reads rather than maps, a `.bz2` file's blocks found by scanning, a `pbz` stream in AEA segments) starts a worker per
 // job it queues, up to a limit, rather than the limit up front: workers are sized by the work. Each worker started
 // without a job to take was ~6 mallocs and 8–10 µs of CPU, ~30 of them on a two-unit stream with 32 cores asked for
-// (Writeups/R3-Second-Pass-Plan-2026-12-21.md). `ParallelStreamSource` and `ParallelBlockDecoder`'s framed streams use
+// (RESULTS.md, "#4 second pass"). `ParallelStreamSource` and `ParallelBlockDecoder`'s framed streams use
 // it; the block decoder's code is inlinable, hence the attributes.
 
 /// Jobs whose workers start as the jobs are queued: one per job, up to ``workerLimit``. It has no push of its own: jobs

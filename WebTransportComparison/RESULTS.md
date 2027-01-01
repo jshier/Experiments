@@ -2,6 +2,310 @@
 
 `./compare`; what's measured, by whom, and what the system does to it: `README.md`. CPU, instructions, and cycles are the client's, for one unit of work: a session, a trip, a stream, a KB, a datagram.
 
+## 2026-12-31: everyone on the M3 Ultra, with the new send buffer (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 9)
+
+One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. The first run on this Mac.
+
+- **Ours that waits is first or level in every row, on both servers, with the least CPU in all.** To Rust's server 1.45 times the sessions of the next (1,321 and 909 a second, 194 µs of CPU and 629), 1.28 times the trips of a datagram, 1.46 times the upload of Rust's clients; Chrome uploads as fast (341 MB/s on one stream to
+  our 342, 324 on a hundred to 323). To Go's 1.47 times the sessions of the next (Node's) and 1.8 times webtransport-go's.
+- **Uploads on 100 streams take 11 MB now** (23 to 29 before): blocks of 16 KB from one pool in place of a ring for each stream (`BytesQUIC`'s `SendBlocks`). Rust's clients take 5 to 6.
+- **Behind**: for tasks, 1 KB echoed on a hundred streams at a time (46,057 a second, wtransport 54,161; 53,794 and 75,706 on Go's server), with 2.5 and 2.8 times the CPU, and the CPU of downloads on a hundred streams (6.6 µs a KB, Rust's 3.3). Every stream there wakes a task of its own.
+
+web-transport-quinn 0.15.1 (rind) and wtransport 0.7.2 (ring) on quinn, tokio's faster runtime told; webtransport-go 0.14.0, go1.27.5; @fails-components/webtransport 1.6.14, Node v26.15.1.
+What UDP does here by itself (trips a second; datagrams of 1,452 B a second), to a socket that's connected to its sender and to one that isn't:
+trips, connected: 41494/s
+datagrams, connected: 231426/s
+trips, unconnected: 33058/s
+datagrams, unconnected: 177691/s
+UDP records in the kernel: 99, sockets: 49.
+
+### Against web-transport-quinn 0.15.1
+
+#### A session, each on a connection of its own, with a full handshake
+
+| Client | Sessions/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 1,321 | 732 | 930 | 194 | 1,574,781 | 664,902 | 3.25 | 0.62 |
+| ours (async) | 1,276 | 785 | 890 | 277 | 1,914,133 | 908,178 | 3.69 | 0.60 |
+| web-transport-quinn (current) | 909 | 1,072 | 1,271 | 629 | 7,225,497 | 2,248,219 | 98.8 | 0.58 |
+| wtransport (current) | 710 | 1,392 | 1,601 | 882 | 12,138,803 | 3,191,516 | 79.1 | 0.46 |
+| fails-components (Node) | 897 | 1,079 | 1,377 | 666 | 4,865,676 | 2,259,556 | 43.8 | 0.36 |
+| Chrome 159 | 83.3 | 12,445 | 18,390 | 2,804 | 15,861,804 | 8,205,411 | 1063 | 0.08 |
+
+Full handshakes, and sockets made: ours (waits) 220, 220; ours (async) 220, 220; web-transport-quinn (current) 220, 1; web-transport-quinn (multi) 220, 1; wtransport (current) 220, 1; wtransport (multi) 220, 1.
+
+#### A session, each on a connection of its own, that resumes the TLS session before it
+
+| Client | Sessions/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 1,386 | 702 | 799 | 174 | 1,224,693 | 585,768 | 3.39 | 0.65 |
+| ours (async) | 1,291 | 773 | 918 | 257 | 1,566,794 | 841,501 | 3.70 | 0.61 |
+| web-transport-quinn (current) | 949 | 1,037 | 1,194 | 590 | 6,681,238 | 2,118,786 | 106 | 0.58 |
+| wtransport (current) | 932 | 1,070 | 1,176 | 617 | 7,006,559 | 2,184,442 | 102 | 0.61 |
+
+Full handshakes, and sockets made: ours (waits) 1, 220; ours (async) 1, 220; web-transport-quinn (current) 1, 1; web-transport-quinn (multi) 1, 1; wtransport (current) 1, 1; wtransport (multi) 1, 1.
+
+#### A datagram of 32 B there and back
+
+| Client | Trips/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 35,237 | 29.2 | 43.5 | 9.18 | 60,755 | 28,901 | 3.03 | 0.38 |
+| ours (async) | 30,157 | 32.5 | 46.0 | 14.0 | 92,684 | 42,693 | 3.14 | 0.34 |
+| web-transport-quinn (current) | 27,425 | 35.7 | 53.7 | 16.8 | 152,259 | 51,744 | 4.66 | 0.31 |
+| wtransport (current) | 26,818 | 35.8 | 50.8 | 18.0 | 166,882 | 56,289 | 4.63 | 0.30 |
+| fails-components (Node) | 19,005 | 51.4 | 71.5 | 37.1 | 282,572 | 115,405 | 32.2 | 0.18 |
+| Chrome 159 | 16,764 | 60.0 | 115 | 66.0 | 463,383 | 204,484 | 1072 | 0.09 |
+
+#### 32 B there and back on a stream of its own
+
+| Client | Trips/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 28,780 | 34.2 | 48.0 | 10.6 | 63,782 | 32,152 | 3.05 | 0.60 |
+| ours (async) | 26,030 | 37.7 | 51.3 | 15.7 | 102,579 | 47,787 | 3.23 | 0.55 |
+| web-transport-quinn (current) | 23,188 | 43.2 | 55.4 | 19.6 | 155,778 | 59,892 | 4.66 | 0.46 |
+| wtransport (current) | 23,755 | 41.5 | 56.5 | 18.2 | 157,853 | 56,816 | 4.64 | 0.43 |
+| fails-components (Node) | 10,673 | 91.3 | 131 | 95.0 | 799,735 | 302,364 | 92.2 | 0.43 |
+| Chrome 159 | 6,894 | 145 | 200 | 163 | 1,226,500 | 499,859 | 1121 | 0.18 |
+
+#### 32 B there and back on one stream
+
+| Client | Trips/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 33,462 | 29.5 | 43.3 | 9.36 | 59,177 | 28,248 | 3.03 | 0.43 |
+| ours (async) | 29,996 | 32.7 | 46.2 | 14.0 | 92,215 | 42,936 | 3.13 | 0.29 |
+| web-transport-quinn (current) | 27,902 | 34.7 | 49.9 | 16.4 | 152,463 | 51,722 | 4.61 | 0.31 |
+| wtransport (multi) | 26,507 | 36.5 | 54.6 | 17.3 | 156,100 | 53,435 | 5.47 | 0.30 |
+| fails-components (Node) | 18,785 | 52.5 | 71.1 | 36.9 | 282,065 | 115,356 | 31.8 | 0.17 |
+| Chrome 159 | 16,688 | 60.0 | 85.0 | 61.0 | 415,701 | 191,068 | 1075 | 0.09 |
+
+#### 1 KB echoed on a stream of its own, 100 at a time
+
+| Client | Streams/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 56,787 | 9.93 | 57,791 | 30,397 | 3.97 | 2.67 |
+| ours (async) | 46,057 | 40.3 | 148,623 | 129,696 | 5.20 | 2.85 |
+| web-transport-quinn (current) | 51,660 | 17.2 | 113,962 | 55,937 | 5.25 | 2.70 |
+| wtransport (current) | 54,161 | 16.2 | 119,087 | 51,921 | 5.08 | 2.64 |
+| fails-components (Node) | 13,239 | 83.5 | 732,281 | 262,343 | 147 | 0.55 |
+| Chrome 159 | 15,931 | 146 | 1,148,179 | 459,416 | 1153 | 0.52 |
+
+#### Download on one stream
+
+| Client | MB/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 326 | 1.67 | 13,689 | 5,049 | 3.17 | 1.06 |
+| ours (async) | 333 | 2.58 | 19,126 | 7,818 | 3.52 | 1.04 |
+| web-transport-quinn (current) | 306 | 3.27 | 29,708 | 10,804 | 4.80 | 1.22 |
+| wtransport (current) | 311 | 3.20 | 30,695 | 10,455 | 4.66 | 1.28 |
+| fails-components (Node) | 144 | 7.59 | 83,712 | 25,242 | 42.1 | 0.42 |
+| Chrome 159 | 268 | 6.67 | 48,507 | 21,537 | 1132 | 0.43 |
+
+#### Download on 100 streams
+
+| Client | MB/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 323 | 1.69 | 14,162 | 5,126 | 3.55 | 1.11 |
+| ours (async) | 300 | 6.64 | 35,270 | 21,361 | 7.05 | 1.12 |
+| web-transport-quinn (current) | 298 | 3.31 | 29,997 | 10,762 | 5.08 | 1.33 |
+| wtransport (current) | 273 | 3.65 | 30,043 | 12,613 | 4.92 | 1.27 |
+| fails-components (Node) | 141 | 7.73 | 84,107 | 25,437 | 42.7 | 0.45 |
+| Chrome 159 | 255 | 10.2 | 83,929 | 34,412 | 1158 | 0.48 |
+
+#### Upload on one stream
+
+| Client | MB/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 342 | 3.00 | 19,474 | 9,714 | 4.97 | 1.05 |
+| ours (async) | 330 | 3.53 | 22,023 | 11,003 | 4.16 | 0.97 |
+| web-transport-quinn (current) | 235 | 4.36 | 39,731 | 14,964 | 5.06 | 0.80 |
+| wtransport (current) | 218 | 4.69 | 41,314 | 14,171 | 5.03 | 0.83 |
+| fails-components (Node) | 79.3 | 13.5 | 109,370 | 40,892 | 35.4 | 0.53 |
+| Chrome 159 | 341 | 3.60 | 31,197 | 11,941 | 1058 | 0.37 |
+
+#### Upload on 100 streams
+
+| Client | MB/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 323 | 3.17 | 19,551 | 10,376 | 11.0 | 2.20 |
+| ours (async) | 297 | 3.65 | 20,492 | 11,541 | 11.4 | 1.70 |
+| web-transport-quinn (current) | 225 | 4.55 | 39,697 | 14,462 | 5.53 | 1.24 |
+| wtransport (current) | 214 | 4.77 | 41,568 | 14,882 | 5.23 | 1.27 |
+| fails-components (Node) | 78.8 | 13.8 | 112,248 | 43,415 | 67.0 | 0.46 |
+| Chrome 159 | 324 | 4.04 | 32,685 | 13,675 | 1092 | 0.44 |
+
+#### Datagrams of 1,000 B received
+
+| Client | Datagrams/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Lost | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 223,551 | 2.30 | 17,833 | 6,949 | 3.13 | 0.0% | 1.11 |
+| ours (async) | 224,551 | 3.81 | 26,868 | 12,042 | 3.31 | 0.0% | 1.02 |
+| web-transport-quinn (current) | 213,444 | 4.46 | 39,507 | 14,313 | 4.70 | 0.0% | 1.24 |
+| wtransport (current) | 216,671 | 4.59 | 45,426 | 14,641 | 6.98 | 0.0% | 1.21 |
+| fails-components (Node) | 96,018 | 12.4 | 128,312 | 40,792 | 70.1 | 0.0% | 0.37 |
+| Chrome 159 | 187,825 | 14.1 | 107,935 | 47,405 | 1141 | 0.0% | 0.44 |
+
+#### Datagrams of 1,000 B sent, as the server got them
+
+| Client | Datagrams/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Lost | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 258,449 | 3.72 | 26,468 | 12,517 | 5.28 | 0.0% | 0.93 |
+| ours (async) | 224,542 | 5.00 | 29,875 | 16,374 | 3.95 | 0.0% | 1.14 |
+| web-transport-quinn (current) | 167,411 | 5.97 | 54,903 | 20,237 | 5.88 | 0.0% | 0.75 |
+| wtransport (current) | 168,248 | 5.90 | 57,085 | 20,741 | 5.80 | 0.0% | 0.82 |
+| fails-components (Node) | 36,274 | 21.9 | 162,500 | 70,441 | 33.9 | 0.0% | 0.35 |
+| Chrome 159 | 31,092 | 33.1 | 226,579 | 98,941 | 1096 | 0.0% | 0.26 |
+
+### Against webtransport-go 0.14.0
+
+#### A session, each on a connection of its own, with a full handshake
+
+| Client | Sessions/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 2,259 | 406 | 752 | 181 | 1,539,937 | 578,522 | 3.33 | 0.93 |
+| ours (async) | 1,995 | 473 | 818 | 265 | 1,880,167 | 836,361 | 3.69 | 0.94 |
+| web-transport-quinn (multi) | 1,217 | 782 | 1,302 | 886 | 7,759,517 | 3,028,464 | 282 | 1.40 |
+| wtransport (current) | 924 | 1,056 | 1,432 | 851 | 11,409,572 | 2,908,390 | 112 | 0.61 |
+| webtransport-go | 1,267 | 718 | 1,138 | 892 | 8,129,146 | 2,857,475 | 12.7 | 0.75 |
+| fails-components (Node) | 1,536 | 606 | 1,133 | 524 | 4,067,341 | 1,731,409 | 42.4 | 1.03 |
+| Chrome 159 | 106 | 10,915 | 13,860 | 2,667 | 16,836,920 | 8,308,245 | 1085 | 0.18 |
+
+Full handshakes, and sockets made: ours (waits) 220, 220; ours (async) 220, 220; web-transport-quinn (current) 220, 1; web-transport-quinn (multi) 220, 1; wtransport (current) 220, 1; wtransport (multi) 220, 1; webtransport-go 220, 1.
+
+#### A session, each on a connection of its own, that resumes the TLS session before it
+
+| Client | Sessions/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 2,588 | 345 | 642 | 150 | 1,108,867 | 469,673 | 3.45 | 1.00 |
+| ours (async) | 2,137 | 410 | 796 | 226 | 1,435,408 | 715,974 | 3.70 | 0.92 |
+| web-transport-quinn (current) | 1,258 | 765 | 1,292 | 615 | 6,637,152 | 2,173,809 | 278 | 1.35 |
+| wtransport (current) | 1,331 | 734 | 1,039 | 528 | 6,210,827 | 1,895,946 | 150 | 0.62 |
+| webtransport-go | 1,289 | 759 | 1,296 | 879 | 7,724,584 | 2,792,736 | 13.6 | 0.71 |
+
+Full handshakes, and sockets made: ours (waits) 1, 220; ours (async) 1, 220; web-transport-quinn (current) 1, 1; web-transport-quinn (multi) 1, 1; wtransport (current) 1, 1; wtransport (multi) 1, 1; webtransport-go 1, 1.
+
+#### A datagram of 32 B there and back
+
+| Client | Trips/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 27,267 | 35.9 | 48.0 | 11.7 | 71,219 | 35,931 | 3.05 | 0.75 |
+| ours (async) | 23,293 | 42.5 | 55.1 | 18.2 | 105,740 | 54,864 | 3.16 | 0.73 |
+| web-transport-quinn (multi) | 22,418 | 44.1 | 61.6 | 21.9 | 167,609 | 67,802 | 5.59 | 0.67 |
+| wtransport (current) | 22,736 | 43.2 | 77.7 | 21.4 | 178,084 | 69,571 | 4.59 | 0.68 |
+| webtransport-go | 20,587 | 47.6 | 68.1 | 45.6 | 271,372 | 139,513 | 11.1 | 0.75 |
+| fails-components (Node) | 15,502 | 64.2 | 83.6 | 44.4 | 321,351 | 132,625 | 32.1 | 0.43 |
+| Chrome 159 | 14,334 | 70.0 | 115 | 67.4 | 428,653 | 211,790 | 1070 | 0.21 |
+
+#### 32 B there and back on a stream of its own
+
+| Client | Trips/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 20,058 | 49.1 | 84.1 | 15.1 | 95,514 | 46,382 | 3.08 | 0.93 |
+| ours (async) | 17,959 | 55.0 | 101 | 21.5 | 136,444 | 65,324 | 3.19 | 0.87 |
+| web-transport-quinn (multi) | 16,014 | 62.0 | 88.9 | 35.2 | 255,828 | 105,430 | 5.63 | 1.00 |
+| wtransport (current) | 16,013 | 61.9 | 86.8 | 34.3 | 252,631 | 102,736 | 4.58 | 1.02 |
+| webtransport-go | 14,767 | 65.7 | 121 | 74.1 | 418,509 | 227,499 | 13.2 | 1.08 |
+| fails-components (Node) | 9,984 | 97.8 | 163 | 94.3 | 761,751 | 306,599 | 92.4 | 0.70 |
+| Chrome 159 | 6,634 | 145 | 230 | 186 | 1,317,568 | 581,225 | 1123 | 0.45 |
+
+#### 32 B there and back on one stream
+
+| Client | Trips/s | p50, µs | p99, µs | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 28,985 | 33.9 | 45.6 | 10.1 | 61,022 | 30,421 | 3.06 | 0.75 |
+| ours (async) | 24,855 | 39.6 | 51.6 | 16.1 | 95,124 | 48,332 | 3.13 | 0.65 |
+| web-transport-quinn (current) | 23,457 | 42.2 | 64.6 | 18.9 | 154,710 | 60,909 | 4.64 | 0.62 |
+| wtransport (current) | 23,758 | 41.7 | 56.0 | 18.4 | 154,866 | 58,814 | 4.63 | 0.63 |
+| webtransport-go | 23,266 | 42.2 | 56.5 | 32.7 | 202,961 | 101,885 | 9.20 | 0.65 |
+| fails-components (Node) | 16,449 | 60.2 | 76.7 | 39.3 | 285,032 | 117,741 | 31.7 | 0.41 |
+| Chrome 159 | 15,026 | 65.0 | 110 | 62.0 | 407,197 | 193,120 | 1070 | 0.21 |
+
+#### 1 KB echoed on a stream of its own, 100 at a time
+
+| Client | Streams/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 80,567 | 8.46 | 45,095 | 28,531 | 4.25 | 5.82 |
+| ours (async) | 53,794 | 30.9 | 123,251 | 102,280 | 5.42 | 3.87 |
+| web-transport-quinn (current) | 75,271 | 11.1 | 69,005 | 38,682 | 5.41 | 5.61 |
+| wtransport (current) | 75,706 | 11.2 | 71,374 | 38,782 | 5.16 | 5.84 |
+| webtransport-go | 60,392 | 58.7 | 183,445 | 201,266 | 16.0 | 5.32 |
+| fails-components (Node) | 13,297 | 83.4 | 705,951 | 279,515 | 149 | 1.19 |
+| Chrome 159 | 15,069 | 157 | 1,148,776 | 532,756 | 1151 | 1.50 |
+
+#### Download on one stream
+
+| Client | MB/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 282 | 2.28 | 16,395 | 6,974 | 3.19 | 2.02 |
+| ours (async) | 283 | 3.72 | 23,787 | 12,113 | 3.48 | 2.00 |
+| web-transport-quinn (current) | 237 | 4.28 | 33,826 | 14,859 | 4.98 | 2.24 |
+| wtransport (current) | 239 | 4.24 | 35,536 | 14,250 | 4.91 | 2.26 |
+| webtransport-go | 151 | 19.6 | 66,338 | 65,964 | 12.5 | 2.44 |
+| fails-components (Node) | 136 | 8.10 | 85,161 | 26,925 | 42.8 | 0.80 |
+| Chrome 159 | 231 | 7.42 | 44,388 | 26,118 | 1129 | 0.84 |
+
+#### Download on 100 streams
+
+| Client | MB/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 292 | 2.25 | 16,597 | 6,923 | 3.95 | 2.15 |
+| ours (async) | 257 | 8.45 | 35,090 | 27,921 | 7.48 | 2.18 |
+| web-transport-quinn (current) | 250 | 4.04 | 33,213 | 13,576 | 5.39 | 2.35 |
+| wtransport (current) | 246 | 4.09 | 33,503 | 13,983 | 5.19 | 2.34 |
+| webtransport-go | 163 | 18.1 | 64,822 | 59,707 | 23.9 | 2.47 |
+| fails-components (Node) | 130 | 8.44 | 85,626 | 29,331 | 41.6 | 0.83 |
+| Chrome 159 | 216 | 13.6 | 100,368 | 46,432 | 1159 | 0.92 |
+
+#### Upload on one stream
+
+| Client | MB/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 281 | 3.48 | 20,323 | 11,782 | 4.95 | 2.89 |
+| ours (async) | 249 | 4.49 | 23,532 | 15,271 | 5.03 | 2.86 |
+| web-transport-quinn (current) | 201 | 5.09 | 40,881 | 16,842 | 5.19 | 1.98 |
+| wtransport (current) | 207 | 4.94 | 41,764 | 16,192 | 4.97 | 2.00 |
+| webtransport-go | 142 | 18.3 | 81,381 | 61,304 | 11.8 | 2.24 |
+| fails-components (Node) | 77.5 | 13.8 | 110,428 | 44,644 | 36.5 | 1.19 |
+| Chrome 159 | 217 | 5.33 | 35,966 | 18,402 | 1061 | 1.21 |
+
+#### Upload on 100 streams
+
+| Client | MB/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 289 | 3.52 | 20,121 | 12,020 | 11.4 | 3.02 |
+| ours (async) | 276 | 4.29 | 22,404 | 14,563 | 11.4 | 2.96 |
+| web-transport-quinn (current) | 205 | 4.98 | 41,080 | 15,994 | 5.45 | 2.15 |
+| wtransport (current) | 207 | 4.95 | 41,842 | 15,731 | 5.09 | 2.10 |
+| webtransport-go | 150 | 17.7 | 80,190 | 59,080 | 13.3 | 2.33 |
+| fails-components (Node) | 75.4 | 14.4 | 113,144 | 48,135 | 71.7 | 1.21 |
+| Chrome 159 | 221 | 5.31 | 37,945 | 17,867 | 1094 | 1.31 |
+
+#### Datagrams of 1,000 B received
+
+| Client | Datagrams/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Lost | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 218,649 | 2.86 | 20,995 | 8,950 | 3.09 | 0.0% | 2.25 |
+| ours (async) | 223,426 | 4.58 | 31,008 | 15,196 | 3.30 | 0.0% | 2.16 |
+| web-transport-quinn (current) | 178,293 | 5.46 | 42,032 | 18,805 | 5.13 | 0.0% | 2.43 |
+| wtransport (current) | 202,429 | 4.83 | 47,425 | 16,299 | 8.47 | 0.0% | 2.42 |
+| webtransport-go | 113,574 | 27.1 | 94,384 | 90,492 | 13.7 | 0.0% | 2.66 |
+| fails-components (Node) | 91,770 | 12.8 | 128,702 | 45,312 | 71.2 | 0.0% | 0.85 |
+| Chrome 159 | 167,642 | 16.3 | 107,975 | 56,428 | 1141 | 0.0% | 0.96 |
+
+#### Datagrams of 1,000 B sent, as the server got them
+
+| Client | Datagrams/s | CPU, µs | Instructions | Cycles | Peak memory, MB | Lost | Server, cores |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| ours (waits) | 202,449 | 4.63 | 27,346 | 15,592 | 5.27 | 0.0% | 3.00 |
+| ours (async) | 191,744 | 5.77 | 31,411 | 19,305 | 5.38 | 0.0% | 2.34 |
+| web-transport-quinn (current) | 147,708 | 6.76 | 55,025 | 22,456 | 5.92 | 0.0% | 1.72 |
+| wtransport (current) | 141,753 | 6.91 | 56,380 | 22,835 | 5.84 | 0.0% | 2.21 |
+| webtransport-go | 105,246 | 26.1 | 117,986 | 87,278 | 14.9 | 0.0% | 1.93 |
+| fails-components (Node) | 35,420 | 22.9 | 164,187 | 71,504 | 33.6 | 0.0% | 0.82 |
+| Chrome 159 | 31,618 | 35.4 | 228,891 | 106,389 | 1095 | 0.0% | 0.66 |
+
+UDP records in the kernel: 102, sockets: 49.
+
+
 ## 2026-12-28, 23:45: all four ways, by our own client (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7.85 from what had just ended)
 
 `./compare --sockets --rounds 4 --clients '^ours'`, every other round in the opposite order. **Shared**: one socket for each server, connected. **By all**: one for all servers, not connected. 624 UDP records for 48 sockets before, 625 for 47 after. Everybody made as many sockets as its way says: 420, 1 or 2, 1, 1 in turn (for tasks handing on made 298 and 52 to Rust's server); 5 of 420 with 8 servers when shared; 1 of 1,001 when they stay open.
@@ -158,7 +462,7 @@ What UDP does here by itself, trips and datagrams of 1,452 B a second: 46,795 an
   waiting. What for wasn't traced. One difference: each of our sessions makes, connects, and closes a UDP socket of its own, where web-transport-quinn keeps one for all; everything after the handshake gains from the connected socket. A client that opens many sessions to one server could share a connection; none does here.
 - **A session for tasks costs more CPU than web-transport-quinn's**, 1,022 against 935 µs: the handshake has a thread of its own.
 - **100 streams at once with tasks**: 36 µs of CPU a stream against 29 for Rust's clients, with 40% fewer instructions and 2.7 times the rate. The tasks wait for one lock, and wake each other more often, the faster it goes. The blocking client needs 9.4.
-- **Uploads on 100 streams take 23 to 29 MB of memory**, against 9 to 10. Not traced: at most 4 MB of data wait at first, so most of it must be the streams' rings, whose memory grows with what was in them once.
+- **Uploads on 100 streams take 23 to 29 MB of memory**, against 9 to 10. (Traced and fixed on 2026-12-31: fragmentation, by rings that grew; 11 MB now.) Not traced then: at most 4 MB of data wait at first, so most of it must be the streams' rings, whose memory grows with what was in them once.
 - By the clock everybody sends at 14 to 35 MB/s: the servers' sockets aren't connected.
 
 What only our own other half has spoken: draft 17's settings (nobody else has them yet), so that's untested for interoperability. Older drafts are what these servers and Chrome speak.

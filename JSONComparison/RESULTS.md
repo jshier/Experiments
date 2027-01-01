@@ -2,6 +2,217 @@
 
 BytesJSON against the fastest JSON parsers and writers of C, C++, Rust, and Swift at the same work. GB of text a second, the fastest of 15 rounds in which all of them take turns; one core unless it says otherwise.
 
+## 2026-12-31: everything on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2.7 to 5.3)
+
+`./compare` and `Typed/compare`, every job. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. GB of text a second. The first run on this Mac. On average BytesJSON is first at every job where all do the same work:
+
+| | BytesJSON | The best other | First in |
+|---|--:|---|---|
+| `walk`, every value read (`JSONVisitor`) | **2.52** | simdjson On-Demand 2.30, which checks only what it goes past | 13 of 20 |
+| `validate` | **4.13** | glaze 1.95 | 20 of 20 |
+| `value`, a tree of values | **0.939** | glaze 0.709 | 17 of 20 |
+| `write` | **3.86** | yyjson 3.00 | 17 of 20 |
+| `typed` (`@JSONRecord`) | **1.78** | glaze 1.63 with everything checked, 1.77 without | 3 of 5 |
+| `write`, from types | **5.44** | glaze 4.16 | 4 of 5 |
+| `enums` | **0.976** | sonic-rs 0.596 | 5 of 5 |
+
+**Where it's behind:**
+
+- **Types**: shuffled `citm_catalog` 1.16 times glaze's time (1.19 unchecked), `canada` 1.01 times serde_json's; `twitter` is 1.56 times On-Demand's, which leaves unchecked what the type doesn't have. Written, `canada` 1.27 times glaze's.
+- **`walk`**: 1.01 to 1.08 times on six texts, 1.24 on `demo` (0.4 KB). `value`: 1.02 to 1.10 times glaze's on `github_events`, `apache_builds`, and `gsoc-2018`. `write`: 1.02 and 1.03 on three.
+- **`find` and `document` aren't the same work**: BytesJSON leaves strings and numbers as they are, simdjson and yyjson convert them. Ahead on average (3.30 and 2.79; 3.28 and 2.59), and behind on seven of the twenty all the same, `citm_catalog` the most (1.34).
+
+**On all cores**, 50 MB: lines at 52.8 GB/s (14 times one thread's), lines read as types 14.7 (6.4 times), an array as types 13.5 (5.1 times).
+
+```
+walk: every value found, and every name, string, and number read. All do the same (but On-Demand checks only what it goes past): judge by this one.
+walk                        KB  BytesJSON  visitor  simdjson  simdjson On-Demand  yyjson
+twitter                  631.5       2.75     3.57      3.31                3.50    3.45
+citm_catalog            1727.2       2.87     5.05      3.93                4.21    3.94
+canada                  2251.1       1.00     1.93      1.26                1.33    1.59
+github_events             65.1       3.67     4.39      4.11                4.21    3.77
+apache_builds            127.3       3.33     4.12      3.96                3.82    2.72
+gsoc-2018               3327.8       3.64     6.51      4.95                4.97    4.22
+instruments              220.3       2.49     3.03      2.69                3.11    2.87
+marine_ik               2983.5      0.978     1.67      1.18                1.38    1.46
+mesh                     723.6      0.998     1.56      1.17                1.43    1.41
+mesh.pretty             1577.4       1.63     2.61      1.99                2.43    1.84
+numbers                  150.1       1.15     2.13      1.72                1.89    1.76
+random                   510.5       2.15     2.28      2.09                2.30    1.75
+twitterescaped           562.4       1.66     2.68      2.51                2.52    2.76
+update-center            533.2       2.76     3.02      2.75                2.83    2.39
+semanticscholar-corpus  8593.4       2.92     4.29      2.75                2.77    2.69
+demo                       0.4       1.90     2.32      2.24                2.87    2.60
+message                    0.3       1.24     1.89      1.53                1.92    2.04
+varied                  1086.1       1.08     1.33      1.14                1.21    1.25
+shuffled                 951.3      0.874    0.873     0.750               0.901   0.806
+twitter-shuffled        3732.9       1.33     1.54      1.30                1.46    1.57
+geometric mean                       1.81     2.52      2.09                2.30    2.16
+
+validate: "simdjson's tokens" is its first stage, which checks no grammar: a bound, not a rival. sonic-rs and serde_json read values and drop them.
+validate                    KB  BytesJSON  simdjson's tokens  glaze  sonic-rs  serde_json
+twitter                  631.5       3.94               8.92   2.37      2.18        2.26
+citm_catalog            1727.2       4.09              10.44   2.52      3.04        2.09
+canada                  2251.1       3.48               7.03   2.10      1.85        1.96
+github_events             65.1       5.28              10.97   2.66      2.42        2.54
+apache_builds            127.3       4.42              10.70   2.07      1.77        1.94
+gsoc-2018               3327.8       6.36               9.87   4.08      4.73        4.66
+instruments              220.3       4.54               8.64   2.23      1.95        1.82
+marine_ik               2983.5       4.04               5.95   1.84      1.13        1.42
+mesh                     723.6       4.98               6.63   1.96      1.08        1.64
+mesh.pretty             1577.4       5.12              10.21   2.46      1.78        1.91
+numbers                  150.1       5.37               7.34   2.15      1.62        1.98
+random                   510.5       3.63               6.15   1.74      1.45        1.37
+twitterescaped           562.4       4.11               9.83   1.58      1.17        1.84
+update-center            533.2       3.90              10.03   1.68      1.96        1.70
+semanticscholar-corpus  8593.4       4.35               6.10   2.56      2.84        2.66
+demo                       0.4       3.34               7.70   2.10      1.51        1.70
+message                    0.3       3.52               6.82   1.64      1.34        1.29
+varied                  1086.1       3.67               4.55   1.08      1.12       0.978
+shuffled                 951.3       3.59               4.14  0.837     0.933       0.812
+twitter-shuffled        3732.9       2.51               3.84   1.44      1.60        1.41
+geometric mean                       4.13               7.44   1.95      1.73        1.77
+
+find: NOT the same work: simdjson and yyjson convert strings and numbers too, BytesJSON only finds and checks them. "yyjson, raw numbers" is the nearest to that; it still copies strings.
+find                        KB  BytesJSON, unconverted  yyjson, raw numbers  simdjson  yyjson
+twitter                  631.5                    3.70                 4.05      4.56    4.27
+citm_catalog            1727.2                    3.94                 4.27      5.28    4.80
+canada                  2251.1                    2.67                 1.85      1.70    1.98
+github_events             65.1                    4.92                 4.22      5.29    4.38
+apache_builds            127.3                    4.47                 3.31      5.16    3.28
+gsoc-2018               3327.8                    5.15                 4.53      5.50    4.64
+instruments              220.3                    3.92                 3.34      3.69    3.61
+marine_ik               2983.5                    2.73                 1.83      1.76    1.94
+mesh                     723.6                    3.32                 1.48      1.67    1.76
+mesh.pretty             1577.4                    3.87                 1.77      2.73    2.12
+numbers                  150.1                    3.55                 1.93      2.16    2.06
+random                   510.5                    3.21                 2.04      2.86    2.08
+twitterescaped           562.4                    3.67                 3.23      3.19    3.36
+update-center            533.2                    4.10                 3.03      3.97    3.12
+semanticscholar-corpus  8593.4                    3.89                 3.15      3.37    3.20
+demo                       0.4                    2.74                 3.04      3.18    3.24
+message                    0.3                    2.31                 2.36      2.11    2.60
+varied                  1086.1                    2.15                 1.32      1.40    1.43
+shuffled                 951.3                    2.04                0.942      1.02    1.01
+twitter-shuffled        3732.9                    2.13                 1.82      1.72    1.90
+geometric mean                                    3.30                 2.45      2.79    2.62
+
+document: NOT the same work: simdjson, yyjson, and sonic-rs convert strings and numbers too, BytesJSON only finds and checks them. "yyjson, raw numbers" is the nearest to that.
+document                    KB  BytesJSON, unconverted  yyjson, raw numbers  simdjson  yyjson  sonic-rs
+twitter                  631.5                    3.85                 4.23      4.56    4.36      2.34
+citm_catalog            1727.2                    3.93                 4.28      5.21    4.78      3.51
+canada                  2251.1                    2.69                 1.75      1.72    1.99      1.47
+github_events             65.1                    4.85                 4.26      5.10    4.32      3.28
+apache_builds            127.3                    4.39                 3.27      5.05    3.27      2.74
+gsoc-2018               3327.8                    5.21                 4.77      5.44    4.77      5.70
+instruments              220.3                    3.88                 3.32      3.67    3.59      2.31
+marine_ik               2983.5                    2.68                 1.57      1.77    1.74      1.35
+mesh                     723.6                    3.29                 1.48      1.66    1.76      1.43
+mesh.pretty             1577.4                    3.84                 1.76      2.74    2.12      2.14
+numbers                  150.1                    3.54                 1.94      2.14    2.07      1.99
+random                   510.5                    3.21                 2.06      2.82    2.10      2.42
+twitterescaped           562.4                    3.69                 3.25      3.13    3.36      2.12
+update-center            533.2                    4.19                 3.23      3.96    3.33      2.83
+semanticscholar-corpus  8593.4                    3.82                 3.19      3.36    3.25      3.93
+demo                       0.4                    2.51                 2.46      1.47    2.62      1.43
+message                    0.3                    2.12                 1.92      1.09    2.06      1.09
+varied                  1086.1                    2.18                 1.36      1.41    1.47      1.23
+shuffled                 951.3                    2.06                0.973      1.04    1.02     0.959
+twitter-shuffled        3732.9                    2.13                 1.92      1.77    1.94      1.58
+geometric mean                                    3.28                 2.42      2.59    2.57      2.06
+
+value                       KB  BytesJSON  glaze  serde_json  JSONSerialization
+twitter                  631.5       1.22  0.838       0.521              0.253
+citm_catalog            1727.2       1.62   1.11       0.837              0.408
+canada                  2251.1      0.728  0.529       0.577              0.140
+github_events             65.1       1.06   1.08       0.701              0.260
+apache_builds            127.3      0.881  0.951       0.555              0.244
+gsoc-2018               3327.8       1.94   2.13        1.48              0.330
+instruments              220.3       1.22  0.725       0.533              0.278
+marine_ik               2983.5      0.798  0.481       0.516              0.137
+mesh                     723.6      0.968  0.656       0.662              0.144
+mesh.pretty             1577.4       1.78   1.05        1.17              0.135
+numbers                  150.1       1.52   1.02       0.836              0.145
+random                   510.5      0.606  0.506       0.346              0.172
+twitterescaped           562.4      0.848  0.686       0.439              0.122
+update-center            533.2      0.732  0.589       0.372              0.189
+semanticscholar-corpus  8593.4       1.04  0.875       0.602              0.223
+demo                       0.4      0.867  0.796       0.618              0.198
+message                    0.3      0.709  0.474       0.352              0.096
+varied                  1086.1      0.561  0.390       0.290              0.142
+shuffled                 951.3      0.444  0.325       0.248              0.128
+twitter-shuffled        3732.9      0.717  0.453       0.317              0.183
+geometric mean                      0.939  0.709       0.539              0.183
+
+write                       KB  BytesJSON  glaze  yyjson  sonic-rs  serde_json  JSONSerialization
+twitter                  466.9       7.78   2.59    5.43      3.03        1.74              0.245
+citm_catalog             500.3       3.88   1.24    3.62      1.57        1.30              0.135
+canada                  2090.2       1.88   1.92    1.62      1.22        1.29              0.061
+github_events             53.3       9.98   3.27    7.04      3.68        1.84              0.342
+apache_builds             94.7       7.50   2.32    6.03      2.69        1.47              0.294
+gsoc-2018               3070.0      12.83   7.20    5.59      8.09        2.37              0.462
+instruments              108.3       4.81   1.35    4.23      1.48        1.14              0.137
+marine_ik               1828.1       1.30  0.751    1.30     0.491       0.505              0.041
+mesh                     642.7       1.86   1.17    1.91     0.589       0.634              0.056
+mesh.pretty              642.7       1.87   1.16    1.86     0.590       0.640              0.039
+numbers                  150.1       1.94   1.92    1.67     0.515       0.520              0.053
+random                   461.5       6.32   1.55    4.47      1.99        1.27              0.169
+twitterescaped           466.9       7.96   2.60    4.22      3.09        1.79              0.249
+update-center            533.0       8.12   2.23    5.62      2.86        1.52              0.296
+semanticscholar-corpus  8588.4       7.66   3.25    6.02      4.05        1.75              0.319
+demo                       0.2       1.76  0.929    1.67      1.06       0.940              0.109
+message                    0.3       2.16   1.11    2.23      1.20        1.02              0.097
+varied                  1084.5       2.67   1.26    1.80     0.948       0.796              0.109
+shuffled                 949.9       2.04   1.05    1.30     0.830       0.764              0.110
+twitter-shuffled        3732.9       3.63   1.70    2.52      1.97        1.61              0.248
+geometric mean                       3.86   1.73    3.00      1.57        1.14              0.139
+
+lines: one thread but for the last two columns. All check every line; simdjson converts numbers and strings too, BytesJSON doesn't.
+lines                KB  BytesJSON, pieces  BytesJSON  simdjson  simdjson, 2 threads  BytesJSON, all cores
+messages          604.0               2.16       3.11      2.17                 2.19                  6.59
+statuses         1866.3               3.19       3.67      3.63                 4.37                 13.34
+50 MB           48522.7               3.16       3.65      3.48                 6.24                 52.75
+geometric mean                        2.80       3.46      3.02                 3.91                 16.67
+```
+
+Types (GB/s). `BytesJSON macros` and `BytesJSON Codable` are swift-serialization's and Swift's own protocols on BytesJSON. swift-serialization is upstream's `main` of this day.
+
+```
+typed: simdjson On-Demand and glaze leave what the type doesn't have mostly unchecked, and glaze UTF-8 too; "glaze (checked)" and all the others check it.
+typed                      KB  BytesJSON  BytesJSON macros  BytesJSON Codable  JSONDecoder  direct-json  swift-serialization  simdjson On-Demand  glaze  glaze (checked)  sonic-rs  serde_json
+twitter                 631.5       2.93              2.54               1.86        0.412         1.69                 1.05                4.56   3.18             2.52      2.03        1.70
+citm_catalog           1727.2       4.09              1.80              0.490        0.181         2.77                0.886                4.04   3.15             3.22      2.48        1.52
+canada                 2251.1      0.831             0.538              0.376        0.071        0.346                0.294               0.764  0.763            0.775     0.785       0.840
+twitter-shuffled       3732.9       1.53              1.41              0.899        0.293         1.06                0.729                1.03   1.62             1.32      1.34        1.06
+citm_catalog-shuffled   500.3       1.17             0.596              0.149        0.053         1.06                0.298               0.743   1.39             1.36     0.865       0.673
+geometric mean                      1.78              1.16              0.540        0.153         1.13                0.568                1.61   1.77             1.63      1.36        1.09
+
+write: speeds are by the bytes that BytesJSON writes. Whoever writes more than that for the same value, as swift-serialization does with null for nil, is named on standard error with how much.
+write                      KB  BytesJSON  JSONEncoder  swift-serialization  glaze  sonic-rs  serde_json  direct-json
+twitter                 102.3      11.47        0.193                 1.23   6.49      5.35        2.11         3.12
+citm_catalog            476.9       4.17        0.046                0.766   3.11      1.93        1.74         2.50
+canada                 2090.2       2.11        0.145                0.338   2.67      1.48        1.48        0.983
+twitter-shuffled        818.2      11.35        0.192                 1.26   6.66      5.42        2.11         3.16
+citm_catalog-shuffled   476.9       4.16        0.047                0.760   3.48      2.34        1.76         2.48
+geometric mean                      5.44        0.103                0.788   4.16      2.87        1.82         2.27
+
+enums              KB  BytesJSON  JSONDecoder  sonic-rs  serde_json
+tag             452.3       1.38      refused     0.513       0.410
+tag-last        452.3      0.720      refused     0.508       0.412
+tag-content     491.4       1.08      refused     0.729       0.573
+content-tag     491.4      0.840      refused     0.510       0.405
+untagged        427.9      0.979        0.045     0.778       0.635
+geometric mean             0.976            -     0.596       0.478
+
+lines                KB  BytesJSON, pieces  BytesJSON  BytesJSON, all cores
+50 MB           49922.3               2.27       2.30                 14.73
+geometric mean                        2.27       2.30                 14.73
+
+array                KB  BytesJSON  BytesJSON, all cores
+50 MB           49922.3       2.65                 13.49
+geometric mean                2.65                 13.49
+```
+
 ## 2026-12-29: enums whose cases have values (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 31.7: others building)
 
 `Typed/compare --job enums`: 5,000 events (half of them commits of seven members, a quarter comments of three, the rest a number or nothing), in no order, read as an array of an enum. serde's three representations are `@JSONRecord`'s three shapes, and both read the same bytes: `tag` internally tagged (`#[serde(tag = "type")]`), `tag-content` adjacently (`tag`, `content`), `untagged` externally, which is Swift's `Codable`'s own. In `tag-last` the tag comes after the other members, and in `content-tag` the content before the tag. GB/s, the fastest of 40 rounds; a second run was within 1%.

@@ -1,5 +1,5 @@
 # DOWNLOADS lines (set, URL, SHA-256, file) of the stuffit-samples set, read by Tools/test-data (DOWNLOAD_LISTS): real
-# StuffIt archives as published, for NativeStuffIt (Writeups/StuffIt-Plan-2026-12-12.md). GitHub files at pinned commits
+# StuffIt archives as published, for NativeStuffIt. GitHub files at pinned commits
 # (ssokolow/stuffit-test-files, made with StuffIt 4.5, 6.5.1, 7, and Deluxe 2009/2010, each raw and as .sea, .bin, .hqx,
 # .as, and Windows .exe, password "password"; ObsoleteMadness/StuffIt-Go, one archive per classic method; hughbe/
 # StuffItReader; benletchford/stuffit-rs; gregesposito/kasper5; MacPaw/XADMaster's fixtures), archive.org's Macintosh

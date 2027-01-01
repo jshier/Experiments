@@ -261,7 +261,7 @@ A body that stays open and quiet (events) mustn't have the next one keep its tar
 
 The command keeps its full windows: it has one body, mostly, and nobody waits beside it. WebTransport and WebSockets keep theirs too, from the same reasoning, not measured.
 
-## 2026-12-29: `AsyncClient` for an app and its one backend (`Writeups/AsyncClient-One-Backend-Plan-2026-12-29.md`)
+## 2026-12-29: `AsyncClient` for an app and its one backend
 
 Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `./choices` against `./servers`' nginx, 2 KB of JSON a request, on a quiet machine: here (loopback), near (20 ms there and back, 100 Mbit/s, by a relay), far (70 ms, 50 Mbit/s), and poor (70 ms, 20 Mbit/s, 1 of 100 packets lost). Medians, ms.
 
@@ -320,7 +320,7 @@ uploads that went slowly but steadily, as it counted what the system had taken. 
 
 Not measured: an app's real network, and a Mac that sleeps (the clock was only tested by setting it).
 
-## 2026-12-28: One UDP socket for many connections (`Writeups/Socket-Strategies-Plan-2026-12-28.md`, steps 2 and 3)
+## 2026-12-28: One UDP socket for many connections
 
 `ConnectionOptions.datagramSockets` has `.sharedPerServer` and `.sharedByAll` now, for every client that speaks QUIC but WebSockets'. All four ways measured with our own client, blocking and for tasks: `WebTransportComparison/RESULTS.md`, 23:45. **`.own` stays the default**: sharing for each server is as good as handing on for sessions in turn, costs threads up to twice the CPU
 with several connections at once, and saves descriptors (1 for 1,000 sessions) and 4% of the memory. An own connection costs what it did: `Tools/check Bytes swurl` passed with every threshold and gate as it was (98 and 103 in Bytes, 5 here).
@@ -330,7 +330,7 @@ An independent review found seven defects that ten tests of whole connections ha
 
 **Every run of `mise run test` left 80 UDP records in the kernel for good**, by connecting to `::1` over IPv6 where only 127.0.0.1 was listened at: macOS never frees a connected IPv6 UDP socket that was refused (`LESSONS.md`). That's what the 69,800 records were made of, or most of them. The servers listen at both now, or the tests ask for `-4`: 2 a run.
 
-## 2026-12-28: A socket of its own again, or handed on by name (`Writeups/Socket-Strategies-Plan-2026-12-28.md`)
+## 2026-12-28: A socket of its own again, or handed on by name
 
 Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, right after a restart. `ConnectionOptions.datagramSockets` chooses: `.own`, the default, or `.handedOn`, for the blocking client, the WebTransport clients, and now `-Z`'s `ParallelClient` and `AsyncClient` too.
 It used to be handed on wherever TLS sessions are resumed. `socketUse` of a WebTransport client says what it got.
@@ -345,7 +345,7 @@ It used to be handed on wherever TLS sessions are resumed. `socketUse` of a WebT
 - **2 to 4% more sessions, and 4 to 6% less CPU**, and nothing beyond what runs differ by with 8 servers in turn or 16 sessions at a time (`WebTransportComparison/RESULTS.md`, "Own, shared, or handed on"). For that every connection would come from one port, by which those on the way can link them; so it's not the default.
 - Making, connecting, and closing a socket takes 1.6 + 4.1 + 2.1 µs. The three to four times below were a kernel with 69,800 records of closed sockets.
 
-## 2026-12-28: A socket kept for the next connection (`Writeups/Three-Gaps-Plan-2026-12-28.md`, section 3)
+## 2026-12-28: A socket kept for the next connection
 
 **All of this is what it was worth in a kernel with 69,800 records of closed UDP sockets.** After a restart making, connecting, and closing one takes 8 µs instead of 4.3 ms, and handing it on makes 2 to 5% more sessions a second: since then it's done only when asked for (above).
 
@@ -376,7 +376,7 @@ A WebTransport session on a connection of its own spent 1.6 ms in `socket`, 1.7 
   Thresholds: 5 of 5 rows pass. `Allocations:Response` had gone from 5,485 to 5,538 K instructions, over its limit of 1%, with the `AsyncClient` below: `TransferError` had got a fifth word (`underlying`), and four are what a function throws in registers. Its two small
   members share a word now: 5,530 K. The limit stays.
 
-## 2026-12-28: `AsyncClient`, HTTP for tasks (group 4; `Writeups/Async-HTTP-Client-Plan-2026-12-28.md`)
+## 2026-12-28: `AsyncClient`, HTTP for tasks
 
 Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `./servers`' nginx on the loopback interface; one run of `LibraryBenchmarks`, medians, no builds or tests beside it (load average 6). "swurl" is the blocking client, "tasks" is `AsyncClient`, AHC is AsyncHTTPClient on its default transport (Network.framework) and on NIO's POSIX one. CPU ms / wall ms:
 
@@ -404,7 +404,7 @@ Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `./servers`' ngi
   and +0.3%, and with bodies made on the way the sum is over it. Nothing is allocated for it; it's a larger `Upload` and `RequestBody` moved about, and a few releases of nothing a request. A boxed `BodySource` (an `indirect` case) was no better: +0.7% again over HTTP/1.1.
 - **Gates**: `Tools/check` for Bytes, HTTPBytes, swurl, swerf, swing: tests, 114 codegen gates, 209 threshold rows; `./footprint` and `./footprint --work` within their limits.
 
-## 2026-12-28: after the second review (groups 1 to 3 of `Writeups/Network-Improvements-Plan-2026-12-28.md`)
+## 2026-12-28: after the second review (`Writeups/Network-Survey-2026-12-28.md`)
 
 Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `./servers`' nginx on the loopback interface.
 
@@ -1015,6 +1015,8 @@ A host that refuses TCP and drops UDP now takes 3 s to fail, not 0.3: QUIC gets 
 **On the internet** (`mise run internet`): 45 requests to eleven sites and badssl.com, by HTTP/1.1, 2, and 3, have the exit code, version, and status of brew's curl 8.24.0, and 28 MB the same
 bytes by each. 60 KB uploaded over HTTP/2 came back whole from three echo servers. Over HTTP/3 only nghttp2.org took an upload, and answered 502 (curl's too). Refused where macOS's curl
 isn't: example.com, whose root isn't in `/etc/ssl/cert.pem`. (Since 2026-12-24 macOS is asked too when no roots are named: that site and intel.com, europa.eu, and visa.com answer, and `internet` asks the last three.)
+
+Open from there: badssl.com's rsa8192 ends with 35 where curl says 60, and its incomplete-chain gave both programs different answers from run to run.
 
 **Whole programs** (`./compare --rounds 5`), wall and CPU time in seconds, instructions:
 

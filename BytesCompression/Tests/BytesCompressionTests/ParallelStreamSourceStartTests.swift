@@ -7,7 +7,7 @@ import Testing
 
 /// Decoders start as the producer queues units (`WorkerStarts`): one per unit, up to the count, however the count is
 /// known (counted up front, read rather than mapped, or bzip2's scan). Before, every source started the count: a stream
-/// of 2 units with 32 decoders asked for started 30 that never took one (Writeups/R3-Second-Pass-Plan-2026-12-21.md).
+/// of 2 units with 32 decoders asked for started 30 that never took one (RESULTS.md, "#4 second pass").
 extension ParallelStreamSourceTests {
     /// A stream read through the stage in bzip2's scan chunks: the producer's reads are the ones of `chunk` bytes. Its
     /// `gateAt`th such read tells `reached` and waits for `gate`, so a test can act while the producer is between

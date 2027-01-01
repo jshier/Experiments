@@ -34,7 +34,7 @@ Left open by the inspector and "archives together" work (2026-12-19; designs in 
 (`ArchiveExpansion.stage` could serve it now); dragging the map's tiles out; window restoration; listing an encrypted ZIP without its password (a later
 library option).
 
-**Inspector, unconfirmed**: Quick Look's panel and a real drag to the Finder (2026-12-30: tested up to AppKit's edge;
+**Inspector, unconfirmed**: Quick Look's panel and a real drag to the Finder (2026-12-30: tested up to AppKit's edge, and not by 1.6.0's UI tests either;
 `DESIGN.md`, "Quick Look and dragging out"). 120 Hz. Every frame recording ran with the screen locked (60 Hz); confirm on an awake,
 unlocked XDR display (`Tools/frames`, whose `target_ms` should read about 8.1), and HDR's look there too. While
 zooming the base canvas's Draw runs p50 3.14 ms, max 5.99 ms, against the zoom design's 1.5 ms target (under a 120 Hz
@@ -66,6 +66,29 @@ frame's 8.3 ms, but over a third of it: "Continuous zoom" below).
   no footprint without reading them through.
 - With several archives, `expand`'s published names (`X`, `X 2`) follow which finishes first, as in the app; tool rows
   count East Asian ambiguous characters as one column; off a terminal, notes come in the order archives finish.
+
+## 2026-12-31: 1.6.0's app (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 7)
+
+The notarized 1.6.0 (13), `mise run bench --rounds 3`, the expansion alone as the app logs it, archives read from the disk, the fastest of three or more (the README's app tables). `~/Scratch/unwrap-release.noindex/app-1.6.0*.tsv`.
+
+| Archive | 1.5.0, 2026-12-23 | 1.6.0 |
+|---|--:|--:|
+| The SDK tree in 17 formats | 0.15 to 0.26 | 0.153 to 0.242 |
+| `big.7z`, 4.8 GB | 0.74 | 0.749 |
+| One 2 GB file in a 7z, 7-Zip's settings | not measured (the tool: 7.0) | 1.467 |
+| VTK RAR5, solid | not recorded | 0.937 |
+| sg2, RAR5, 7 volumes | 0.75 | 0.713 |
+| `howfar.rar`, 29,210 files | 1.21 | 1.279 |
+| `code4bench.rar` | 2.64 | 2.740 |
+| `S3.rar`, PPMd | not recorded | 0.159 |
+| Xcode 27.3 RC `.xip` (until the app quits) | 10.2 (12.1) | 9.9 (11.3) |
+| Xcode 27.3 RC `.aea` | 9.0 (10.5) | 8.5 (9.9) |
+
+- **Times of two days aren't a comparison.** `howfar.rar` and `sdk.tar.bz2` looked slower in the first three rounds (1.44 and 0.19 s). 1.5.0 and 1.6.0 in turn: `sdk.tar.bz2` level (medians 0.170 and 0.164, six runs each); `howfar.rar` 1.47 and 1.55, each from 1.2 to 2.0 s, and with the tools, 20 rounds read from the disk, 1.50
+  and 1.49. No difference.
+- The tool against 1.5.0 and everyone else: `COMPARISONS.md`, same date.
+- **Tests at the release**: 144 unit tests, 39 on real archives, 15 UI tests (they take the screen, and macOS asks for a password first). The UI tests found what the unit tests hadn't: the search field that Find puts back into the toolbar had no keyboard focus, as it isn't in the window before the next layout.
+- The inspector's toolbar is AppKit's and can be customized (`DESIGN.md`).
 
 ## 2026-12-30: the tools without Foundation, and one argument parser (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 9 to 11 from Spotlight and builds before)
 

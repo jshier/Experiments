@@ -16,7 +16,7 @@ let commonSettings: [SwiftSetting] = [
 // Everything but the tests: every `unsafe` expression marked, with its reason.
 let strictSettings: [SwiftSetting] = commonSettings + [.strictMemorySafety()]
 
-// macOS' ping in Swift (Writeups/Swing-Plan-2026-12-25.md).
+// macOS' ping in Swift.
 let package = Package(
     name: "swing",
     platforms: [.macOS(.v27)],
