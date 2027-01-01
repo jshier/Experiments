@@ -50,7 +50,7 @@ struct WriterCore: ~Copyable {
     /// Holds the path buffer: this core's own, or the extraction's, shared by its writers (each its own part).
     private let pathStorage: RawStorage
     /// The current file's path, NUL-terminated (``pathCapacity`` bytes, in `pathStorage`); while a prepared file is made,
-    /// its copy in the prepared files' arena (`makePrepared`).
+    /// its copy in its block (`makePrepared`).
     var path: UnsafeMutableRawPointer
     private var outputStorage: RawStorage?
     private var tableStorage: RawStorage?
@@ -60,8 +60,10 @@ struct WriterCore: ~Copyable {
     private let stagingCapacity: Int
     private var encodersStorage: ChunkEncoders?
     private var unpacker: ForkUnpacker?
-    /// Small whole files prepared to be made together (``PreparedFiles``): the scheduler's writers only.
-    var prepared: PreparedFiles
+    /// The block this writer puts its prepared files in (``PreparedBlock``), from the first one, and how much of it they take: the
+    /// scheduler's writers only.
+    var block: PreparedBlock?
+    var blockUsed = 0
 
     /// The chunk encoders, made on the first compressed file: a writer of plain files never makes them (one malloc per
     /// writer that got a job, before).
@@ -145,24 +147,16 @@ struct WriterCore: ~Copyable {
     }
 
     /// Scratch whose path buffer is ``pathCapacity`` bytes at `path`, in `storage` (which the core keeps alive).
-    /// Its prepared files (``PreparedFiles``) up to `preparedFiles` files and `preparedBytes` bytes (a writer's
-    /// settings; a lane's core and `FileWriter`'s prepare none).
-    init(
-        _ destination: Destination, stagingCapacity: Int, path: UnsafeMutableRawPointer, in storage: RawStorage,
-        preparedFiles: Int = 1, preparedBytes: Int = 0
-    ) {
+    init(_ destination: Destination, stagingCapacity: Int, path: UnsafeMutableRawPointer, in storage: RawStorage) {
         self.destination = destination
         pathStorage = storage
         // Unsafe: stores the caller's pointer. Safe: `pathCapacity` bytes within `storage` (the caller's contract),
         // which `pathStorage`, set above, keeps allocated as long as the core.
         unsafe self.path = path
         self.stagingCapacity = stagingCapacity
-        prepared = PreparedFiles(
-            largestFile: Self.largestPreparedFile(stagingCapacity: stagingCapacity), fileLimit: preparedFiles, byteLimit: preparedBytes
-        )
     }
 
-    /// The largest file prepared to be made with others: one that always ends in one whole write (gathered, at most, in
+    /// The largest file prepared for a lane to make: one that always ends in one whole write (gathered, at most, in
     /// the staging buffer) of one batch of chunks (never `Form.batches`).
     static func largestPreparedFile(stagingCapacity: Int) -> Int {
         min(stagingCapacity, Decmpfs.batchChunks * Decmpfs.chunkSize)
@@ -237,7 +231,7 @@ struct WriterCore: ~Copyable {
             // Unsafe: the file and the output after 16 bytes to `compress`. Safe: one chunk's `count` bytes of `data`;
             // a chunk and one byte of room at offset 16, well within the output.
             let compressed = unsafe encoders.compress(data, count: count, into: out + Decmpfs.headerSize, policy: policy)
-            if policy.allowsInline, Decmpfs.headerSize + compressed <= Decmpfs.maximumInlineAttribute {
+            if Decmpfs.headerSize + compressed <= policy.largestInlineAttribute(for: count, on: destination.blocks) {
                 let header = Decmpfs.header(type: codec.types.inline, size: count)
                 // Unsafe: copies the header from the span's buffer to the output's start. Safe: the header is 16
                 // bytes (`headerSize`), valid inside `withUnsafeBytes`, so non-`nil`; the output's first 16 are free.
@@ -247,7 +241,7 @@ struct WriterCore: ~Copyable {
             guard policy.allowsFork else { return .plain }
             // Too big for inline: the same chunk after a one-chunk table (8 bytes; zlib's 272).
             let end = tableCount + compressed
-            guard policy.pays(layout.forkCount(end: end), count) else { return .plain }
+            guard policy.pays(layout.forkCount(end: end), count, on: destination.blocks) else { return .plain }
             // Unsafe: moves the chunk from offset 16 to `tableCount`, overlapping. Safe: both ranges are within the
             // output (`compressed` is at most a chunk and one byte, `tableCount` at most 272), and `copyMemory` allows
             // overlap.
@@ -273,7 +267,7 @@ struct WriterCore: ~Copyable {
             // 15 chunks of a chunk and one byte, leaving the chunk and one byte `compress` needs within the output.
             offset += unsafe encoders.compress(data + start, count: min(Decmpfs.chunkSize, count - start), into: out + offset, policy: policy)
         }
-        guard policy.pays(layout.forkCount(end: offset), count) else { return .plain }
+        guard policy.pays(layout.forkCount(end: offset), count, on: destination.blocks) else { return .plain }
         // Unsafe (both): completes the table at the output's start and stores the trailer after the chunks. Safe: the
         // table's `tableCount` bytes, every entry stored above; the trailer's (at most 50) at `offset`, at most 392 bytes
         // and 16 chunks of a chunk and one byte into the output, which has two chunks more.
@@ -461,7 +455,7 @@ struct WriterCore: ~Copyable {
         // The caller's contract: `data` is the whole file (`size` bytes, valid for the call); `reserveTable` has made
         // room for the file's table, every chunk's entry stored.
         let layout = policy.codec.forkLayout
-        if !policy.pays(layout.forkCount(end: end), size) {
+        if !policy.pays(layout.forkCount(end: end), size, on: destination.blocks) {
             // Unsafe: a C string to `fremovexattr`. Safe: a string constant's, valid for the call.
             if unsafe Sys.fremovexattr(descriptor, Decmpfs.resourceFork) != 0 { throw .system("removexattr", path: pathRef, code: errno) }
             // Unsafe: `data` to `writeFully`. Safe: the whole file's `size` bytes, the caller's, read during the call.
@@ -484,7 +478,7 @@ struct WriterCore: ~Copyable {
         // has one such file).
         let layout = policy.codec.forkLayout
         try writeTable(descriptor, end: end, size: size, layout: layout, entries: writesTable)
-        guard policy.pays(layout.forkCount(end: end), size) else { return false }
+        guard policy.pays(layout.forkCount(end: end), size, on: destination.blocks) else { return false }
         try setHeader(descriptor, type: policy.codec.types.fork, size: size)
         return true
     }

@@ -28,6 +28,8 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
+                .product(name: "BytesBenchmarkCores", package: "BytesBenchmarking"),
+                .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "DiskBenchmarks",

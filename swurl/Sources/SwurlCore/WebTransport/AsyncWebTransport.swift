@@ -34,19 +34,43 @@ public final class AsyncWebTransport: Sendable {
         to url: String, _ options: WebTransportClientOptions = WebTransportClientOptions(), until deadline: Deadline = .none
     ) async throws(WebTransportFailure) -> AsyncWebTransport {
         // (Names, addresses, and TLS are asked for by calls that wait: on a thread that's there for that.)
-        let noThread = WebTransportFailure.transfer(.noThread)
+        let noThread = WebTransportFailure.transfer(.noThread), isOnSharedThread = prefersSharedThread
         return try await connectOnThread(cancelled: .cancelled, noThread: noThread) { abort throws(WebTransportFailure) in
-            try AsyncWebTransport(WebTransportClient.connect(to: url, options, by: Client(context: options.context), until: deadline, abort: abort))
+            try AsyncWebTransport(
+                WebTransportClient.connect(to: url, options, by: Client(context: options.context), until: deadline, abort: abort), isOnSharedThread: isOnSharedThread
+            )
         }
     }
 
     /// Takes a session over that was made by calls that wait. Do it before any stream is used: one that was told of or opened there has no ``Stream`` here.
     ///
     /// - Throws: ``WebTransportFailure/transfer(_:)`` if the process has no descriptor or no thread left to wait with.
-    public init(_ client: consuming WebTransportClient) throws(WebTransportFailure) {
+    public convenience init(_ client: consuming WebTransportClient) throws(WebTransportFailure) { try self.init(client, isOnSharedThread: Self.prefersSharedThread) }
+
+    private init(_ client: consuming WebTransportClient, isOnSharedThread: Bool) throws(WebTransportFailure) {
         selectedProtocol = client.selectedProtocol
         core = try Core(client)
-        core.start()
+        core.start(isOnSharedThread: isOnSharedThread)
+    }
+
+    /// Runs tasks on the thread that waits for all sockets, between what it does for them.
+    ///
+    /// ```swift
+    /// try await withTaskExecutorPreference(AsyncWebTransport.executor) {
+    ///     let session = try await AsyncWebTransport.connect(to: url)
+    ///     await withDiscardingTaskGroup { group in … }                  // these too
+    /// }
+    /// ```
+    ///
+    /// For many tasks that do little but send and receive, on sessions that were connected by such a task: no thread is woken for any of them, and none waits for another's lock. With a
+    /// hundred streams at a time that's most of the CPU time. What they do holds up every other session's and WebSocket's news, so anything that computes for more than some
+    /// microseconds belongs elsewhere, and so does a call that blocks: ``WebTransportClient``'s over a shared socket may wait for this very thread, and never end.
+    public static var executor: any TaskExecutor { SocketReadiness.executor }
+
+    /// Whether the calling task runs there.
+    private static var prefersSharedThread: Bool {
+        // Unsafe: the task may only be used in the closure, and what's compared may be gone. Safe: it is, and the shared thread's executor never goes.
+        unsafe withUnsafeCurrentTask { unsafe $0?.unownedTaskExecutor == executor.asUnownedTaskExecutor() }
     }
 
     deinit { core.abandon() }
@@ -607,14 +631,17 @@ private final class Core: @unchecked Sendable {
 
     // MARK: Turns
 
-    func start() {
-        Task { [self] in
+    /// - Parameter isOnSharedThread: Whether the tasks run on the thread that waits for all sockets: then the session's own does too, which would only be in their way on another.
+    func start(isOnSharedThread: Bool) {
+        Task(executorPreference: isOnSharedThread ? SocketReadiness.executor : nil) { [self] in
             var woken: [Sleeper] = []
             while await waitToDrive() {
                 while true {
                     lock.lock()
                     let hasMore = turn(&woken)
                     guard hasMore else { break }
+                    // (Those it has woken have their turn before its next, on a thread that's theirs too.)
+                    if isOnSharedThread { await Task.yield() }
                 }
                 isDriving.store(false, ordering: .relaxed)
                 atomicMemoryFence(ordering: .sequentiallyConsistent)

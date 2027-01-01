@@ -201,3 +201,29 @@ OAEP and PKCS #1 v1.5, on Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1, Swift 6.4.4
 - **LLVM undid the masked choice between the two messages**: it knew the mask to be all ones or 0, and turned `(a & m) | (b & ~m)` in a loop into a `csel` between
   the two addresses and a load of one, which instruction counts can't see and the cache can. The mask goes through a function it can't see into (`@_optimize(none)`), and
   `codegen-gates.tsv` forbids the `csel`.
+
+## Signing: both primes at once in the vector registers (2027-01-01; `RSALanes.swift`)
+
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, others building. `CryptoTiming`, old and new in turn, three runs of each within 0.2% (the new one at 2048 bits 1.3%).
+
+| Operation | Cycles before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| sign, 2048 bits | 1.378 M | **1.290 M** (−6%) | 7.32 M | 7.68 M |
+| sign, 4096 bits | 9.53 M | **8.42 M** (−12%) | 50.55 M | 50.49 M |
+
+The exponentiations modulo p and q have the same steps, so a vector's first lane has p's and its second q's: 40 limbs of 29 bits for primes of 1,024 bits, 60 and 80 of 28 for 1,536 and 2,048.
+
+- **A multiple of the modulus that's −1 modulo four limbs.** With the prime itself each of four columns waits for the multiplication that clears the one before: 14 cycles a column, and the whole was slower than before (1.445 M). With P = kp ≡ −1 the multiple is what stands in the column.
+  It takes four limbs more.
+- **No load across two fresh stores.** A product's limbs are stored two by two and read at every offset by the next one; those loads waited until the stores had left the core, and everything with them (1.66 M cycles). Odd offsets are made from two vectors by `ext`.
+- **The stack is erased deeper**: 80 KB after signing and decrypting, not 48. The tables reach 62 KB, and `SecretScan` found the exponent there.
+- **Four columns a turn**: 5,463 instructions a pair of squares from 7,106, at 897 cycles from 926.
+
+Two squares take 897 cycles (40 limbs), two products 1,033, a table's entry for both 291. The products alone fill the four vector units for about 700 and 850. Not tried: p in the general registers and q in the vectors at once, as X25519's ladder does. By the products' counts
+it could take half of today's cycles; it needs two loops of different shapes written in turns.
+
+Correct: against the exponentiation in the general registers for 384 combinations of moduli, values, and exponents and 400 to 2,000 random ones in each of the three sizes; signatures against Security's. Constant time: `rsa2048-sign`, `rsa4096-sign`, and the decryptions are `same`. `rsa2048-decrypt-pkcs1` failed its gate at 20 operations a run (668 instructions between blocks, 500 allowed; the old build read 228 to 552 with more noise, which widens what's allowed). Two of its secrets have a block made for them inside the count, a cost for each run and not for each operation: over 100 a run the blocks that are padded right don't differ from the others, and the row runs 100 now, with the same tolerance.
+
+**The review** (independent, 2027-01-01): every limb's bounds worked out from the code (the largest column takes 0.875 of its 64 bits); 23,200 private operations on 580 keys of OpenSSL's, with unequal primes and primes next to powers of two, all right, and 6,720 with a flipped bit in the key all refused; nothing left on the stack in any size. It changed one thing:
+the carries were rounded with `srsra`, which isn't among the instructions whose time Arm promises not to depend on the data. The last columns begin with half a limb now and the carries cut off (`ssra`), which is the same number at the same cost (7.65 M instructions for 7.68, 50.50 for 50.49). And `rsa2048-decrypt-pkcs1` failed at 20 operations a run for the load
+on the Mac, before this change as after it; making the padded block costs 4,000 to 5,000 instructions a run, not 13,000. Blocks with right and wrong padding take the same number of instructions (5 of 7.7 M apart).

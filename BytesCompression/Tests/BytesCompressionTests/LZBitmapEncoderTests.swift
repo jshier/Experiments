@@ -119,6 +119,39 @@ struct LZBitmapEncoderTests {
         #expect(try lzbitmapEncode(data, capacity: capacity, encoder: &encoder).get() == expected)
     }
 
+    /// A small input's buckets are emptied one by one after it, and a byte repeated through a group is inserted once: runs, copies, and literals in every mix,
+    /// sizes on both sides of the 8 KB up to which that's done, and calls that fail in between.
+    @Test("One encoder for many inputs of runs and copies: what a fresh one writes")
+    func runsAndReuse() throws {
+        try Self.checkRuns(inputs: 250)
+    }
+
+    static func checkRuns(inputs: Int) throws {
+        var generator = SplitMix64(seed: 77)
+        var encoder = LZBitmapEncoder()
+        for input in 0..<inputs {
+            let size = Int.random(in: input % 8 == 0 ? 60000...66000 : 1...12000, using: &generator)
+            var data: [UInt8] = []
+            data.reserveCapacity(size + 300)
+            while data.count < size {
+                let count = Int.random(in: 1...60, using: &generator)
+                switch Int.random(in: 0..<4, using: &generator) {
+                case 0: data += repeatElement(UInt8.random(in: 0...3, using: &generator), count: count * 4)
+                case 1 where data.count > 64:
+                    let distance = Int.random(in: 1...min(data.count, 5000), using: &generator)
+                    for _ in 0..<count { data.append(data[data.count - distance]) }
+                case 2: for _ in 0..<count { data.append(UInt8.random(in: 0...255, using: &generator)) }
+                default: for index in 0..<count { data.append(UInt8(truncatingIfNeeded: index >> 1)) }
+                }
+            }
+            data.removeLast(data.count - size)
+            // Every fifth without the room it needs, so it fails after filling the table.
+            let capacity = input % 5 == 4 ? 35 + size / 8 : max(1 << 16, LZBitmapEncoder.maximumCompressedSize(forByteCount: size))
+            let result = lzbitmapEncode(data, capacity: capacity, encoder: &encoder)
+            #expect((try? result.get()) == appleLZBitmapEncode(data, capacity: capacity), "input \(input), \(size) bytes, room for \(capacity)")
+        }
+    }
+
     @Test("Appends after bytes already in the output; nothing on failure")
     func appends() {
         let data = Self.content(0, size: 5000)
@@ -174,6 +207,9 @@ struct LZBitmapEncoderTests {
 /// The full capacity sweep, 6 MB through one encoder, and the corpus (if present).
 @Suite(.bulk, .appleReference("Compression")) struct LZBitmapEncoderBulkTests {
     @Test func capacities() { LZBitmapEncoderTests.checkCapacities(sweepStep: 211) }
+
+    @Test("Runs and copies, 4,000 inputs for one encoder")
+    func runsAndReuse() throws { try LZBitmapEncoderTests.checkRuns(inputs: 4000) }
 
     @Test("Several megabytes, reusing the encoder")
     func large() throws {

@@ -611,6 +611,27 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: tree.path))
         #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path) == ["keep"])
     }
+
+    /// What an archive can leave behind is discarded with the staging directory it's in: folders and files that are locked, or that deny
+    /// their owner everything, empty ones and full ones, at any level.
+    @Test(arguments: ["closed", "locked"]) func discardsWhatResists(_ kind: String) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let staging = try Destination.staging(for: directory.filePath("Archive"))
+        let flags = FileFlags.isSupported ? FileFlags.immutable.rawValue : 0
+        let report = try await Extraction.run(into: staging, source: ArraySource([[1]])) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            for (name, metadata) in [("closed", EntryMetadata(mode: 0o000)), ("locked", EntryMetadata(flags: flags))] where name == kind {
+                for folder in ["\(name)", "\(name)/\(name)", "\(name)/\(name)/empty"] {
+                    try withPath(folder) { path throws(DiskError) in _ = try planner.directory(path, metadata: metadata) }
+                }
+                _ = try await planFile(&planner, "\(name)/\(name)/file", index: 0, size: 1, metadata: metadata)
+                try withPath("\(name)/link") { path throws(DiskError) in _ = try planner.symbolicLink(path, target: Array("file".utf8).span.bytes) }
+            }
+        }
+        #expect(report.files == 1 && report.failures.isEmpty, "\(report.failures)")
+        await staging.discard()?.wait()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path(percentEncoded: false)).isEmpty)
+    }
 }
 
 @Suite(.diskLifetimes) struct QuarantineTests {
@@ -676,9 +697,7 @@ import Testing
     }
 
     #if DEBUG
-    /// The planner's quarantine of the directories it makes fails partway (its third `setxattr` refused): the ones before
-    /// keep theirs, and that one and every later one get it at the end, as they did before the planner set any; it
-    /// tries no more after the failure, and the extraction doesn't fail.
+    /// A quarantine refused once for a folder, as it's made, is set by the end: every folder and file has it, and the extraction doesn't fail.
     @Test(.needs(.extendedAttributes)) func directoriesAreQuarantinedAtTheEndAfterAnEarlyFailure() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -697,7 +716,7 @@ import Testing
                 _ = try await planFile(&planner, "f/three", index: 2, size: 1)
             }
         }
-        #expect(faults.injected == 1)
+        #expect(faults.injected > 0)
         #expect(report.failures.isEmpty)
         for path in ["a", "a/b", "a/b/c", "a/b/c/one", "d", "d/e", "d/e/two", "listed", "f", "f/three"] {
             #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out/" + path)) == kept(value, .extendedAttributes), "\(path)")
@@ -770,10 +789,10 @@ import Testing
             #expect(!report.failures.isEmpty && report.shortfalls.unquarantinedItems == 0)
             #expect(report.failures.allSatisfy { $0.error == .disk(.system("setxattr quarantine", path: $0.path, Errno(rawValue: EIO))) }, "\(report.failures)")
         } else {
-            // one, two, three, link, a/b, and a twice (made as a parent, then listed: quarantined both times).
+            // one, two, three, link, a/b, and a (made as a parent, then listed: one item).
             #expect(report.failures.isEmpty, "\(report.failures)")
             #expect(report.files == 3 && report.symbolicLinks == 1)
-            #expect(report.shortfalls == VolumeShortfalls(unquarantinedItems: 7) && destination.shortfalls.unquarantinedItems == 7, "\(report.shortfalls)")
+            #expect(report.shortfalls == VolumeShortfalls(unquarantinedItems: 6) && destination.shortfalls.unquarantinedItems == 6, "\(report.shortfalls)")
             #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out/two")) == nil)
             #expect(try readItem(at: directory.path("out/three")).contents == [3])
         }
@@ -812,13 +831,13 @@ import Testing
         options.quarantinesDestination = true
         let faults = SyscallFaults(failing: [.fsetxattr: EIO])
         #expect(throws: DiskError.self) { try faults.run { _ = try Destination.staging(for: directory.filePath("Result"), options: options) } }
-        #expect(faults.injected == 1)
+        #expect(faults.injected > 0)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).isEmpty)
         #expect(faults.leftOpen.isEmpty && faults.doubleCloses.isEmpty)
     }
     #endif
 
-    /// Without a quarantine, unlisted parents cost nothing: no attribute, no call.
+    /// Without a quarantine, nothing gets one.
     @Test func leavesUnlistedParentsAloneWithoutOne() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

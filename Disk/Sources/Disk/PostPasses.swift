@@ -45,6 +45,7 @@ extension Planner {
     /// The passes after the writers: file copies, hard links, special files, symbolic links, deferred metadata,
     /// refused hard links' copies, directories (each timed as its ``ExtractionPhase``).
     mutating func finish() async throws(DiskError) {
+        unmarkedFolders()
         // Links leaving the destination are refused first: struck before the passes (what such a link replaced is set
         // aside all the same, as for a link whose target failed).
         try refuseLinksLeavingDestination()

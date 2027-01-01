@@ -188,15 +188,20 @@ whole; `combined` gave its two traits, the help dump without an encoder, and its
 | `post-terminator-positional-validation` | no PR yet | A `.postTerminator` array beside another positional array |
 | (a commit on `combined` itself, 22cff63) | no PR yet | The trait `Foundation`, **off unless a package asks for it**: without it the parser has no Foundation. The hidden help dump is written by hand either way |
 | `unwrap`, `performance` (merged in 9eddf02) | no PR yet | `@DirectParsing`, behind the trait `Macros`; each command's arguments made once, an option's definition only if the input names it, what help shows only when it's shown; no time in the square of how often an option repeats; `Benchmarks/` |
+| (a commit on `combined` itself, 2b80ddb) | no PR yet | The traits `DynamicParsing` and `Codable`, **both off unless a package asks for them**: without them the parser neither reflects nor decodes (below). In every build `ArgumentSet` is no `Collection` and its options no `OptionSet`, and parsing a command or ending with an `ExitCode` looks up no conformance |
 
 (`parse-performance` is the first three's older, combined form, not merged: its parsing code is the same as `combined`'s, its
 snake-case code an earlier version, and its tests are among the others'.)
 
 - **What `@DirectParsing` does** (`ArgumentParserMacros`, behind the package's `Macros` trait): the code that finds and sets a type's
-  properties is generated, instead of reflecting an instance and decoding another. A new command or group gets it too; without it one is only
-  slower. It needs a structure with the synthesized `init(from:)`. It makes three members: that the type hands over its properties, one that describes each (with
+  properties is generated, instead of reflecting an instance and decoding another. **Every command and option group has it: without it one
+  doesn't compile** (the compiler's message names the macro and the trait), as no package here asks for `DynamicParsing`. It makes three members: that the type hands over its properties, one that describes each (with
   its names, where the attribute has them as literals), and one that gives each its parsed value. A type of eight properties and more has an option's definition made
-  only once the command line names it. Tests of it need a trait: `swift test --traits MacroTests`, and once more with `Foundation,MacroTests`.
+  only once the command line names it.
+- **`DynamicParsing` and `Codable`** (2027-01-01): what reflects and decodes a type without the macro, and the `Decodable` conformances that decoding needs (so the first turns on the second).
+  Without them a tool imports a quarter fewer symbols, each looked up at every launch: 3 to 4 M instructions of swing's 25 (its `RESULTS.md`). **package-benchmark's own commands don't have the macro**, and a mirror gives it the
+  fork: each `Benchmarks` package of a tool asks for `DynamicParsing` itself (SwiftPM adds up what everybody in the graph asks for), and only there. The fork's examples, tools, and plugins need it too. Its tests, in the fork: `swift test --traits DynamicParsing`, `--traits MacroTests`,
+  `--traits Foundation,MacroTests` (the last two with `--disable-experimental-prebuilts`, as the plugin's tests need swift-syntax itself), and `--package-path Tests/WithoutTraits`, the library as the tools have it.
 - **Without Foundation** (2026-12-26, `unwrap` and `nunzip` since 2026-12-30): none of the tools loads it, nor Core Foundation, which costs a launch as much by itself (12 M instructions of
   a bare program's 24; Unwrap/RESULTS.md). What `unwrap` had it for: names' Unicode forms and other code pages are Disk's `UnicodeForms`, which loads Core Foundation with the first name that isn't ASCII;
   progress rows' numbers `ReadableNumbers`, in English as everything else they say, where they followed the system's language before; `--fetch-wkms-key` the system's `curl` (`KeyDownload`).
@@ -218,7 +223,7 @@ snake-case code an earlier version, and its tests are among the others'.)
   `--scratch-path DIR resolve`, for each other build folder in use (`.build-bulk`, `.build-linux/TAG`). The app: resolve into an empty folder
   (`xcodebuild -resolvePackageDependencies -clonedSourcePackagesDirPath`) with its `Package.resolved` moved away.
 - **To update it**: in the fork, `git switch combined`, `git merge` the changed branch (or `main`, once upstream's is in the
-  fork), keep both sides of `CHANGELOG.md`, `swift test`; then `swift package update swift-argument-parser` here, and the same
+  fork), keep both sides of `CHANGELOG.md`, run its tests (above); then `swift package update swift-argument-parser` here, and the same
   revision in the app's `Package.resolved`; then the suites here and Unwrap's.
 - When upstream ships all of it, go back to `from:` and unset the mirrors.
 - **What it saves** (Unwrap/RESULTS.md, 2026-12-22): 1.7–2.0 M of a launch's 62 M instructions, 5.6 M for a refused command line; with

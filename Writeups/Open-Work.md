@@ -3,22 +3,13 @@
 What hasn't been built or settled, across the projects. Each project's own list stays the record (its `RESULTS.md` or `ARCHITECTURE.md`, named here); this is the index. Checked against the code on 2026-12-31, except items marked *(unchecked)*, which are as they were noted on
 2026-12-20: look at the code before starting one. Gains are as the sources state them. The plans that were carried out are in git's history (deleted on 2026-12-31, and a first set on 2026-12-20).
 
-Lists of their own: what rivals still do faster, `Comparisons-Plan-2026-12-30.md`; stronger compression and more encoders, `Codecs-Plan-2026-11-28.md`; formats nobody here reads, `Archive-Formats-2026-12-22.md`; StuffIt's methods, `../NativeStuffIt/RESULTS.md`; what's left from moving between Macs, `Moving-Macs-2026-12-30.md`.
+Lists of their own: what rivals still do faster, `Performance-Summary-2027-01-01.md`, "What could still be gained", and `Comparisons-Plan-2026-12-30.md`; stronger compression and more encoders, `Codecs-Plan-2026-11-28.md`; formats nobody here reads, `Archive-Formats-2026-12-22.md`; StuffIt's methods, `../NativeStuffIt/RESULTS.md`; what's left from moving between Macs, `Moving-Macs-2026-12-30.md`.
 
 ## Compression (BytesCompression)
 
-- **Brotli stores every small meta-block.** `BrotliEncoder` compares its estimate plus a fixed 300 bytes for the trees with the input's length, so no meta-block of 300 bytes or less is ever compressed: one call at levels 2 to 9, level 1 below windows of 18 bits, and every flushed stream. Mean bytes at level 5 over 40 pieces, with 300 and with 60:
-
-  | Piece | JSON: 300 / 60 / Google | Swift source: 300 / 60 / Google |
-  |---|---|---|
-  | 128 B | 132 / 110 / 99 | 132 / 107 / 95 |
-  | 256 B | 260 / 175 / 165 | 260 / 170 / 158 |
-  | 400 B | 404 / 228 / 216 | 374 / 221 / 202 |
-  | 512 B | 297 / 252 / 241 | 367 / 266 / 245 |
-  | 768 B | 300 / 300 / 288 | 370 / 370 / 340 |
-
-  It needs a better estimate, or the trees' real cost. The staging buffer's bound rests on "compressed only when the estimate is smaller than storing it", so 60 was a probe: prove the bound first, and measure instructions, which the probe didn't.
-- **Brotli decoding of small inputs**: `HuffmanTable` fills (11 to 14%) and `readComplexCodeLengths` (24%); 1.17 times Apple's at 1.6 KB. Crafted streams for codes of 1 to 15 bits, the longest runs, and 256 block types need a Brotli bit writer for tests. *(unchecked)*
+- **Brotli's streams at qualities 1 and 2 store messages of up to about 300 bytes** that would shrink (3 and up compress them since 2027-01-01). `writeMetablock` checks the real size now, so the estimate may be wrong safely; their output would change.
+- **Brotli 7 to 9 on text** takes up to 1.2 times Google's cycles, 9 more than it did (`BytesCompression/RESULTS.md`, 2027-01-01).
+- **Brotli decoding of small inputs**: 1.10 to 1.24 times Apple's at 1.6 KB. Half of it is the header; most of what's left is `HuffmanTable.build` in Bytes, which steps each code from the one before: reversing a counter would let the steps overlap, for every codec.
 - **The streaming rounds of the parallel encoders** (C6): 22% of the calling thread's running time is outside `concurrentPerform`, with the other lanes idle; 4 chunks for each flush of 256 KB, for 24 lanes. Needs a design. *(unchecked)*
 - **LZBITMAP**: 1.37 times Compression's on mozilla in pieces of 64 KB. Where its instructions go there, before another change; the attempt with runs was declined by instructions, cycles not measured (`~/Scratch/codec-improvements.noindex/LZBitmapDecoder-runs-try5.swift`). The encoder's speculative groups weren't tried.
 - **bzip2**: table entries for two symbols. *(unchecked)*
@@ -27,7 +18,7 @@ Lists of their own: what rivals still do faster, `Comparisons-Plan-2026-12-30.md
 ## Cryptography (Bytes)
 
 - A codegen gate for AES-GCM's tails of 65 to 127 bytes (`aggregate`, whose steps are written out because LLVM stopped unrolling them): it needs "no loops" as a requirement of `Tools/loops`.
-- PEM's 3 mallocs; P-384's square saves flags (56 `mrs`/`msr`); RSA past the multipliers' bound (Karatsuba at 4,096 bits, NEON `umull`); PBKDF2 with two chains side by side, and its output blocks in parallel; hashing many messages at once; `async` forms of the ciphers that use several lanes; TLS records decrypted in parallel (a design). *(unchecked)*
+- PEM's 3 mallocs; P-384's square saves flags (56 `mrs`/`msr`); RSA with p in the general and q in the vector registers at once (both in the vector registers since 2027-01-01); PBKDF2 with two chains side by side, and its output blocks in parallel; hashing many messages at once; `async` forms of the ciphers that use several lanes; TLS records decrypted in parallel (a design). *(unchecked)*
 - The portable builds' hashes against BoringSSL's portable C: SHA-1 1.20 times, SHA-256 1.08, SHA-512 1.05. *(unchecked)*
 - NativeAEA's `CertificateChain` on the validator that TLS uses (`CertificateVerifier`).
 - **Never run**: x509-limbo against the certificate validator, ed25519-speccheck's vectors.
@@ -35,6 +26,8 @@ Lists of their own: what rivals still do faster, `Comparisons-Plan-2026-12-30.md
 
 ## Archives
 
+- **Replacing a large file at full speed**: when something is at its name, an `.xz` is decoded in order so that a damaged archive doesn't cost the old file. Written beside it and moved into place it could keep both; Disk has no such move for one entry.
+- **Tests that lose packets**: in one of four full runs of swurl's suite a loopback test fails or used to hang (`reducedLimits`, `cancelledMeanwhile`, `loops(use:)`), in the code of 2026-12-31 as well.
 - **NativeRar**: volumes' names derived once into one buffer (opening 7 volumes takes 168 mallocs, about 50 would do); chunks of 8 MiB, and checking without an output buffer; old comments that are packed and compressed (a TODO in `RarArchive.swift`); BLAKE2sp beside decoding or over two threads (1.29 s where CRC-32 takes 0.025, for 1.7 GB), and its
   review, which was never recorded. `RAR5Decoder`'s spills in rare calls, an output API without copies. *(the last two unchecked)*
 - **Native7z**: LZMA2 blocks decoded straight into chunks, raw LZMA in steps, a vector scan for x86's BCJ, 45 → 32 mallocs for the header (`Native7z/RESULTS.md`). `DuplicateTests` sleeps 60 ms: Disk needs a hook that says an item was planned.

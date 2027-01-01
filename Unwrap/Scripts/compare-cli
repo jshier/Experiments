@@ -123,6 +123,8 @@ summary() {
             my ($single) = grep { $_->{mean} > 0 && $_->{cpu} / $_->{mean} <= 1.15 } @others;
             printf "| %s | %s | %s | %s | %.2fx | %s |\n", $s, $cell->($n), $one ? $cell->($one) : "", join("; ", map { "`$_->{name}` " . $cell->($_) } @others),
                 $others[0]{mean} / $n->{mean}, $one && $single ? sprintf("%.2fx (`%s`)", $single->{mean} / $one->{mean}, $single->{name}) : "";
+            # (Ours with an option, as a rival that leaves something out is to be compared.)
+            for my $r (grep { $_->{name} =~ m{\Anew, } && $_->{name} ne "new, one decoder" } @r) { printf "| … %s | %.3f (%.1f), %s | | | %.2fx | |\n", $r->{name} =~ s{\Anew, }{}r, $r->{mean}, $r->{cpu} / $r->{mean}, $r->{mem}, $others[0]{mean} / $r->{mean} }
             my $by = sub { my ($what, $ours, $theirs) = @_; push @behind, sprintf("| %s | %s | %.4f | `%s` %.4f | %.2f |\n", $s, $what, $ours->{median}, $theirs->{name}, $theirs->{median}, $ours->{median} / $theirs->{median})
                 if $ours->{median} > $theirs->{median} && $ours->{min} > $theirs->{min} };
             my ($quickest) = sort { $a->{median} <=> $b->{median} } @others;
@@ -732,7 +734,8 @@ xcode_aea_row() {
     if [ -s "$key" ]; then
         row 3 0 "$(basename "$1")" "$1" "$(tool aa "exec aa extract -i \"$1\" -d \"@D\" -sign-pub \"$key\"")" \
             "$(tool "xaea (LZ4 too, no dates)" "exec $RIVALS/xaea/bin/xaea extract \"$1\" \"@D\"")" \
-            "$(tool "xaea, LZBITMAP (no dates)" "exec $RIVALS/xaea/bin/xaea extract --compress-algo lzbitmap \"$1\" \"@D\"")"
+            "$(tool "xaea, LZBITMAP (no dates)" "exec $RIVALS/xaea/bin/xaea extract --compress-algo lzbitmap \"$1\" \"@D\"")" \
+            "$(tool "new, no quarantine, as xaea" "exec \"$new\" extract --existing replace --no-quarantine -d \"@D/out\" \"$1\"")"
     else
         row 3 0 "$(basename "$1")" "$1"
     fi

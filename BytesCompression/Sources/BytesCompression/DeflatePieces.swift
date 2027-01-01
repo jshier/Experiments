@@ -31,6 +31,8 @@ public struct DeflatePieceEncoder: ~Copyable {
         precondition(level >= 0, "DEFLATE levels are 0 through 9")
         self.level = min(level, 9)
         compressor = DeflateCompressor(level: self.level)
+        // (Pieces are an image's rows: BytesImage's.)
+        compressor.isPixels = true
     }
 
     /// The most bytes a piece can become.
@@ -46,7 +48,7 @@ public struct DeflatePieceEncoder: ~Copyable {
     /// - Throws: ``BytesError/insufficientCapacity`` if it doesn't fit. `output` has a part of it then.
     public mutating func compress(_ buffer: RawSpan, from start: Int, isLast: Bool, into output: inout OutputRawSpan) throws(BytesError) {
         precondition(start >= 0 && start <= buffer.byteCount, "A piece outside its buffer")
-        // (A new one's tables are clear.)
+        // (A new one has nothing to forget.)
         if isUsed { compressor.reset() }
         isUsed = true
         let end = buffer.byteCount

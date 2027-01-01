@@ -46,6 +46,11 @@ when made and not again.
 - ``ZstdEncoder``
 - ``ZstdDecoder``
 
+### LZ4
+
+- ``LZ4Encoder``
+- ``LZ4Decoder``
+
 ### LZMA and Apple's containers
 
 - ``LZMAProperties``

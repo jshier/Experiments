@@ -23,7 +23,7 @@ package struct LzipDecoder: ~Copyable {
     package static var defaultMaximumDictionarySize: Int { LZMADecoder.defaultMaximumDictionarySize }
 
     /// The header's bytes: `LZIP`, the version, the coded dictionary size.
-    static var headerSize: Int { 6 }
+    package static var headerSize: Int { 6 }
     /// A version 1 trailer's bytes: CRC-32, data size, member size (version 0's has no member size: 12).
     static var trailerSize: Int { 20 }
     /// `LZIP`, as a little-endian load reads it.
@@ -31,12 +31,23 @@ package struct LzipDecoder: ~Copyable {
 
     /// The data's decoder (its window is shared with the other LZMA formats' by `Decompressor`).
     var lzma: LZMADecoder
+    /// ``LZMADecoder/windowRoomLimit``.
+    package var windowRoomLimit: Int {
+        get { lzma.windowRoomLimit }
+        set { lzma.windowRoomLimit = newValue }
+    }
+
+    /// The window's size in bytes, as ``XZDecoder/windowCapacity``.
+    package var windowCapacity: Int { lzma.window.capacity }
+
     private var stage = Stage.header
     /// The member's version: 0 or 1 (its trailer's size).
     private var version: UInt8 = 1
     private var crc = CRC32()
     /// The member's decoded bytes so far.
     private var dataSize: UInt64 = 0
+    /// For one member on its own (``reset(member:)``): what its trailer says it decodes to. `nil` for files.
+    private var statedSize: Int?
     /// The member's bytes consumed so far (header, data, trailer).
     private var memberSize: UInt64 = 0
     private var failure: BytesError?
@@ -66,7 +77,17 @@ package struct LzipDecoder: ~Copyable {
         dataSize = 0
         memberSize = 0
         failure = nil
+        statedSize = nil
         lzma.window.restart()
+    }
+
+    /// Prepares to decode one member of a file on its own, as ``LzipMemberIndex/locate(fileSize:maximumMembers:read:)`` located it, discarding output not yet delivered.
+    ///
+    /// Its window is no larger than what its trailer says it decodes to, and a member that decodes to more fails (``BytesError/mismatch``) once it has: the trailer's own check,
+    /// at the member's end, would come after a window as large as the header's dictionary.
+    package mutating func reset(member: LzipMemberLocation) {
+        reset()
+        statedSize = member.dataSize
     }
 
     /// Whether a member has ended with all its output delivered, and no other has started: the file may end here.
@@ -125,7 +146,7 @@ package struct LzipDecoder: ~Copyable {
                 guard let dictionary = try Self.dictionarySize(header.read(UInt8.self)) else { throw .invalidValue }
                 // lc 3, lp 0, pb 2 (lzip's only properties), the dictionary in range: valid.
                 let properties = try LZMAProperties(dictionarySize: dictionary)
-                try lzma.reset(properties: properties, uncompressedSize: nil)
+                try lzma.reset(properties: properties, uncompressedSize: statedSize, endsWithMarker: statedSize != nil)
                 consumed &+= Self.headerSize
                 memberSize = UInt64(Self.headerSize)
                 dataSize = 0

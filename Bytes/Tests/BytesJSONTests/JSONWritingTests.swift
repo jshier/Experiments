@@ -18,6 +18,7 @@ struct WritingComparison: ~Copyable {
     }
 
     /// The shortest digits that are read as the same number: `description`'s, but for whole numbers.
+    mutating func check(_ value: Float) { check(value, is: Array((value.isFinite ? Int64(exactly: value).map(String.init) ?? value.description : "null").utf8)) }
     mutating func check(_ value: Double) { check(value, is: Array((value.isFinite ? Int64(exactly: value).map(String.init) ?? value.description : "null").utf8)) }
 
     mutating func check(_ value: some FixedWidthInteger & JSONWritable) { check(value, is: Array(String(value).utf8)) }
@@ -74,6 +75,42 @@ struct WritingComparison: ~Copyable {
             for digits in [1, 9, 12, 99] { comparison.check(Double("\(digits)e\(exponent)") ?? 0) }
         }
         #expect(comparison.problems == [])
+    }
+
+    /// Where the distance to the next number changes, where a number of digits ends, and next to both.
+    @Test func `powers of two and ten`() {
+        var comparison = WritingComparison()
+        for exponent in -1074...1023 {
+            let power = Double(sign: .plus, exponent: exponent, significand: 1)
+            for value in [power, power.nextUp, power.nextDown, power * 1.5, -power] { comparison.check(value) }
+        }
+        for exponent in -324...308 {
+            guard let power = Double("1e\(exponent)") else { continue }
+            for value in [power, power.nextUp, power.nextDown, power * 3, -power] { comparison.check(value) }
+        }
+        #expect(comparison.problems == [])
+    }
+
+    @Test func floats() {
+        var comparison = WritingComparison(), random = SplitMix64(seed: 3)
+        for value in [0, -0.0, 1, 0.1, 100, 16_777_216, 1e-4, 1e-5, 9.999e-5, 1e18, 9e18, 0x1p63, 1e19, .greatestFiniteMagnitude, .leastNormalMagnitude, .leastNonzeroMagnitude, .infinity, .nan] as [Float] {
+            for value in [value, -value, value.nextUp, value.nextDown] { comparison.check(value) }
+        }
+        for exponent in -149...127 {
+            let power = Float(sign: .plus, exponent: exponent, significand: 1)
+            for value in [power, power.nextUp, power.nextDown, power * 1.5, -power] { comparison.check(value) }
+        }
+        for _ in 0..<20_000 { comparison.check(Float(bitPattern: UInt32(truncatingIfNeeded: random.next()))) }
+        for _ in 0..<5000 { comparison.check(Float(Int16(truncatingIfNeeded: random.next())) / 1000) }
+        #expect(comparison.problems == [])
+    }
+
+    @Test func `arrays of floats`() {
+        var random = SplitMix64(seed: 4)
+        for count in [0, 1, 2, 3, 100] {
+            let numbers = (0..<count).map { $0 % 7 == 6 ? Float.infinity : Float.random(in: -1..<1, using: &random) }
+            #expect(String(decoding: numbers.json(), as: UTF8.self) == "[" + numbers.map { String(decoding: $0.json(), as: UTF8.self) }.joined(separator: ",") + "]")
+        }
     }
 
     @Test func integers() {

@@ -59,7 +59,6 @@ check-references)
 check-rivals) check_rivals; exit 0 ;;
 -h | --help) sed -n '2,19p' "${0##*/}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
-check_rivals
 
 reference=asm
 if [ "${1:-}" = --reference ]; then
@@ -77,6 +76,7 @@ portable-no-c) traits=() ;;
 esac
 [ "$reference" = noasm ] && traits+=(ReferenceNoAsm)
 case $reference in asm | noasm) ;; *) echo "bench: --reference asm or noasm" >&2; exit 2 ;; esac
+check_rivals
 
 options=()
 if [ "$build" = portable-no-c ]; then options+=(--disable-default-traits); fi

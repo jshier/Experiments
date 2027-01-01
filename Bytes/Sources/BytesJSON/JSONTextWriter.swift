@@ -276,6 +276,7 @@ extension Array: JSONWritable where Element: JSONWritable {
         guard !isEmpty else { return writer.append(UInt8(ascii: "]")) }
         // (Decided when it's compiled. Unsafe: another type for the array. Safe: it's the one it has.)
         if Element.self == Double.self { return unsafe writer.writeElements(unsafeBitCast(self, to: [Double].self)) }
+        if Element.self == Float.self { return unsafe writer.writeElements(unsafeBitCast(self, to: [Float].self)) }
         for element in self {
             element.write(to: &writer)
             writer.append(UInt8(ascii: ","))
@@ -288,7 +289,7 @@ extension Array: JSONWritable where Element: JSONWritable {
 extension JSONTextWriter {
     /// The elements of an array of numbers that has some, and its last bracket: one check for each that there's room, and the place in a register.
     @export(implementation) @inline(always)
-    mutating func writeElements(_ numbers: [Double]) {
+    mutating func writeElements<Number: BitwiseCopyable>(_ numbers: [Number]) {
         // Unsafe, all of this: stores without checks. Safe: there's room for a number and a comma each time, and the last comma is the bracket's place.
         var place = unsafe place
         for index in numbers.indices {
@@ -297,7 +298,9 @@ extension JSONTextWriter {
                 grow(by: 56)
                 unsafe place = self.place
             }
-            unsafe place = JSONDigits.store(numbers[index], at: place)
+            // (Decided when it's compiled: they're `Double`s or `Float`s. Their bits are loaded as an integer, where that's what is needed.)
+            unsafe place = Number.self == Double.self
+                ? storeDouble(unsafeBitCast(numbers[index], to: UInt64.self), at: place) : storeFloat(unsafeBitCast(numbers[index], to: UInt32.self), at: place)
             unsafe place.storeBytes(of: UInt8(ascii: ","), as: UInt8.self)
             unsafe place += 1
         }

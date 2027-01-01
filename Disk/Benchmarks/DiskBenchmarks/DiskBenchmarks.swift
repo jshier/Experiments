@@ -226,6 +226,7 @@ let benchmarks: @Sendable () -> Void = {
     // MARK: Probes: raw calls, before choosing (Darwin's: registered only there)
 
     registerProbes(teardown: teardown)
+    registerOverlap(teardown: teardown)
     BenchmarkLimit.enforce()
 }
 

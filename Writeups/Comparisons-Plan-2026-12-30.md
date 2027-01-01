@@ -142,6 +142,8 @@ Not like for like, so no losses:
 
 **Who does what**, at most three at once: `Bytes` and `BytesCrypto` (I1 alone first, with its clients' thresholds, then I4 and I3); `BytesCompression` against that `Bytes` (I2, I5, I7, I9); `BytesBase64` and `BytesJSON` in a clone, merged after I1 (I6, I8). Final timings afterwards, on an idle machine, every quoted row twice: the won ones too, which `repeat.sh` left out.
 
+**2027-01-01**: I3 (X25519), I4's rest, I6, I8's numbers, I9, I11, ARC3, and WebTransport's 100 streams from tasks are done: `Performance-Summary-2027-01-01.md` has what's left.
+
 ## Not covered
 
 - The app against Archive Utility, which has to be driven by hand. Its numbers in the public README are of Unwrap 1.2 and macOS 27.2.1.

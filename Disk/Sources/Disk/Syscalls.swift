@@ -467,15 +467,21 @@ enum Sys {
         return Darwin.fcopyfile(source, target, nil, copyfile_flags_t(flags))
     }
 
-    /// The destination volume's capabilities (`fgetattrlist` of `ATTR_VOL_CAPABILITIES`): the formats' bits and the
-    /// interfaces' bits, or `nil` if the call fails.
-    static func volumeCapabilities(_ descriptor: Int32) -> (format: UInt32, interfaces: UInt32)? {
+    /// What a volume can hold (`ATTR_VOL_CAPABILITIES`): the formats' bits and the interfaces' bits; and how it gives space to files.
+    struct VolumeCapabilities {
+        var format: UInt32
+        var interfaces: UInt32
+        var blocks: VolumeBlocks
+    }
+
+    /// The destination volume's capabilities (one `fgetattrlist`), or `nil` if the call fails.
+    static func volumeCapabilities(_ descriptor: Int32) -> VolumeCapabilities? {
         if enterSyscall(.other) { return nil }
         return readVolumeCapabilities(descriptor)
     }
 
     /// ``volumeCapabilities(_:)``'s call, uncounted and never failed on purpose: for ``VolumeTraits``, which tests use.
-    static func readVolumeCapabilities(_ descriptor: Int32) -> (format: UInt32, interfaces: UInt32)? {
+    static func readVolumeCapabilities(_ descriptor: Int32) -> VolumeCapabilities? {
         // Unsafe: the list and the reply, to `fgetattrlist`. Safe: `askVolumeCapabilities`'s locals, valid for the
         // call, which writes at most `size` bytes.
         unsafe askVolumeCapabilities { unsafe Darwin.fgetattrlist(descriptor, $0, $1, $2, 0) }
@@ -483,7 +489,7 @@ enum Sys {
 
     /// `readVolumeCapabilities(_:)` for the volume holding `path` (followed if a symbolic link), with `getattrlist`:
     /// no descriptor, so no read permission needed.
-    static func readVolumeCapabilities(atPath path: UnsafePointer<CChar>) -> (format: UInt32, interfaces: UInt32)? {
+    static func readVolumeCapabilities(atPath path: UnsafePointer<CChar>) -> VolumeCapabilities? {
         // Unsafe: the caller's C string, the list, and the reply, to `getattrlist`. Safe: valid for the call, which
         // writes at most `size` bytes.
         unsafe askVolumeCapabilities { unsafe Darwin.getattrlist(path, $0, $1, $2, 0) }
@@ -492,24 +498,31 @@ enum Sys {
     /// Asks `call` (an `attrlist` call given the list, the reply's buffer, and its size) for the volume's capabilities.
     private static func askVolumeCapabilities(
         _ call: (UnsafeMutableRawPointer, UnsafeMutableRawPointer, Int) -> Int32
-    ) -> (format: UInt32, interfaces: UInt32)? {
+    ) -> VolumeCapabilities? {
         struct Reply {
+            // In the attributes' bits' order, as the call packs them.
             var length: UInt32 = 0
+            var signature: UInt32 = 0
+            var smallestAllocation: Int64 = 0
             var capabilities = vol_capabilities_attr_t()
         }
         var list = attrlist()
         list.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
-        list.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_CAPABILITIES)
+        list.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_SIGNATURE) | attrgroup_t(ATTR_VOL_MINALLOCATION) | attrgroup_t(ATTR_VOL_CAPABILITIES)
         var reply = Reply()
         // Unsafe: pointers to the two locals, valid inside the closures, where `call` is made; the size passed is the
-        // reply's, and the call writes at most that (the length and the one attribute asked for).
+        // reply's, and the call writes at most that (the length and the attributes asked for).
         let result = withUnsafeMutableBytes(of: &list) { list in
             withUnsafeMutableBytes(of: &reply) { unsafe call(list.baseAddress!, $0.baseAddress!, $0.count) }
         }
         guard result == 0 else { return nil }
         let format = reply.capabilities.capabilities.0 & reply.capabilities.valid.0
         let interfaces = reply.capabilities.capabilities.1 & reply.capabilities.valid.1
-        return (format, interfaces)
+        // HFS+ (and its case-sensitive form) keeps attributes in a tree of their own.
+        let isHFS = reply.signature == 0x482B || reply.signature == 0x4858
+        return VolumeCapabilities(
+            format: format, interfaces: interfaces, blocks: VolumeBlocks(blockSize: Int(clamping: reply.smallestAllocation), attributesTakeBlocks: !isHFS)
+        )
     }
 
     /// `fcntl(F_DUPFD_CLOEXEC)`: a second descriptor for the same open file.

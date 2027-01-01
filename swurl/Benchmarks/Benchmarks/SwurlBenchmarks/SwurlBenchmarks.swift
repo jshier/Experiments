@@ -84,6 +84,22 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // By tasks, on the client's own thread, with the options of who gives none: what those and a response are made of, and nothing to wake anybody. (Of the six system calls two are the
+    // server's: the client waits, receives, looks whether the connection is still good, and sends.)
+    let tasks = Lazy<AsyncClient>(), small = Lazy<HTTPURL>()
+    Benchmark("Allocations:GET_small_tasks", configuration: .init(
+        metrics: [.mallocCountTotal, .syscalls], warmupIterations: 1, scalingFactor: .kilo, maxDuration: .seconds(1), maxIterations: 20,
+        // (Some few are the loop's own, now and then.)
+        thresholds: [.mallocCountTotal: .init(relative: [.p90: 1]), .syscalls: .init(relative: [.p90: 1])]
+    )) { benchmark in
+        await withTaskExecutorPreference(tasks.value.executor) { for _ in benchmark.scaledIterations { await blackHole(try? tasks.value.response(to: small.value)) } }
+    } setup: {
+        tasks.make { AsyncClient() }
+        small.make { try! HTTPURL(parsing: Array(Fixtures.url("/small").utf8).span.bytes) }
+        let response = try? await tasks.value.response(to: small.value)
+        precondition(response?.body.count == 13)
+    }
+
     BenchmarkLimit.enforce()
 }
 

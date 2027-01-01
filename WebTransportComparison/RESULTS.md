@@ -2,6 +2,23 @@
 
 `./compare`; what's measured, by whom, and what the system does to it: `README.md`. CPU, instructions, and cycles are the client's, for one unit of work: a session, a trip, a stream, a KB, a datagram.
 
+## 2027-01-01: tasks on the thread that waits for the sockets (the same machine, load 14)
+
+Five rounds in turn against Rust's server, `compare`'s counts; the medians. `--runtime one-thread` is `AsyncWebTransport` under `withTaskExecutorPreference(AsyncWebTransport.executor)`; `compare` runs it too.
+
+| | | ours (async), before | ours (async) | ours (async, one thread) | web-transport-quinn (current) | wtransport (current) |
+|---|---|--:|--:|--:|--:|--:|
+| 1 KB echoed, 100 streams at a time | streams/s | 38,525 | 40,665 | **51,843** | 47,155 | 48,555 |
+| | CPU, µs | 47.2 | 45.7 | **13.5** | 17.7 | 17.7 |
+| | instructions, cycles | 150 K, 162 K | 146 K, 153 K | **84 K**, **45 K** | 117 K, 61 K | 120 K, 61 K |
+| Download on 100 streams | CPU, µs a KB | 7.6 | 7.8 | **2.1** | 4.3 | 4.0 |
+| | instructions, cycles | 33 K, 25 K | 33 K, 26 K | **20 K**, **6.9 K** | 30 K, 15 K | 31 K, 14 K |
+| Upload on 100 streams (3 rounds, before the time budget) | CPU, µs a KB | 3.9 | 3.9 | **3.8** | 6.0 | 5.4 |
+| A datagram there and back (3 rounds, before the time budget) | CPU, µs | 15.2 | 15.0 | **11.0** | 17.2 | 19.9 |
+
+- **The losses of 2026-12-31 are gone**: 2.5 to 2.8 times Rust's CPU with a hundred streams from tasks is 0.76 now, 2 times on downloads 0.5. The bytes were never the cost: threads that wait for one lock were (1.9 instructions a cycle on one thread, 0.9 on many).
+- On tasks' usual threads ours costs 46 µs, Rust's own clients 267 with tokio's several threads.
+
 ## 2026-12-31: everyone on the M3 Ultra, with the new send buffer (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 9)
 
 One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. The first run on this Mac.

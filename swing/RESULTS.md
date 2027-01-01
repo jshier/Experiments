@@ -2,6 +2,34 @@
 
 `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2027-01-01: launching (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5)
+
+A launch is mostly dyld looking up the symbols a program imports (`../LESSONS.md`, "What a launch costs, symbol by symbol"). `mise run build` is `Tools/build-cli` now, which links with optimization across the whole program, and the argument parser neither reflects nor decodes unless a package asks for it (`DynamicParsing` and `Codable`, `../NativeArchives/ARCHITECTURE.md`). 61 starts in turns by `posix_spawn`, without a shell; the least, and in brackets the median. Both programs stripped and signed with the hardened runtime.
+
+| | 1.0.0 | now | |
+|---|--:|--:|--:|
+| `-c 1 127.0.0.1`: M instructions | 27.2 | **20.0** | −27% |
+| … ms | 2.64 (2.87) | **1.92** (2.10) | −27% |
+| `--version`: M instructions | 25.5 | **18.4** | −28% |
+| … ms | 2.43 (2.59) | **1.68** (1.80) | −31% |
+| Symbols looked up | 880 | **455** | |
+| Size, MB | 1.15 | **0.73** | |
+
+What each step gave, measured earlier that day at a higher load, `--version`:
+
+| | M instructions | Symbols |
+|---|--:|--:|
+| Before | 25.5 | 877 |
+| No copy of Swift 5.6's concurrency fixes | 25.2 | 868 |
+| The parser without `Decodable` and reflection | 22.3 | 630 |
+| The parser without an `OptionSet` and a `Collection` of its own | 21.4 | 541 |
+| Link-time optimization with conditional records | 20.1 | 437 |
+| No conformance looked up | 18.8 | 437 |
+| Five overlays not loaded | 18.3 | 437 |
+
+The 18 symbols more are `SocketReadiness.executor`'s (BytesSockets), which came after. 225 command lines give the same output and exit codes as 1.0.0. Left: 3 M for libSystem's symbols, 4 for the Swift ones that the code uses. `/sbin/ping` takes 8.8 M and 1.4 ms: its
+symbols were looked up when macOS was built.
+
 ## 2026-12-31: against `/sbin/ping` on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2 to 3)
 
 `Tools/compare-runs`, interleaved, the fewest of 15 rounds (one packet) and of 7 (1,001), two passes; what the kernel does for the process is included.

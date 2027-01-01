@@ -506,6 +506,128 @@ BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_crypto_tbl(bytes_crypto_u8x16 table
 /// `addv`: the sum of the eight lanes.
 BYTES_CRYPTO_INLINE uint16_t bytes_addv_16(bytes_crypto_s16x8 a) { return (uint16_t)vaddvq_s16((int16x8_t)a); }
 
+// MARK: Curve25519 and RSA in lanes
+
+// Products of 32-bit lanes into 64-bit ones, which Swift's SIMD types don't name, and rearrangements that LLVM would otherwise take apart into moves of
+// single lanes. Each is one instruction. ("Low" and "high" are a vector's halves.)
+
+/// Two signed 64-bit words, imported into Swift as `SIMD2<Int64>`.
+typedef int64_t bytes_crypto_s64x2 __attribute__((ext_vector_type(2)));
+/// Two signed 32-bit words, imported into Swift as `SIMD2<Int32>`.
+typedef int32_t bytes_crypto_s32x2 __attribute__((ext_vector_type(2)));
+
+/// `smull`, `smull2`: the products of the low lanes, and of the high ones.
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smull_s32(bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmull_s32(vget_low_s32((int32x4_t)a), vget_low_s32((int32x4_t)b));
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smull2_s32(bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmull_high_s32((int32x4_t)a, (int32x4_t)b);
+}
+
+/// `smlal`, `smlal2`: those products added to `sum`.
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smlal_s32(bytes_crypto_s64x2 sum, bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmlal_s32((int64x2_t)sum, vget_low_s32((int32x4_t)a), vget_low_s32((int32x4_t)b));
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smlal2_s32(bytes_crypto_s64x2 sum, bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmlal_high_s32((int64x2_t)sum, (int32x4_t)a, (int32x4_t)b);
+}
+
+/// `smull`, `smlal` by one lane of `b` (1, 2), and `smull2`, `smlal2` by lane 3.
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smull_s32_by1(bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmull_laneq_s32(vget_low_s32((int32x4_t)a), (int32x4_t)b, 1);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smlal_s32_by1(bytes_crypto_s64x2 sum, bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmlal_laneq_s32((int64x2_t)sum, vget_low_s32((int32x4_t)a), (int32x4_t)b, 1);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smlal_s32_by2(bytes_crypto_s64x2 sum, bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmlal_laneq_s32((int64x2_t)sum, vget_low_s32((int32x4_t)a), (int32x4_t)b, 2);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smull2_s32_by3(bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmull_high_laneq_s32((int32x4_t)a, (int32x4_t)b, 3);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smlal2_s32_by3(bytes_crypto_s64x2 sum, bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vmlal_high_laneq_s32((int64x2_t)sum, (int32x4_t)a, (int32x4_t)b, 3);
+}
+
+/// `smlal` of two vectors of two lanes.
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_smlal_s32_halves(bytes_crypto_s64x2 sum, bytes_crypto_s32x2 a, bytes_crypto_s32x2 b) {
+    return (bytes_crypto_s64x2)vmlal_s32((int64x2_t)sum, (int32x2_t)a, (int32x2_t)b);
+}
+
+/// `shrn` by 25: bits 25 to 56 of each lane.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x2 bytes_shrn_25(bytes_crypto_s64x2 a) { return (bytes_crypto_s32x2)vshrn_n_s64((int64x2_t)a, 25); }
+
+/// `sshll2` by 26: the high lanes, 2²⁶ times.
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_sshll2_26(bytes_crypto_s32x4 a) { return (bytes_crypto_s64x2)vshll_high_n_s32((int32x4_t)a, 26); }
+
+/// `saddw`: the low lanes of `b` added to `a`.
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_saddw_s32(bytes_crypto_s64x2 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s64x2)vaddw_s32((int64x2_t)a, vget_low_s32((int32x4_t)b));
+}
+
+/// `sshl`: each lane shifted left by its own count, or right if that's negative.
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_sshl_s64(bytes_crypto_s64x2 a, bytes_crypto_s64x2 counts) {
+    return (bytes_crypto_s64x2)vshlq_s64((int64x2_t)a, (int64x2_t)counts);
+}
+
+/// `addp`: a[0] + a[1], b[0] + b[1].
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_addp_s64(bytes_crypto_s64x2 a, bytes_crypto_s64x2 b) {
+    return (bytes_crypto_s64x2)vpaddq_s64((int64x2_t)a, (int64x2_t)b);
+}
+
+/// `mla`: sum + a·b, each lane.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_mla_s32(bytes_crypto_s32x4 sum, bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) {
+    return (bytes_crypto_s32x4)vmlaq_s32((int32x4_t)sum, (int32x4_t)a, (int32x4_t)b);
+}
+
+/// `uzp1` of words: the low 32 bits of a[0], a[1], b[0], b[1].
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_uzp1_s64_words(bytes_crypto_s64x2 a, bytes_crypto_s64x2 b) {
+    return (bytes_crypto_s32x4)vuzp1q_s32((int32x4_t)(int64x2_t)a, (int32x4_t)(int64x2_t)b);
+}
+
+/// `trn1`, `trn2`: a[0], b[0], a[2], b[2], and a[1], b[1], a[3], b[3].
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_trn1_s32(bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) { return (bytes_crypto_s32x4)vtrn1q_s32((int32x4_t)a, (int32x4_t)b); }
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_trn2_s32(bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) { return (bytes_crypto_s32x4)vtrn2q_s32((int32x4_t)a, (int32x4_t)b); }
+
+/// `rev64`: neighbouring words changed places.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_rev64_s32(bytes_crypto_s32x4 a) { return (bytes_crypto_s32x4)vrev64q_s32((int32x4_t)a); }
+
+/// `ext`: a's halves changed places; and a[1], b[0].
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_ext_halves(bytes_crypto_s32x4 a) { return (bytes_crypto_s32x4)vextq_s32((int32x4_t)a, (int32x4_t)a, 2); }
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_ext_s64(bytes_crypto_s64x2 a, bytes_crypto_s64x2 b) { return (bytes_crypto_s64x2)vextq_s64((int64x2_t)a, (int64x2_t)b, 1); }
+
+/// `cmeq`: all ones in the lanes where a and b are equal, else 0.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_cmeq_s32(bytes_crypto_s32x4 a, bytes_crypto_s32x4 b) { return (bytes_crypto_s32x4)vceqq_s32((int32x4_t)a, (int32x4_t)b); }
+
+/// The same 16 bytes (no instruction).
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_s64_as_words(bytes_crypto_s64x2 a) { return (bytes_crypto_s32x4)a; }
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_words_as_s64(bytes_crypto_s32x4 a) { return (bytes_crypto_s64x2)a; }
+
+/// `bytes_in_register` for signed words, and double words: nothing is known about the value's parts afterwards.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_in_register_s32(bytes_crypto_s32x4 a) {
+    __asm__("" : "+w"(a));
+    return a;
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s64x2 bytes_in_register_s64(bytes_crypto_s64x2 a) {
+    __asm__("" : "+w"(a));
+    return a;
+}
+
+/// `bytes_in_order8` for vectors and words together, so that LLVM's scheduler leaves work in both kinds of registers interleaved as it's written.
+BYTES_CRYPTO_INLINE void bytes_in_order_4_and_4(
+    bytes_crypto_s32x4 *a, bytes_crypto_s32x4 *b, bytes_crypto_s32x4 *c, bytes_crypto_s32x4 *d, uint64_t *w, uint64_t *x, uint64_t *y, uint64_t *z
+) {
+    __asm__("" : "+w"(*a), "+w"(*b), "+w"(*c), "+w"(*d), "+r"(*w), "+r"(*x), "+r"(*y), "+r"(*z));
+}
+BYTES_CRYPTO_INLINE void bytes_in_order_8_and_8(
+    bytes_crypto_s32x4 *a, bytes_crypto_s32x4 *b, bytes_crypto_s32x4 *c, bytes_crypto_s32x4 *d,
+    bytes_crypto_s32x4 *e, bytes_crypto_s32x4 *f, bytes_crypto_s32x4 *g, bytes_crypto_s32x4 *h,
+    uint64_t *i, uint64_t *j, uint64_t *k, uint64_t *l, uint64_t *m, uint64_t *n, uint64_t *o, uint64_t *p
+) {
+    __asm__("" : "+w"(*a), "+w"(*b), "+w"(*c), "+w"(*d), "+w"(*e), "+w"(*f), "+w"(*g), "+w"(*h),
+                 "+r"(*i), "+r"(*j), "+r"(*k), "+r"(*l), "+r"(*m), "+r"(*n), "+r"(*o), "+r"(*p));
+}
+
 // MARK: Data-independent timing
 
 // PSTATE.DIT (ARMv8.4's FEAT_DIT): while set, the instructions Arm's DIT list names (and, per Apple, others on its

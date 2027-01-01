@@ -12,6 +12,8 @@ let package = Package(
         // `BenchmarkLimit`: five seconds a benchmark, setup included.
         .package(path: "../../BytesBenchmarking"),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
+        // package-benchmark's commands don't have `@DirectParsing`: the fork parses such types only with this trait (NativeArchives/ARCHITECTURE.md, "The argument-parser branch").
+        .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: ["DynamicParsing"]),
     ],
     targets: [
         .executableTarget(
@@ -21,6 +23,7 @@ let package = Package(
                 .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "Benchmarks/SwerfBenchmarks",
             swiftSettings: [.swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],

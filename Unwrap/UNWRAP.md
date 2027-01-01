@@ -404,12 +404,11 @@ drain it, skipping the work, so every reference is released. After the tasks end
 are 0 after successful, failed, and cancelled operations.
 <!-- src: NativeAEA/ARCHITECTURE.md §11 ("The first error wins", "Cancellation has two handlers, one per layer", "After the tasks end, everything is released"; tests check `buffersInUse` is 0) -->
 
-### 2.6 The command: one library, two executables
+### 2.6 The command: a library, and one executable
 
 `unwrap`'s whole command is a library, `UnwrapCommand`: a `swift-argument-parser` `AsyncParsableCommand` named `Unwrap`
 with seven subcommands (`expand`, the default, then `extract`, `list`, `cat`, `test`, `info`, `decrypt`), each taking
-selectors after `--` for the entries to act on. Two executables call it: NativeArchives' own `unwrap` target for
-SwiftPM, and the app's `UnwrapTool` target. Each is:
+selectors after `--` for the entries to act on. The executable, NativeArchives' `unwrap` target, is only:
 
 ```swift
 import UnwrapCommand
@@ -433,6 +432,14 @@ The tool is embedded in the app at `Contents/Helpers/unwrap`, not `Contents/MacO
 `Unwrap` and a tool named `unwrap` would be the same file on APFS's default case-insensitive volume. The same collision
 broke builds when the app target and the tool target differed only in case: both produced an intermediates folder named
 `unwrap.build`. The Xcode target is therefore `UnwrapTool`, with `PRODUCT_NAME = unwrap`.
+
+That target compiles nothing. Its one step is a script that has SwiftPM build the package's `unwrap`, with optimization
+across the whole program when it's linked, and then signs it. Xcode can't link a package that way: it joins each module's
+code into one file first and marks all of it as used, and a program looks up every symbol it imports each time it starts.
+The step runs again when something in the packages it's made of changed, beside the app's own compiling. Linking that way
+takes a minute, so a Debug app, the one that's built all day, has a debug build of the tool; every Release app, tested or
+distributed, has the same program.
+<!-- src: Unwrap/Scripts/build-tool; Tools/build-cli; LESSONS.md "What a launch costs, symbol by symbol (2027-01-01)" -->
 <!-- src: LESSONS.md "Embedding a command-line tool in the app (2026-12-11)" (targets whose names differ only in case share a folder; `Contents/MacOS/unwrap` and `Contents/MacOS/Unwrap` collide) -->
 
 ### 2.7 The app: features, clients, and windows

@@ -147,7 +147,8 @@ extension Base64 {
     /// let bytes = output.prefix(writer.byteCount)
     /// ```
     ///
-    /// Text with no whitespace (found 16 bytes at a time) is decoded where it is. Otherwise its characters are
+    /// Text with no whitespace (found 16 bytes at a time) is decoded where it is, and so are lines of the same length
+    /// of whole groups, 16 to 256 characters, but for the last. Otherwise the characters are
     /// gathered a run at a time (a line, usually) into 1,024 characters on the stack, and each full buffer is
     /// decoded as whole groups once more characters follow it; the last, with `padding`.
     /// ``maximumDecodedByteCount(of:)`` of the text's length, whitespace included, is room enough.
@@ -283,10 +284,8 @@ extension Base64 {
         byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09
     }
 
-    /// ``decode(ignoringWhitespaceIn:into:alphabet:padding:)`` for text with whitespace: runs of characters
-    /// gathered 64 bytes at a time into 1,024 on the stack (a multiple of 4, so every buffer but the last is whole groups), each full
-    /// buffer decoded without padding once more characters follow it (so an `=` in it is misplaced), and the last
-    /// with `padding`. Compiled once, here: text in lines is a cold path (keys, certificates).
+    /// ``decode(ignoringWhitespaceIn:into:alphabet:padding:)`` for text with whitespace: lines as long as the first decoded where they are, and what's left gathered first.
+    /// Compiled once, here.
     ///
     /// - Parameters:
     ///   - text: The Base64 text, with some whitespace.
@@ -300,7 +299,8 @@ extension Base64 {
     ) throws(LocatedBytesError) {
         let writerStart = writer.position
         do throws(LocatedBytesError) {
-            try _decodeSkippingWhitespace(text, inLines: true, into: &writer, alphabet: alphabet, padding: padding)
+            let offset = try _decodeLines(text, into: &writer, alphabet: alphabet)
+            try _decodeSkippingWhitespace(text.extracting(droppingFirst: offset), inLines: true, into: &writer, alphabet: alphabet, padding: padding)
         } catch {
             // Perhaps only a line that isn't as long as the first: again, looking at every character, for the bytes or the error there really is.
             writer.rewind(to: writerStart)
@@ -311,6 +311,92 @@ extension Base64 {
                 throw error
             }
         }
+    }
+
+    /// Decodes the lines at the start of `text` that are as long as the first and end as it does, without looking for their ends, if that's a length of whole groups. Not
+    /// the last line with characters, which may have padding.
+    ///
+    /// (Looking for the next whitespace from where the last one ended is a chain of 25 cycles, twice for a line of 76. Gathering lines into a buffer of whole blocks
+    /// takes 10 cycles a line, and the 16 characters a step here none: they cost what 16 of a block's 64 do.)
+    ///
+    /// - Returns: How much of `text` that was; 0 if its lines aren't of this kind.
+    /// - Throws: `LocatedBytesError` if a character isn't in the alphabet, which whitespace isn't either. Where isn't said.
+    @inline(never)
+    private static func _decodeLines(_ text: RawSpan, into writer: inout AlignedBytesWriter, alphabet: Alphabet) throws(LocatedBytesError) -> Int {
+        guard ByteLanes.isLookupVectorized, let window = alphabet.decodingWindow, let length = text.firstByteOffset(where: { _whitespace($0) }), length >= 16, length <= 256, length & 3 == 0, length &+ 2 <= text.byteCount else { return 0 }
+        var end = text.byteCount
+        while _isWhitespace(text.byte(at: end &- 1)) { end &-= 1 } // (Not below `length`.)
+        let breakMask: UInt16 = _isWhitespace(text.byte(at: length &+ 1)) ? 0xFFFF : 0x00FF
+        let lineBreak = UInt16(littleEndian: text.load(fromByteOffset: length, as: UInt16.self)) & breakMask
+        let lineStride = length &+ (breakMask == 0xFFFF ? 2 : 1), lineByteCount = length / 4 &* 3, start = writer.position
+        // Lines after which there are more characters, as far as there's room for what they decode to.
+        let lineCount = min((end &- 1) / lineStride, writer.remainingByteCount / lineByteCount)
+        guard lineCount > 0 else { return 0 }
+        var decoded = 0, invalid = SIMD16<UInt8>()
+        do throws(BytesError) {
+            try writer.write(UInt8.self, count: lineCount &* lineByteCount, filling: { bytes in
+                let byteCount = bytes.count
+                precondition(byteCount == lineCount &* lineByteCount && lineCount &* lineStride < text.byteCount && length >= 16)
+                var output = bytes.mutableBytes
+                var offset = 0, place = 0
+                while decoded < lineCount {
+                    // Unsafe, the loads and stores: they aren't checked. Safe: this line and the byte after its line break are within `text` (`lineCount` lines are and one byte more), and what
+                    // it decodes to within the output. Each load is of 16 characters in the line, each store of the 12 bytes they decode to, or of 16 where those are within the output.
+                    guard unsafe UInt16(littleEndian: text.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ length, as: UInt16.self)) & breakMask == lineBreak else { break }
+                    let lineEnd = offset &+ length, lineBytesEnd = place &+ lineByteCount
+                    while lineEnd &- offset > 16 {
+                        let (bytes, bad) = decodeGroups(unsafe text.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self), table: window)
+                        // (16 bytes, of which 4 are zeros, where they're within the output: the next ones are written after them.)
+                        if place &+ 16 <= byteCount {
+                            unsafe output.storeBytes(of: bytes, toUncheckedByteOffset: place, as: SIMD16<UInt8>.self)
+                        } else {
+                            unsafe _store12(bytes, into: &output, at: place)
+                        }
+                        invalid |= bad
+                        offset &+= 16
+                        place &+= 12
+                    }
+                    // The line's last 16 characters, some of them again.
+                    let (bytes, bad) = decodeGroups(unsafe text.unsafeLoadUnaligned(fromUncheckedByteOffset: lineEnd &- 16, as: SIMD16<UInt8>.self), table: window)
+                    if lineBytesEnd &+ 4 <= byteCount {
+                        unsafe output.storeBytes(of: bytes, toUncheckedByteOffset: lineBytesEnd &- 12, as: SIMD16<UInt8>.self)
+                    } else {
+                        unsafe _store12(bytes, into: &output, at: lineBytesEnd &- 12)
+                    }
+                    invalid |= bad
+                    decoded &+= 1
+                    offset = decoded &* lineStride
+                    place = lineBytesEnd
+                }
+            })
+            writer.rewind(to: start)
+            try writer.skip(byteCount: decoded &* lineByteCount)
+        } catch {
+            throw LocatedBytesError(error, byteOffset: 0)
+        }
+        guard !ByteLanes(invalid).nonASCII.any else { throw LocatedBytesError(.invalidValue, byteOffset: 0) }
+        return decoded &* lineStride
+    }
+
+    /// Stores the first 12 bytes of a vector.
+    ///
+    /// - Precondition: Not checked: `offset` is at least 0 and 12 bytes before the end or more.
+    @unsafe @inline(__always)
+    private static func _store12(_ bytes: SIMD16<UInt8>, into output: inout MutableRawSpan, at offset: Int) {
+        let words = bitCast(bytes, to: SIMD4<UInt32>.self)
+        unsafe output.storeBytes(of: words.lowHalf, toUncheckedByteOffset: offset, as: SIMD2<UInt32>.self)
+        unsafe output.storeBytes(of: words[2], toUncheckedByteOffset: offset &+ 8, as: UInt32.self)
+    }
+
+    /// The 12 bytes of 16 characters, and their values (high bits set: a character not in the alphabet).
+    @inline(__always)
+    static func decodeGroups(_ characters: SIMD16<UInt8>, table: Alphabet.DecodingWindow) -> (SIMD16<UInt8>, SIMD16<UInt8>) {
+        let values = values(of: characters, table)
+        // Two values' 12 bits at the top of 16, two of those at the top of 32 (`sri`), and then the three highest bytes of each, the highest first.
+        let pairs = bitCast(values, to: SIMD8<UInt16>.self), twelve = bitCast(pairs &<< SIMD8(repeating: 10) | pairs &>> SIMD8(repeating: 4), to: SIMD4<UInt32>.self)
+        let groups = twelve &<< SIMD4(repeating: 16) & SIMD4(repeating: 0xFFF0_0000) | twelve &>> SIMD4(repeating: 12)
+        let order: Byte16 = 0x03_02_01_07_06_05_0B_0A_09_0F_0E_0D_FF_FF_FF_FF
+        return (ByteLanes(order.vector).lookup(in: bitCast(groups, to: SIMD16<UInt8>.self)), values)
     }
 
     /// ``_decodeSkippingWhitespace(_:into:alphabet:padding:)``'s work, without rewinding.

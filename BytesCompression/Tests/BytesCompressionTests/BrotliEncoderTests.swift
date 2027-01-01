@@ -123,7 +123,7 @@ func brotliEncodeStreaming(
     /// every distance is a wrapping difference, so it decodes, and compresses as a fresh encoder's does (within 1%:
     /// empty slots read as near positions for a window's worth after the wrap, and are compared like any candidate).
     /// Quality 1's one call runs on the engine (`allowsFragments` off): the fragment encoder keeps no positions.
-    @Test(arguments: [1, 5, 9])
+    @Test(arguments: [1, 3, 4, 5, 6, 9])
     func positionsWrapWithinAStream(quality: Int) throws {
         let text = samples()[2].bytes
         let base = UInt32.max - 100_000

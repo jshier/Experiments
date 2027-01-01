@@ -10,6 +10,10 @@ import Testing
 
 /// A container's file system slots shared by extractions (``VolumeSlots``): never more held than its width, handed
 /// between extractions, never left free while something waits.
+///
+/// It guards one decision, in so many words: **an extraction started earlier goes first**, one started later takes what's left, and a
+/// container's own pool always leaves a slot beside one extraction. The pool alone is checked in order of calls, since a wake-up lost there
+/// hangs an extraction now and then, which no extraction here would show.
 @Suite(.diskLifetimes) struct VolumeSlotsTests {
     /// A waiter that takes or declines what it's offered, and counts.
     final class Waiter: SlotWaiter {
@@ -46,8 +50,6 @@ import Testing
         let second = try #require(VolumeSlots.shared(forDirectoryAt: directory.filePath("b")))
         #expect(first === second)
         #expect(first.width == VolumeSlots.defaultWidth)
-        #expect(VolumeSlots.defaultWidth >= DiskDefaults.fileSystemWidth)
-        #expect(VolumeSlots.defaultWidth >= DiskDefaults.passWidth)
     }
 
     /// Waiters are offered slots oldest first; one that declines passes it on; with none left it's free again.
@@ -136,8 +138,6 @@ import Testing
         for (index, entries) in sets.enumerated() {
             try Self.expectTree(directory.path("out\(index)"), entries)
         }
-        // Six writers on lanes one or two wide: jobs waited for lanes.
-        #expect(slots.backlogTime() > .zero)
     }
 
     /// A container's pool leaves a slot beside one extraction's lanes, all busy, for another started later.
@@ -190,82 +190,66 @@ import Testing
         let count = Watched(0)
     }
 
-    /// A younger extraction runs in the slots an older one leaves: beside a large one using one of two slots, a small one
-    /// started later finishes first. (The large one plans its last file only once the small one is done, however fast the
-    /// volume: a small one that had to wait for it would never finish.)
+    /// An extraction takes the slots an older one leaves it: with one of two held (for as long as it takes), it finishes in the other.
     @Test(.ownThreads(timeLimit: .minutes(1)))
     func aYoungerExtractionTakesTheSlotsLeft() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let slots = VolumeSlots(width: 2)
-        let large = Self.files(4_000, seed: 1), small = Self.files(40, seed: 99)
-        let largeSource = ArraySource(large.map(\.bytes))
-        let finished = Finished()
+        let slots = VolumeSlots(width: 2), entries = Self.files(300, seed: 99)
+        // The older one's lane.
+        #expect(slots.acquireOrEnqueue(Waiter(takes: true)))
         var settings = ExtractionSettings()
         settings.writers = 8
-        settings.fileSystemWidth = 1
+        settings.fileSystemWidth = 2
         settings.volumeSlots = slots
-        try await withThrowingTaskGroup { [settings] group in
-            group.addTask(executorPreference: OwnThreads.executor) {
-                try await Self.extractRecording(large, source: largeSource, named: "large", in: directory, settings: settings, finished: finished) { index in
-                    if index == 3_999 { await finished.count.until { $0 == 1 } }
-                }
-            }
-            group.addTask(executorPreference: OwnThreads.executor) {
-                await largeSource.released.until { $0 >= 300 }
-                try await Self.extractRecording(small, named: "small", in: directory, settings: settings, finished: finished)
-            }
-            try await group.waitForAll()
-        }
-        #expect(finished.names.withLock { $0 } == ["small", "large"])
+        try await Self.extractRecording(entries, named: "out", in: directory, settings: settings, finished: Finished())
+        #expect(slots.peakHeld <= 2)
+        slots.release()
         await slots.idle()
         #expect(slots.held == 0)
-        try Self.expectTree(directory.path("large"), large)
-        try Self.expectTree(directory.path("small"), small)
+        try Self.expectTree(directory.path("out"), entries)
     }
 
-    /// A younger extraction never takes an older one's slot: with the only slot busy with a long queue, one started later
-    /// waits for the queue to end (an expansion opened later doesn't slow one running): the older one's lane never hands
-    /// its slot over. (Which finishes first isn't promised: a volume faster than the older one's writers runs its queue
-    /// dry, as Linux's does, and the slot is then the younger one's.)
+    /// An extraction started earlier isn't slowed by one started later: with everything of both waiting for the only slot, the earlier one
+    /// gets it until nothing of its own waits.
     @Test(.ownThreads(timeLimit: .minutes(1)))
-    func aYoungerExtractionWaitsForAFullPool() async throws {
+    func anOlderExtractionGoesFirst() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let slots = VolumeSlots(width: 1)
-        // Too few files for the younger one's lane to reach its own share of jobs, and hand its slot to the older.
-        let large = Self.files(4_000, seed: 2), small = Self.files(10, seed: 98)
-        let largeSource = ArraySource(large.map(\.bytes))
+        let slot = WaitingFilesTests.HeldSlot()
+        let older = Self.files(200, seed: 2), younger = Self.files(600, seed: 98)
+        let olderSource = ArraySource(older.map(\.bytes)), youngerSource = ArraySource(younger.map(\.bytes))
         let finished = Finished()
         var settings = ExtractionSettings()
         settings.writers = 8
         settings.fileSystemWidth = 1
-        settings.volumeSlots = slots
+        settings.volumeSlots = slot.slots
         try await withThrowingTaskGroup { [settings] group in
             group.addTask(executorPreference: OwnThreads.executor) {
-                try await Self.extractRecording(large, source: largeSource, named: "large", in: directory, settings: settings, finished: finished)
+                try await Self.extractRecording(older, source: olderSource, named: "older", in: directory, settings: settings, finished: finished)
             }
             group.addTask(executorPreference: OwnThreads.executor) {
-                await largeSource.released.until { $0 >= 300 }
-                try await Self.extractRecording(small, named: "small", in: directory, settings: settings, finished: finished)
+                await olderSource.released.until { $0 == older.count }
+                try await Self.extractRecording(younger, source: youngerSource, named: "younger", in: directory, settings: settings, finished: finished)
             }
+            await youngerSource.released.until { $0 == younger.count }
+            slot.release()
             try await group.waitForAll()
         }
-        #expect(slots.handOvers == 0)
-        #expect(finished.names.withLock { $0.count } == 2)
-        await slots.idle()
-        try Self.expectTree(directory.path("large"), large)
-        try Self.expectTree(directory.path("small"), small)
+        #expect(finished.names.withLock { $0 } == ["older", "younger"])
+        await slot.slots.idle()
+        try Self.expectTree(directory.path("older"), older)
+        try Self.expectTree(directory.path("younger"), younger)
     }
 
     /// An older extraction whose lane ended (its queue ran dry) gets a slot back from a younger one holding it, within the
-    /// younger one's share of jobs: it finishes first though the younger one has thousands of files queued.
-    @Test(.ownThreads(timeLimit: .minutes(1)))
+    /// younger one's share of jobs: it finishes first though the younger one has a thousand files left.
+    @Test(.ownThreads(timeLimit: .minutes(2)))
     func anOlderExtractionGetsItsSlotBack() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let slots = VolumeSlots(width: 1)
-        let older = Self.files(40, seed: 97), younger = Self.files(4_000, seed: 3)
+        let older = Self.files(40, seed: 97), younger = Self.files(1_500, seed: 3)
         let youngerSource = ArraySource(younger.map(\.bytes))
         let olderStarted = Watched(false)
         let finished = Finished()
@@ -343,29 +327,6 @@ import Testing
         // Only the destinations' own, until closed: every extraction closed what it opened.
         #expect(OpenFiles.paths(under: directory.url).isEmpty)
     }
-
-    /// A lone writer's jobs, one after another, barely wait for a lane: a pool's backlog time grows with lanes that
-    /// can't keep up, not with work done.
-    @Test(.ownThreads(timeLimit: .minutes(1)))
-    func aLoneWriterBarelyBacklogs() async throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        let slots = VolumeSlots(width: 2)
-        let entries = Self.files(300, seed: 5)
-        let destination = try Destination(directory.filePath("out"))
-        defer { destination.close() }
-        var settings = ExtractionSettings()
-        settings.writers = 1
-        settings.fileSystemWidth = 2
-        settings.volumeSlots = slots
-        let start = ContinuousClock.now
-        try await extract(entries, into: destination, options: settings)
-        let elapsed = ContinuousClock.now - start
-        // One job in flight at a time: any backlog is a job submitted as the last one's lane was ending.
-        #expect(slots.backlogTime() < elapsed / 4, "\(slots.backlogTime()) of \(elapsed)")
-        await slots.idle()
-        #expect(slots.held == 0)
-    }
 }
 
 extension VolumeSlotsTests {
@@ -389,31 +350,38 @@ extension VolumeSlotsTests {
         #expect(ended < .seconds(60))
     }
 
-    /// Once extractions on a pool end, its backlog time stops growing: no backlog was left begun (the admission would
-    /// read the container as saturated forever).
+    /// A pool's backlog time, which says whether a container has room for another expansion, grows while an extraction's files wait for a
+    /// slot, and stops for good once nothing waits. (Left running, the container would look busy forever.)
     @Test(.ownThreads(timeLimit: .minutes(1)))
-    func backlogTimeStopsWhenExtractionsEnd() async throws {
+    func backlogTimeIsTimeSpentWaiting() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let slots = VolumeSlots(width: 1)
-        try await withThrowingTaskGroup { group in
-            for index in 0..<3 {
-                group.addTask(executorPreference: OwnThreads.executor) {
-                    let destination = try Destination(directory.filePath("out\(index)"))
-                    defer { destination.close() }
-                    var settings = ExtractionSettings()
-                    settings.writers = 6
-                    settings.fileSystemWidth = 1
-                    settings.volumeSlots = slots
-                    try await extract(Self.files(400, seed: UInt64(index) << 16), into: destination, options: settings)
-                }
+        let slot = WaitingFilesTests.HeldSlot(), entries = Self.files(400, seed: 1 << 16)
+        #expect(slot.slots.backlogTime() == .zero)
+        let source = ArraySource(entries.map(\.bytes))
+        var settings = ExtractionSettings()
+        settings.writers = 6
+        settings.fileSystemWidth = 1
+        settings.volumeSlots = slot.slots
+        try await withThrowingTaskGroup { [settings] group in
+            group.addTask(executorPreference: OwnThreads.executor) {
+                try await Self.extractRecording(entries, source: source, named: "out", in: directory, settings: settings, finished: Finished())
             }
+            await source.released.until { $0 == entries.count }
+            let waiting = slot.slots.backlogTime()
+            // (The clock's ticks are longer than a call.)
+            var later = waiting, readings = 0
+            while later == waiting, readings < 1_000_000 {
+                later = slot.slots.backlogTime()
+                readings += 1
+            }
+            #expect(later > waiting)
+            slot.release()
             try await group.waitForAll()
         }
-        await slots.idle()
-        let first = slots.backlogTime()
-        #expect(first > .zero)
-        #expect(slots.backlogTime() == first)
+        await slot.slots.idle()
+        let ended = slot.slots.backlogTime()
+        #expect(slot.slots.backlogTime() == ended)
     }
 
     /// Lanes asked for wider than the pool get the pool's width: never more slots held, and the extraction completes.

@@ -520,6 +520,79 @@ import Testing
         #expect(ended.load(ordering: .relaxed) == jobs)
     }
 
+    /// A kind of entry, for ``everyPairOfKindsAtOnePath(_:)``.
+    enum EntryKind: CaseIterable { case file, large, folder, symbolicLink, hardLink, copy, pipe }
+
+    /// Two entries at one path, of every kind and every other: the policy says which is there in the end, whole and as its entry said, and
+    /// which fails. Folders merge; a folder and what isn't one never replace each other, but for a folder after a symbolic link.
+    @Test(arguments: [DuplicatePolicy.keepFirst, .keepLast, .fail])
+    func everyPairOfKindsAtOnePath(_ policy: DuplicatePolicy) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let contents = ["first", "second", "base"].map { Array($0.utf8) }, large = ["large first", "large second"].map { Array($0.utf8) }
+        let pairs = EntryKind.allCases.flatMap { first in EntryKind.allCases.map { (first, $0) } }
+        let source = ArraySource(contents, pieces: large)
+        func describe(_ kind: EntryKind, turn: Int) -> TreeItem {
+            switch kind {
+            case .file: TreeItem(kind: .file, mode: 0o644, contents: contents[turn])
+            case .large: TreeItem(kind: .file, mode: 0o644, contents: large[turn])
+            case .hardLink, .copy: TreeItem(kind: .file, mode: 0o644, contents: contents[2])
+            case .folder: TreeItem(kind: .directory, mode: turn == 0 ? 0o750 : 0o700)
+            case .symbolicLink: TreeItem(kind: .symbolicLink, mode: 0, linkTarget: "target \(turn)")
+            case .pipe: TreeItem(kind: .fifo, mode: turn == 0 ? 0o600 : 0o640)
+            }
+        }
+        @Sendable func plan(_ kind: EntryKind, _ name: String, turn: Int, tag: Int, _ planner: inout Planner<ArraySource>) async throws(DiskError) {
+            let metadata = EntryMetadata(mode: 0o644)
+            switch kind {
+            case .file: _ = try await planFile(&planner, name, index: turn, size: contents[turn].count, metadata: metadata, tag: tag)
+            case .large:
+                let file = try await withPathAsync(name) { path async throws(DiskError) in
+                    try await planner.beginLargeFile(path, size: large[turn].count, metadata: metadata, first: RawSpan(), minimumPieceSize: large[turn].count, tag: tag)
+                }
+                try await planner.piece(-1 - turn, of: file, at: 0, count: large[turn].count)
+            case .folder: try withPath(name) { path throws(DiskError) in _ = try planner.directory(path, metadata: EntryMetadata(mode: turn == 0 ? 0o750 : 0o700), tag: tag) }
+            case .symbolicLink:
+                try withPath(name) { path throws(DiskError) in _ = try planner.symbolicLink(path, target: Array("target \(turn)".utf8).span.bytes, tag: tag) }
+            case .hardLink, .copy:
+                try withPath(name) { path throws(DiskError) in
+                    try withPath("base") { base throws(DiskError) in
+                        if kind == .copy { try planner.fileCopy(path, ofPath: base, metadata: metadata, tag: tag) } else { try planner.hardLink(path, toPath: base, tag: tag) }
+                    }
+                }
+            case .pipe: try withPath(name) { path throws(DiskError) in try planner.specialFile(path, .fifo, metadata: EntryMetadata(mode: turn == 0 ? 0o600 : 0o640), tag: tag) }
+            }
+        }
+        var settings = duplicateSettings(policy)
+        settings.progress = ExtractionProgress()
+        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            _ = try await planFile(&planner, "base", index: 2, size: contents[2].count, metadata: EntryMetadata(mode: 0o644))
+            for (number, pair) in pairs.enumerated() {
+                try await plan(pair.0, "pair\(number)", turn: 0, tag: number, &planner)
+                try await plan(pair.1, "pair\(number)", turn: 1, tag: 1_000 + number, &planner)
+            }
+        }
+        var tree = try readTree(directory.path("out")), failing: [Int] = [], dropped = 0
+        for (number, (first, second)) in pairs.enumerated() {
+            var winner = policy == .keepLast ? 1 : 0, fails = policy == .fail
+            if first == .folder, second == .folder {
+                fails = false
+            } else if policy == .keepLast, (first == .folder) != (second == .folder), first != .symbolicLink {
+                (winner, fails) = (0, true)
+            }
+            if fails { failing.append(1_000 + number) } else if first != .folder || second != .folder { dropped += 1 }
+            var item = tree.removeValue(forKey: "pair\(number)")
+            if item?.kind == .symbolicLink { item!.mode = 0 }
+            #expect(item == describe(winner == 0 ? first : second, turn: winner), "\(first), then \(second)")
+        }
+        #expect(report.failures.map(\.tag).sorted() == failing, "\(report.failures)")
+        #expect(report.duplicatesDropped == dropped && settings.progress!.entries == 1 + 2 * pairs.count, "\(report.duplicatesDropped), \(settings.progress!.entries)")
+        #expect(tree.keys.sorted() == ["base"] && tree["base"]?.contents == contents[2], "\(tree.keys.sorted())")
+        #expect(source.releaseCount == source.retainCount + 1 + 4 * EntryKind.allCases.count)
+    }
+
     // MARK: The review's findings
 
     /// A tar link to a link whose name a later link replaces (`t/a`, `t/b` → `t/a`, `t/A` → `t/b`): `A` replaces `a`,

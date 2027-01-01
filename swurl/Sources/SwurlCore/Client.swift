@@ -24,11 +24,11 @@ public struct TransferOptions: Sendable {
     /// `--tls-earlydata`: a request that only asks for something may go along with the handshake of a session gone on with, where it saves a round trip and
     /// can be recorded and sent again by others.
     public var sendsEarlyData = false
-    @Shared public var proxies: ProxySettings? = nil
+    @SharedOptional public var proxies: ProxySettings? = nil
     /// The proxy for the hop being made, chosen from ``proxies``.
-    @Shared var proxy: ProxyOptions? = nil
+    @SharedOptional var proxy: ProxyOptions? = nil
     /// The SOCKS proxy before it, or alone.
-    @Shared var socks: ProxyOptions? = nil
+    @SharedOptional var socks: ProxyOptions? = nil
     /// Who's asking, for the hop being made: a proxy may have to know before there's a way through it.
     var authentication: Authentication?
     /// `--raw`.
@@ -38,7 +38,7 @@ public struct TransferOptions: Sendable {
     /// `--http3`, `--http3-only`: whether https servers are asked over QUIC, and whether only so.
     public var http3 = HTTP3Use.never
     /// What a connection that's for a WebTransport session has QUIC and HTTP/3 offer.
-    @Shared var webTransport: WebTransportConnectionOptions?
+    @SharedOptional var webTransport: WebTransportConnectionOptions? = nil
     /// `--ignore-content-length`.
     public var ignoresLength = false
     /// `--http0.9`.

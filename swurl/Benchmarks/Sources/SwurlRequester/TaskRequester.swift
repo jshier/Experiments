@@ -16,6 +16,9 @@ public final class TaskRequester: Sendable {
         client = AsyncClient(limits: limits)
     }
 
+    /// The client's thread, for its tasks.
+    public var executor: any TaskExecutor { client.executor }
+
     /// Makes the request; the size of the response's body, taken as it comes if it's large.
     public func run() async -> Int {
         guard isLarge else { return try! await client.response(to: url, options).body.count }

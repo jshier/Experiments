@@ -38,7 +38,7 @@ public struct ParallelBrotliEncoder: ~Copyable {
     /// keeping a signal.
     package var schedulerIsQuiescent: Bool { scheduler.isQuiescent() }
 
-    /// The largest chunk: two meta-blocks, which a lane's staging buffer holds even uncompressed.
+    /// The largest chunk, which a lane's staging buffer holds even uncompressed, in however many meta-blocks.
     static var maximumChunkSize: Int { 512 << 10 }
 
     /// Creates an encoder.
@@ -211,7 +211,7 @@ struct BrotliLane: ~Copyable, ChunkLane {
         }
         var position = chunk.lowerBound
         while position < chunk.upperBound {
-            position = engine.compressMetablock(buffer, from: position, limit: chunk.upperBound, dataEnd: chunk.upperBound, origin: 0)
+            position = engine.compressMetablock(buffer, from: position, limit: chunk.upperBound, dataEnd: chunk.upperBound, origin: 0, isWhole: true)
         }
         if index == job.chunkCount &- 1 {
             engine.writeLastEmptyMetablock()

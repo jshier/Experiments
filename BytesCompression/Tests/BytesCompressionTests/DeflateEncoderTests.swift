@@ -182,7 +182,7 @@ func encodeStreaming(_ data: [UInt8], format: DeflateFormat, level: Int, chunk: 
 }
 
 /// A `Compressor` moved from one DEFLATE level to another keeps its encoder (`DeflateEncoder.reset(level:)`, which
-/// allocates the tables a level reads that the earlier didn't, and clears only those the level reads): each stream
+/// allocates the tables a level reads that the earlier didn't): each stream
 /// after the move is a fresh encoder's, byte for byte.
 @Suite struct DeflateLevelChangeTests {
     static func encode(_ compressor: inout Compressor, _ format: CompressionFormat, _ data: [UInt8]) throws -> [UInt8] {
@@ -218,8 +218,83 @@ func encodeStreaming(_ data: [UInt8], format: DeflateFormat, level: Int, chunk: 
     }
 }
 
+/// A short stream begins in the match finder's tables where the last one ended rather than empty them (`DeflateCompressor.beginStream`): what earlier streams
+/// left there must never be taken for its own, whatever they were and however they ended. Each is compared with a fresh encoder's, byte for byte.
+@Suite struct DeflateTableReuseTests {
+    /// Streams of many lengths, whole and abandoned, long ones among them, then the next: enough to go around the tables' 64 KB several times.
+    @Test(arguments: [1, 2, 6, 9])
+    func streamsOfEveryLengthEncodeAsAFreshEncoder(level: Int) {
+        var used = DeflateEncoder(format: .raw, level: level)
+        let text = SampleBytes.text(60_000, seed: 8)
+        var output = [UInt8](repeating: 0, count: DeflateEncoder.maximumCompressedSize(forByteCount: text.count, format: .raw))
+        for (index, count) in [1, 5, 600, 3_000, 8_192, 8_193, 7_000, 40_000, 2_000, 8_000, 8_000, 8_000, 8_000, 8_000, 8_000, 64, 60_000, 1_500].enumerated() {
+            let bytes = Array(text[(index * 7)..<min(text.count, index * 7 + count)])
+            if index % 3 == 1 { // One that's given up after a flush.
+                used.reset()
+                _ = output.withOutputRawSpan { span in try? used.compress(bytes.span.bytes, into: &span, flush: .flush) }
+            }
+            let produced: Int? = output.withOutputRawSpan { span in
+                guard (try? used.compressAll(bytes.span.bytes, into: &span)) != nil else { return nil }
+                return span.byteCount
+            }
+            #expect(Array(output[..<(produced ?? 0)]) == encodeAll(bytes, format: .raw, level: level), "stream \(index), \(count) bytes, level \(level)")
+        }
+    }
+
+    /// History and nothing after it, then a short stream: the history's positions were taken for the stream's, and the distances to them were negative.
+    @Test(arguments: [1, 2, 6, 9], [false, true])
+    func historyWithoutABlockIsForgotten(level: Int, isLast: Bool) throws {
+        let history = SampleBytes.text(40_000, seed: 9)
+        // Of the same text, so that it has the history's hashes; and behind the message, where it isn't the encoder's to read, the history once more, at the
+        // place where its positions are if they're taken for positions of a stream that begins at the tables' lowest, -32,767.
+        let message = Array(history[20_000..<23_000])
+        let memory = message + [UInt8](repeating: 0, count: 32_767 - message.count) + history.suffix(32_768)
+        var encoder = DeflatePieceEncoder(level: level)
+        var output = [UInt8](repeating: 0, count: 8_000)
+        _ = try output.withOutputRawSpan { span throws(BytesError) in try encoder.compress(history.span.bytes, from: history.count, isLast: isLast, into: &span) }
+        let count = try output.withOutputRawSpan { span throws(BytesError) in
+            try encoder.compress(memory.span.bytes.extracting(0..<message.count), from: 0, isLast: true, into: &span)
+            return span.byteCount
+        }
+        #expect(Array(output[..<count]) == encodeAll(message, format: .raw, level: level))
+    }
+
+    /// Flushes of fewer than 5 bytes each put nothing into the tables, and the window has to follow the data all the same: after 100,000 bytes of them the next
+    /// block is what it is after 8. (Every level in DeflateEncoderBulkTests: 25,000 calls take seconds unoptimized.)
+    @Test func tinyFlushesKeepTheWindowFollowing() throws {
+        try Self.checkTinyFlushes(level: 6)
+    }
+
+    static func checkTinyFlushes(level: Int) throws {
+        // A string, and the same again at once: the second is a match from its second byte on, if the first one's second position was put where it belongs.
+        let unit = SampleBytes.random(40, seed: 10)
+        let tail = unit + unit + SampleBytes.text(4_000, seed: 11)
+        func encodeTail(after count: Int) throws -> [UInt8] {
+            var encoder = DeflateEncoder(format: .raw, level: level)
+            var output = [UInt8](repeating: 0, count: 6_000)
+            let piece: [UInt8] = [7, 7, 7, 7]
+            for _ in 0..<(count / 4) {
+                let status = try output.withOutputRawSpan { span throws(BytesError) in try encoder.compress(piece.span.bytes, into: &span, flush: .flush).status }
+                guard status == .needsInput else { Issue.record("not flushed: \(status)"); return [] }
+            }
+            let produced = try output.withOutputRawSpan { span throws(BytesError) in
+                _ = try encoder.compress(tail.span.bytes, into: &span, flush: .finish)
+                return span.byteCount
+            }
+            return Array(output[..<produced])
+        }
+        let (early, late) = try (encodeTail(after: 8), encodeTail(after: 100_000))
+        #expect(!early.isEmpty && early == late, "level \(level): \(early.count) and \(late.count) bytes")
+    }
+}
+
 /// The large sample at every level and format, and streamed whole at every level.
 @Suite(.bulk) struct DeflateEncoderBulkTests {
+    @Test(arguments: 1...9)
+    func tinyFlushesKeepTheWindowFollowing(level: Int) throws {
+        try DeflateTableReuseTests.checkTinyFlushes(level: level)
+    }
+
     @Test(arguments: 0...9)
     func roundTripsEveryLevel(level: Int) {
         DeflateEncoderTests.checkRoundTrips(samples(), level: level)

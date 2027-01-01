@@ -20,7 +20,7 @@ let package = Package(
     products: [.executable(name: "fuzz", targets: ["fuzz"])],
     dependencies: [
         // As NativeArchives': the fork's local `combined` branch, through a mirror (NativeArchives/ARCHITECTURE.md, "The argument-parser branch").
-        .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: [.defaults, "Macros"]),
+        .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: ["Macros"]),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../BytesImage"),
@@ -41,6 +41,7 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),
+                .product(name: "BytesBase64", package: "Bytes"),
                 .product(name: "BytesJSON", package: "Bytes"),
                 .product(name: "BytesJSONMacros", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
@@ -70,7 +71,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "fuzz",
-            dependencies: ["FuzzCore", "FuzzTargets", .product(name: "ArgumentParser", package: "swift-argument-parser")],
+            dependencies: [
+                "FuzzCore", "FuzzTargets",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "ArgumentParserMacros", package: "swift-argument-parser"),
+            ],
             swiftSettings: commonSettings
         ),
         .testTarget(

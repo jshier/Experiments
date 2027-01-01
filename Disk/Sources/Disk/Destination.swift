@@ -107,6 +107,8 @@ public final class Destination: Sendable {
     /// Whether the volume stores APFS/HFS+ compression (`VOL_CAP_FMT_DECMPFS_COMPRESSION`; not exFAT or FAT): files
     /// are written plain where it doesn't.
     let compresses: Bool
+    /// How the volume gives space to files: whether storing one compressed saves any (``StoragePolicy/savingBlocks``).
+    let blocks: VolumeBlocks
     /// Whether the volume keeps extended attributes itself (`VOL_CAP_INT_EXTENDED_ATTR`). Where it doesn't (exFAT, FAT,
     /// some network volumes), macOS keeps them in an AppleDouble file beside each item, `._NAME`.
     let hasNativeExtendedAttributes: Bool
@@ -156,6 +158,7 @@ public final class Destination: Sendable {
         // Unknown capabilities (the call failed): assumed present, as before they were read.
         let capabilities = Sys.volumeCapabilities(root)
         compresses = capabilities.map { $0.format & UInt32(VOL_CAP_FMT_DECMPFS_COMPRESSION) != 0 } ?? true
+        blocks = capabilities?.blocks ?? VolumeBlocks()
         hasNativeExtendedAttributes = capabilities.map { $0.interfaces & UInt32(VOL_CAP_INT_EXTENDED_ATTR) != 0 } ?? true
         identifiesFiles = capabilities.map { $0.format & UInt32(VOL_CAP_FMT_PERSISTENTOBJECTIDS) != 0 } ?? false
         #else
@@ -163,6 +166,7 @@ public final class Destination: Sendable {
         // entries (Darwin's attributes are refused and counted instead); inode numbers that stay with a file on the
         // local file systems `VolumeKind` lists, not vfat's and exFAT's (made up as files are seen).
         compresses = false
+        blocks = VolumeBlocks()
         hasNativeExtendedAttributes = true
         identifiesFiles = VolumeKind(root) == .local
         #endif
@@ -203,6 +207,7 @@ public final class Destination: Sendable {
         stagingName = nil
         shortfallCounters = original.shortfallCounters
         compresses = original.compresses
+        blocks = original.blocks
         hasNativeExtendedAttributes = original.hasNativeExtendedAttributes
         identifiesFiles = original.identifiesFiles
         path = original.path
@@ -323,6 +328,10 @@ public final class Destination: Sendable {
         guard let first = identity(first), let second = identity(second) else { return false }
         return first == second
     }
+
+    /// Whether a file here can be written anywhere before what comes earlier in it is (``FileOutput/takesAnyOrder()``, which also asks how the file is stored): false where
+    /// the file system fills what was skipped first, as exFAT does. For a source that has to choose before there's a file. Asks the file system each time.
+    public var leavesGaps: Bool { Sys.leavesGaps(root) }
 
     /// What this destination (and those reopened from it) made differently, or didn't make, because the volume can't
     /// hold it: none of it a failure. See ``VolumeShortfalls``.

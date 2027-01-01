@@ -19,14 +19,16 @@ enum JSONPasses {
     @inline(__always) private static var lowKinds: SIMD16<UInt8> { SIMD16(0x40, 0, 0x01, 0, 0, 0, 0, 0, 0, 0x80, 0x90, 0x04, 0x22, 0x88, 0, 0) }
     @inline(__always) private static var highKinds: SIMD16<UInt8> { SIMD16(0x80, 0, 0x61, 0x10, 0, 0x0E, 0, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0) }
 
-    /// As `JSONIndexer.index`.
+    /// As `JSONIndexer.indexShort`, and looks for bytes that aren't ASCII on the way: going through all of the text first takes 3% longer.
     ///
+    /// - Parameter asciiEnd: Set to a place before which everything is ASCII, and to the text's length if all of it is.
     /// - Precondition: Unsafe: as there, and ``isFaster(for:)``; `maximumDepth` is at most `JSONIndexer.maximumDepth`.
     // (One function, with all state in locals: with a step's state in a structure that others see it was 5% to 10% slower.)
     @unsafe @inline(never)
-    static func index(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, into nodes: UnsafeMutablePointer<JSONNode>) -> Int? {
+    static func index(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, into nodes: UnsafeMutablePointer<JSONNode>, asciiEnd: inout Int) -> Int? {
         let count = text.byteCount
         precondition(count >= 72, "too short a text")
+        asciiEnd = count
         guard let first = text.firstByteOffset(where: { !$0.jsonBlanks }), text.byte(at: first) | 0x20 == UInt8(ascii: "{") else { return nil }
 
         return text.withUnsafeBytes { bytes -> Int? in
@@ -68,9 +70,11 @@ enum JSONPasses {
 
                             // MARK: Strings and structure
 
-                            var filled = 0, blanksSeen: UInt64 = 0
+                            var filled = 0, blanksSeen: UInt64 = 0, bytesSeen = SIMD16<UInt8>()
+                            let chunkStart = offset
                             repeat {
                                 let block = unsafe InterleavedByteBlock(loadingFrom: source + offset), kinds = block.classes(low: lowKinds, high: highKinds)
+                                bytesSeen |= block.combinedBits.vector
                                 let backslashes = kinds.bit1
                                 var escaped: UInt64 = 0, error: UInt64 = lateError
                                 if backslashes | escapes.pending != 0 {
@@ -103,6 +107,7 @@ enum JSONPasses {
                                 filled &+= isKept ? 1 : 0
                                 offset &+= 64
                             } while offset < end
+                            if unlikely(asciiEnd == count), ByteLanes(bytesSeen).nonASCII.any { asciiEnd = min(chunkStart, count &- 1) }
 
                             // MARK: Numbers and words
 

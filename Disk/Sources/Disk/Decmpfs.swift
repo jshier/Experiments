@@ -17,7 +17,7 @@ import Glibc
 // chunks, each 64 KiB of the file compressed on its own, behind a table (`ForkLayout`). A chunk (or inline data) that
 // doesn't compress is stored as a marker byte and the raw bytes.
 //
-//     3, 4 zlib    7, 8 LZVN    11, 12 LZFSE    13, 14 LZBITMAP
+//     3, 4 zlib    7, 8 LZVN    11, 12 LZFSE    13, 14 LZBITMAP    15, 16 LZ4
 //
 // The Apple codecs' fork starts with a table of `chunks + 1` 32-bit offsets (from the fork's start), then the chunks.
 // zlib's (type 4) is the old Resource Manager layout, afsctool's: a 256-byte resource header, the resource's length,
@@ -33,6 +33,8 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
     case lzfse
     /// Types 13 and 14: what `aa extract` writes for Xcode's archives (`AFT` 14).
     case lzbitmap
+    /// Types 15 and 16, new in macOS 27: no system before it reads such a file. Each chunk is Compression's framed LZ4 (`bv41`).
+    case lz4
     /// Types 3 and 4 (the fork in the Resource Manager's layout).
     case zlib
 
@@ -46,6 +48,7 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
         case .lzvn: (7, 8)
         case .lzfse: (11, 12)
         case .lzbitmap: (13, 14)
+        case .lz4: (15, 16)
         case .zlib: (3, 4)
         }
     }
@@ -60,6 +63,7 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
         case .lzfse: 2
         case .lzbitmap: 4
         case .zlib: 8
+        case .lz4: 16
         }
     }
 
@@ -76,16 +80,18 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
         case 7, 8: self = .lzvn
         case 11, 12: self = .lzfse
         case 13, 14: self = .lzbitmap
+        case 15, 16: self = .lz4
         default: return nil
         }
     }
 
-    /// BytesCompression's encoding of a chunk: Compression's bytes for the Apple codecs, zlib at `level` (1–9).
+    /// BytesCompression's encoding of a chunk: Compression's bytes for LZVN, LZFSE, and LZBITMAP, its own (smaller) for LZ4, zlib at `level` (1–9).
     func compressionFormat(level: Int) -> CompressionFormat {
         switch self {
         case .lzvn: .lzvn
         case .lzfse: .lzfse
         case .lzbitmap: .lzbitmap
+        case .lz4: .lz4(framed: true)
         case .zlib: .deflate(.zlib, level: level)
         }
     }
@@ -96,6 +102,7 @@ public enum DiskCodec: Sendable, Hashable, CaseIterable {
         case .lzvn: .lzvn
         case .lzfse: .lzfse
         case .lzbitmap: .lzbitmap
+        case .lz4: .lz4(framed: true)
         case .zlib: .deflate(.zlib)
         }
     }
@@ -112,6 +119,9 @@ public struct StoragePolicy: Sendable, Hashable {
         case bytes(percent: Int)
         /// The fork's 4 KiB blocks at most `numerator / denominator` of the file's (`xip --expand`: 4/5).
         case blocks(numerator: Int, denominator: Int)
+        /// The fork under `percent` of the file's bytes, and at least one of the volume's blocks less than the file takes plain
+        /// (``StoragePolicy/savingBlocks``).
+        case savesBlocks(percent: Int)
     }
 
     /// How much output room each chunk's encoder gets: the encoders' output depends on it.
@@ -152,13 +162,13 @@ public struct StoragePolicy: Sendable, Hashable {
         self.level = codec == .zlib ? level : 6
     }
 
-    /// `aa extract`'s rules with `codec`: inline in the attribute when one chunk compresses to fit it (except LZVN,
-    /// which has no inline form here), a resource fork when it's under 93% of the file's bytes, every chunk given 64
-    /// KiB of room. For callers that choose the codec themselves, whatever an archive asks for.
+    /// Files stored with `codec` where that saves blocks (``savingBlocks``): inline in the attribute when one chunk compresses to fit
+    /// it (except LZVN, which has no inline form here), else in a resource fork, every chunk given 64 KiB of room. For callers that
+    /// choose the codec themselves, whatever an archive asks for.
     ///
-    /// `.compressing(.lzbitmap)` is ``appleArchive`` and `.compressing(.lzfse)` ``appleArchiveLZFSE``. zlib's fork is
-    /// type 4, so zlib compresses files of any size (``zlibInline``, `aa extract`'s rules for an archive's type 3,
-    /// keeps them inline only: `aa`'s type 4 isn't checked).
+    /// `.compressing(.lzbitmap)` is ``appleArchive``'s ``savingBlocks``, `.compressing(.lzfse)` ``appleArchiveLZFSE``'s. zlib's fork is
+    /// type 4, so zlib compresses files of any size (``zlibInline``, for an archive's type 3, keeps them inline only: `aa`'s type 4
+    /// isn't checked).
     ///
     /// - Parameters:
     ///   - codec: The codec of every compressed file.
@@ -167,19 +177,45 @@ public struct StoragePolicy: Sendable, Hashable {
     ///     the Apple codecs, which have none.
     public static func compressing(_ codec: DiskCodec, level: Int? = nil) -> StoragePolicy {
         if let level { precondition((1...9).contains(level), "zlib's levels are 1 to 9") }
-        return StoragePolicy(codec: codec, allowsInline: true, rule: .bytes(percent: 93), room: .wholeChunk, level: level ?? 6)
+        return StoragePolicy(codec: codec, allowsInline: true, rule: .savesBlocks(percent: 93), room: .wholeChunk, level: level ?? 6)
+    }
+
+    /// This policy's codec, with a file stored compressed only where that takes fewer blocks than the file: what an archive asks for
+    /// and what a caller chooses get this (``forArchivedType(_:)``, ``compressing(_:level:)``).
+    ///
+    /// `aa extract` stores every file compressed whose bytes get fewer. On APFS an extended attribute of up to 128 bytes is part of
+    /// the file's record; a longer one takes blocks of its own. So a file of up to 4 KiB with a longer attribute takes as much as it
+    /// would plain, for two system calls more, and is slower to read: 64,000 of Xcode's 126,000 files, and a sixth of the time it took
+    /// to extract them (`Disk/RESULTS.md`, 2027-01-01). The space is the same, or less: of the forks `aa` makes, those that save bytes
+    /// but no block aren't, and an attribute may be as long as the kernel takes. Where attributes take no blocks (HFS+ keeps them in a
+    /// tree), a short file goes in one whatever it saves.
+    public var savingBlocks: StoragePolicy {
+        var policy = self
+        policy.rule = .savesBlocks(percent: 93)
+        return policy
+    }
+
+    /// The longest `decmpfs` attribute, its header included, that a file of `size` bytes is stored in, or 0 for none.
+    @inline(__always)
+    func largestInlineAttribute(for size: Int, on volume: VolumeBlocks) -> Int {
+        guard allowsInline else { return 0 }
+        guard case .savesBlocks = rule else { return Decmpfs.appleArchiveInlineAttribute }
+        return volume.attributesTakeBlocks && size <= volume.blockSize ? Decmpfs.embeddedAttribute : Decmpfs.maximumInlineAttribute
     }
 
     /// BytesCompression's encoding of this policy's chunks.
     var compressionFormat: CompressionFormat { codec.compressionFormat(level: level) }
 
-    /// `aa extract`: LZBITMAP (Xcode's `AFT` 14), inline when the attribute fits, a fork under 93% of the bytes, every
+    /// `aa extract`: LZBITMAP (Xcode's `AFT` 14), inline when the attribute fits (3,584 bytes), a fork under 93% of the bytes, every
     /// chunk given 64 KiB of room. All 167,542 items of Xcode 27.3 beta 2 match byte for byte.
     public static let appleArchive = StoragePolicy(codec: .lzbitmap, allowsInline: true, rule: .bytes(percent: 93), room: .wholeChunk)
 
     /// `aa extract`'s rules with LZFSE (`AFT` 12). Contents and forms match `aa`; the bytes are the open lzfse
     /// reference's, which differ from Compression's in a few block boundaries.
     public static let appleArchiveLZFSE = StoragePolicy(codec: .lzfse, allowsInline: true, rule: .bytes(percent: 93), room: .wholeChunk)
+
+    /// The same rules with LZ4 (`AFT` 16).
+    static let appleArchiveLZ4 = StoragePolicy(codec: .lz4, allowsInline: true, rule: .bytes(percent: 93), room: .wholeChunk)
 
     /// `xip --expand`: LZVN forks (never inline) for files over 16 KiB that aren't PNGs, when the fork saves a fifth of
     /// the 4 KiB blocks; each chunk given its own size as room. Every file of Xcode 27.2 matches byte for byte.
@@ -195,15 +231,19 @@ public struct StoragePolicy: Sendable, Hashable {
     /// zlib (type 3), inline only: small files that compress below 93%.
     public static let zlibInline = StoragePolicy(codec: .zlib, allowsInline: true, allowsFork: false, rule: .bytes(percent: 93), room: .wholeChunk)
 
-    /// The policy for an archive's `decmpfs` type (`AFT`): `aa extract`'s rules for its codec. Type 4 (zlib's fork)
+    /// The policy for an archive's `decmpfs` type (`AFT`): its codec, where that saves blocks (``savingBlocks``). Type 4 (zlib's fork)
     /// has none: what `aa extract` does with it isn't checked.
-    public static func forArchivedType(_ type: UInt32) -> StoragePolicy? {
+    ///
+    /// - Parameter asAppleArchive: By `aa extract`'s own rules instead, the same bytes on the disk as its: for comparing with it.
+    public static func forArchivedType(_ type: UInt32, asAppleArchive: Bool = false) -> StoragePolicy? {
         guard type != 4 else { return nil }
         return switch DiskCodec(decmpfsType: type) {
-        case .lzbitmap: .appleArchive
-        case .lzfse: .appleArchiveLZFSE
-        case .lzvn: .lzvnForks
-        case .zlib: .zlibInline
+        case .lzbitmap: asAppleArchive ? appleArchive : appleArchive.savingBlocks
+        case .lzfse: asAppleArchive ? appleArchiveLZFSE : appleArchiveLZFSE.savingBlocks
+        // `aa`'s rules for the other codecs: what it does with these isn't checked.
+        case .lz4: asAppleArchive ? appleArchiveLZ4 : appleArchiveLZ4.savingBlocks
+        case .lzvn: lzvnForks
+        case .zlib: asAppleArchive ? zlibInline : zlibInline.savingBlocks
         case nil: nil
         }
     }
@@ -211,10 +251,11 @@ public struct StoragePolicy: Sendable, Hashable {
     /// Whether a fork of `forkCount` bytes (all of it: table, chunks, and zlib's resource map) is worth it for
     /// `rawCount` bytes.
     @inline(__always)
-    public func pays(_ forkCount: Int, _ rawCount: Int) -> Bool {
+    package func pays(_ forkCount: Int, _ rawCount: Int, on volume: VolumeBlocks = VolumeBlocks()) -> Bool {
         switch rule {
         case let .bytes(percent): forkCount * 100 < rawCount * percent
         case let .blocks(numerator, denominator): (forkCount + 4095) / 4096 * denominator <= (rawCount + 4095) / 4096 * numerator
+        case let .savesBlocks(percent): forkCount * 100 < rawCount * percent && volume.blocks(forkCount) < volume.blocks(rawCount)
         }
     }
 
@@ -233,6 +274,23 @@ public enum Storage: Sendable, Hashable {
     case compressed(StoragePolicy)
 }
 
+/// How a volume gives space to files, for ``StoragePolicy/savingBlocks``.
+package struct VolumeBlocks: Sendable, Equatable {
+    /// The unit a file's contents take.
+    package var blockSize = 4_096
+    /// Whether an extended attribute too long for the file's record takes blocks of its own (APFS), not room in a tree (HFS+).
+    package var attributesTakeBlocks = true
+
+    package init(blockSize: Int = 4_096, attributesTakeBlocks: Bool = true) {
+        self.blockSize = max(512, blockSize)
+        self.attributesTakeBlocks = attributesTakeBlocks
+    }
+
+    /// The blocks `count` bytes take.
+    @inline(__always)
+    func blocks(_ count: Int) -> Int { (count + blockSize - 1) / blockSize }
+}
+
 package enum Decmpfs {
     static let chunkSize = 65_536
 
@@ -248,7 +306,13 @@ package enum Decmpfs {
     }
 
     static let headerSize = 16
-    static let maximumInlineAttribute = 3_584
+    /// The longest attribute the kernel takes (`MAX_DECMPFS_XATTR_SIZE` in xnu's `decmpfs.h`).
+    static let maximumInlineAttribute = 3_802
+    /// The longest `aa extract` writes.
+    static let appleArchiveInlineAttribute = 3_584
+    /// The longest `decmpfs` attribute APFS keeps in the file's own record, without a block: measured with long and short names, with
+    /// other attributes beside it, and on volumes with blocks of 4 and 16 KiB.
+    static let embeddedAttribute = 128
     static let attribute = "com.apple.decmpfs"
     static let resourceFork = "com.apple.ResourceFork"
     /// Chunks compressed per fork write.
@@ -440,7 +504,7 @@ struct ResourceMap {
 /// A writer's chunk encoders: BytesCompression's `Compressor`, each codec's encoder made on first use and kept (they
 /// allocate their tables at creation, and encoding allocates nothing). Used by one writer at a time.
 ///
-/// All three Apple codecs write Compression's streams byte for byte (LZBITMAP, LZFSE, LZVN with Compression's parse),
+/// LZBITMAP, LZFSE, and LZVN (with Compression's parse) write Compression's streams byte for byte,
 /// and fail where it fails, so files are stored as `aa extract` and `xip --expand` store them.
 final class ChunkEncoders {
     private var compressor = Compressor()

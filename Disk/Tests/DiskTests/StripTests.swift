@@ -132,6 +132,39 @@ import Testing
         #expect(result.report.files == 1 && result.report.symbolicLinks == 0 && result.report.failures.isEmpty)
     }
 
+    /// Of every kind of entry, those with nothing left of their paths are passed over, done in the progress, what was given for them given
+    /// back; an entry that other names need is still there for them.
+    @Test func everyKindOfEntryStrippedAway() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let large = SampleTree.runs(150_000), progress = ExtractionProgress(), attribute = WriterAttributeTests.blobs[0]
+        let source = ArraySource([[1], [2, 3]], pieces: [large, large])
+        var settings = ExtractionSettings()
+        settings.strippedComponents = 2
+        settings.progress = progress
+        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            _ = try await planFile(&planner, "a/small", index: 0, size: 1)
+            try withPath("a/other") { path throws(DiskError) in try planner.specialFile(path, .fifo) }
+            try withPath("a/b/kept") { file throws(DiskError) in
+                try withPath("a/other") { path throws(DiskError) in try planner.hardLink(path, toPath: file) }
+                try withPath("a/other") { path throws(DiskError) in try planner.fileCopy(path, ofPath: file) }
+            }
+            for (number, name) in ["a/large", "a/b/large"].enumerated() {
+                let file = try await withPathAsync(name) { path async throws(DiskError) in
+                    try await planner.beginLargeFile(path, size: large.count, first: RawSpan(), minimumPieceSize: large.count, attachments: true, hardLinked: number == 1)
+                }
+                try planner.addExtendedAttributes(attribute.span.bytes, to: file.entry)
+                try await planner.piece(-1 - number, of: file, at: 0, count: large.count)
+            }
+            _ = try await planFile(&planner, "a/b/kept", index: 1, size: 2)
+        }
+        #expect(report.failures.isEmpty && report.files == 2 && report.hardLinks == 0 && report.specialFiles == 0, "\(report)")
+        #expect(source.releaseCount == 4 && progress.entries == 7 && progress.bytes == 3 + 2 * large.count, "\(source.releaseCount), \(progress.read())")
+        #expect(try readTree(directory.path("out")).mapValues(\.contents) == ["large": large, "kept": [2, 3]])
+    }
+
     /// No stripping: as before.
     @Test func noStripLeavesPaths() async throws {
         let directory = try TemporaryDirectory()

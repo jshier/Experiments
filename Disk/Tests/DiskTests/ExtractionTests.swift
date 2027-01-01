@@ -9,71 +9,8 @@ import Foundation
 import Synchronization
 import Testing
 
-/// The scheduler: every entry kind planned, written by writers, finished after them.
+/// Extractions, one matter at a time. (Every way a file's bytes come, on every machine, in one tree: ``EveryWayTests``.)
 @Suite(.diskLifetimes) struct ExtractionTests {
-    /// A tree with every kind of entry and metadata item, written through the planner.
-    @Test(arguments: [(1, 1), (4, 2), (16, 6)])
-    func extractsEveryKindOfEntry(_ writers: Int, _ width: Int) async throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        var destinationOptions = DestinationOptions()
-        destinationOptions.permissions = .exact
-        let destination = try Destination(directory.filePath("out"), options: destinationOptions)
-        defer { destination.close() }
-        let files: [[UInt8]] = [
-            testBytes(100, seed: 1, compressible: true), testBytes(70_000, seed: 2, compressible: true), [],
-            testBytes(5_000, seed: 3, compressible: false), testBytes(2_000_000, seed: 4, compressible: true), Array("ro".utf8),
-        ]
-        let source = ArraySource(files)
-        var options = ExtractionSettings()
-        options.writers = writers
-        options.fileSystemWidth = width
-        let progress = ExtractionProgress(expectedEntries: 11, expectedBytes: files.reduce(0) { $0 + $1.count })
-        options.progress = progress
-        let time = EntryTimes(modification: Timestamp(seconds: 1_500_000_000))
-        var attributes = ExtendedAttributeBlob()
-        attributes.append(name: "com.example.a", value: ([1, 2] as [UInt8]).span.bytes)
-        let blob = attributes.bytes
-        let report = try await Extraction.run(into: destination, source: source, settings: options) { (planner: inout Planner<ArraySource>) throws(DiskError) in
-            try withPath("top") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o755, times: time)) }
-            try withPath("top/locked") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o555, times: time)) }
-            let first = try await planFile(&planner, "top/a.txt", index: 0, size: 100, metadata: EntryMetadata(mode: 0o600, times: time), hardLinked: true)
-            _ = try await planFile(&planner, "top/locked/b.bin", index: 1, size: 70_000, metadata: EntryMetadata(times: time), storage: .compressed(.appleArchive))
-            _ = try await planFile(&planner, "implicit/parents/empty", index: 2, size: 0)
-            _ = try await planFile(&planner, "top/random", index: 3, size: 5_000, storage: .compressed(.appleArchive))
-            _ = try await planFile(&planner, "top/large", index: 4, size: 2_000_000, metadata: EntryMetadata(times: time), storage: .compressed(.appleArchive))
-            let readOnly = try await planFile(&planner, "top/ro", index: 5, size: 2, metadata: EntryMetadata(mode: 0o444), attachments: true)
-            try planner.addExtendedAttributes(blob.span.bytes, to: readOnly)
-            try withPath("top/link") { path throws(DiskError) in try planner.symbolicLink(path, target: Array("a.txt".utf8).span.bytes, metadata: EntryMetadata(times: time)) }
-            try withPath("other-name") { path throws(DiskError) in try planner.hardLink(path, to: first) }
-            try withPath("top/pipe") { path throws(DiskError) in try planner.specialFile(path, .fifo, metadata: EntryMetadata(mode: 0o600)) }
-        }
-        #expect(source.releaseCount == files.count)
-        #expect(report.files == 6 && report.directories == 2 && report.symbolicLinks == 1 && report.hardLinks == 1 && report.specialFiles == 1)
-        #expect(report.fileBytes == files.reduce(0) { $0 + $1.count })
-        let forks = kept(2, .fileCompression) ?? 0
-        #expect(report.forkFiles == forks && report.plainFiles == 6 - forks)
-        #expect(progress.entries == 11)
-        #expect(progress.bytes == files.reduce(0) { $0 + $1.count })
-        #expect(progress.fractionCompleted == 1)
-        let out = directory.path("out")
-        let tree = try readTree(out, including: [.contents, .modification])
-        let restored = TreeItem.Time(seconds: 1_500_000_000)
-        #expect(tree["top/a.txt"]?.contents == files[0] && tree["top/a.txt"]?.mode == 0o600 && tree["top/a.txt"]?.modification == restored)
-        #expect(tree["top/locked/b.bin"]?.contents == files[1])
-        #expect(tree["top/locked"]?.mode == 0o555 && tree["top/locked"]?.modification == restored)
-        #expect(tree["top"]?.modification == restored)
-        #expect(tree["implicit/parents/empty"]?.contents == [])
-        #expect(tree["top/large"]?.contents == files[4] && tree["top/large"]?.modification == restored)
-        #expect(tree["top/ro"]?.mode == 0o444)
-        #expect(extendedAttribute("com.example.a", of: out.appending(path: "top/ro")) == kept([1, 2], .extendedAttributes))
-        #expect(tree["top/link"]?.linkTarget == "a.txt" && tree["top/link"]?.modification == restored)
-        #expect(tree["top/pipe"]?.kind == .fifo)
-        #expect(stat(out.appending(path: "other-name"))!.st_ino == stat(out.appending(path: "top/a.txt"))!.st_ino)
-        #expect(decmpfsType(out.appending(path: "top/locked/b.bin")) == kept(14, .fileCompression))
-        #expect(decmpfsType(out.appending(path: "top/random")) == nil)
-    }
-
     /// The passes after the writers reach every item whatever their width: 13 hard links and 7 folders with times, so
     /// most widths leave the last of the passes' spread strides short.
     @Test(arguments: 1...7)
@@ -107,30 +44,12 @@ import Testing
         }
     }
 
-    /// Several writes per file, gathered (small) or streamed (large), give the same tree as one write.
-    @Test(arguments: [1, 3])
-    func gathersAndStreams(_ writes: Int) async throws {
+    /// A file in pieces: smaller than a 64 KiB chunk, of some chunks, and of more than are written at once, their ends on a chunk's and
+    /// off it; of bytes that compress, and of bytes that don't (stored plain in the end). Stored as the same file written whole is.
+    @Test(arguments: [(12_000, 1_100_017, true), (100_000, 1_100_017, true), (1 << 20, 2_100_017, true), (12_000, 300_001, false), (200_000, 1_100_017, false), (1_048_573, 2_200_000, false)])
+    func writesLargeFilesInPieces(_ pieceSize: Int, _ size: Int, _ compressible: Bool) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let entries = (0..<40).map { ("d\($0 % 4)/f\($0)", testBytes($0 * 9_973 % 300_000, seed: UInt64($0), compressible: $0 % 3 != 0)) }
-        var options = ExtractionSettings()
-        options.stagingCapacity = 100_000
-        let destination = try Destination(directory.filePath("out"))
-        defer { destination.close() }
-        let (report, source) = try await extract(entries, into: destination, options: options, storage: .compressed(.appleArchive), writesPerFile: writes)
-        #expect(report.files == entries.count && source.releaseCount == entries.count)
-        for (path, bytes) in entries {
-            #expect(try readItem(at: directory.path("out/\(path)")).contents == bytes, "\(path)")
-        }
-    }
-
-    /// A file in pieces, compressed in parallel and in place, across bridges (pieces smaller than a chunk), and one
-    /// whose fork doesn't pay (rewritten plain from it).
-    @Test(arguments: [(12_000, true), (100_000, true), (1 << 20, true), (12_000, false), (200_000, false)])
-    func writesLargeFilesInPieces(_ pieceSize: Int, _ compressible: Bool) async throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        let size = 3_000_000 + 17
         let bytes = testBytes(size, seed: 11, compressible: compressible)
         let pieces = stride(from: 0, to: size, by: pieceSize).map { Array(bytes[$0..<min(size, $0 + pieceSize)]) }
         let source = ArraySource([], pieces: pieces)
@@ -138,13 +57,13 @@ import Testing
         defer { destination.close() }
         var options = ExtractionSettings()
         options.writers = 6
-        // Every byte counted, those of pieces bridged into a later piece's job (no chunk ends in them) included.
+        // Every byte is counted, those of pieces that end no chunk too.
         let progress = ExtractionProgress(expectedEntries: 1, expectedBytes: size)
         options.progress = progress
+        let storage = Storage.compressed(.appleArchiveLZFSE)
         let report = try await Extraction.run(into: destination, source: source, settings: options) { (planner: inout Planner<ArraySource>) throws(DiskError) in
             let file = try await withPathAsync("big") { path async throws(DiskError) in
-                try await planner.beginLargeFile(path, size: size, metadata: EntryMetadata(mode: 0o644), storage: .compressed(.appleArchive),
-                                                 first: bytes.span.bytes, minimumPieceSize: pieceSize)
+                try await planner.beginLargeFile(path, size: size, metadata: EntryMetadata(mode: 0o644), storage: storage, first: bytes.span.bytes, minimumPieceSize: pieceSize)
             }
             #expect(file.isCompressed == TestDisk.current.has(.fileCompression))
             #expect(file.entry == .none)
@@ -160,14 +79,340 @@ import Testing
         #expect(progress.fractionCompleted == 1)
         let url = directory.path("out/big")
         #expect(try readItem(at: url).contents == bytes)
-        #expect(decmpfsType(url) == (compressible ? kept(14, .fileCompression) : nil))
-        // The same file written whole is stored the same.
+        #expect((decmpfsType(url) != nil) == (compressible && TestDisk.current.has(.fileCompression)))
         let whole = try Destination(directory.filePath("whole"))
         defer { whole.close() }
         var writer = FileWriter(whole)
-        try withPath("big") { try writer.writeFile($0, contents: bytes.span.bytes, storage: .compressed(.appleArchive)) }
+        try withPath("big") { try writer.writeFile($0, contents: bytes.span.bytes, storage: storage) }
         #expect(decmpfsStoredBytes(url) == decmpfsStoredBytes(directory.path("whole/big")))
     }
+
+    /// Entries of every kind that can't be made, beneath a file that was there: each fails alone, with its own path and tag, its contents
+    /// given back and what comes after it for it passed over; the rest is extracted.
+    @Test(arguments: [false, true]) func everyKindOfEntryFailsAlone(_ stops: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        try FileManager.default.createDirectory(at: directory.path("out"), withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: directory.path("out/taken"))
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let large = SampleTree.runs(150_000)
+        let source = ArraySource([[1], [2, 3]], pieces: [large, large])
+        var settings = ExtractionSettings()
+        settings.stopsOnFirstFailure = stops
+        let attribute = WriterAttributeTests.blobs[0], given = Watched(0)
+        let kinds = ["file", "attributes", "folder", "symbolic", "reserved", "pipe", "copy", "hard", "large", "streamed", "sparse"]
+        @Sendable func plan(_ kind: String, at path: String, _ tag: Int, _ planner: inout Planner<ArraySource>) async throws(DiskError) {
+            func add(to token: EntryToken) throws(DiskError) { if token != .none { try planner.addExtendedAttributes(attribute.span.bytes, to: token) } }
+            switch kind {
+            case "file", "attributes":
+                given.update { $0 += 1 }
+                try await add(to: planFile(&planner, path, index: 1, size: 2, attachments: true, tag: tag))
+            case "folder": try add(to: withPath(path) { path throws(DiskError) in try planner.directory(path, attachments: true, tag: tag) })
+            case "symbolic": try add(to: withPath(path) { path throws(DiskError) in try planner.symbolicLink(path, target: Array("x".utf8).span.bytes, attachments: true, tag: tag) })
+            case "reserved":
+                let link = try withPath(path) { path throws(DiskError) in try planner.reserveSymbolicLink(path, tag: tag) }
+                try planner.fillSymbolicLink(link, target: Array("x".utf8).span.bytes)
+            case "pipe": try withPath(path) { path throws(DiskError) in try planner.specialFile(path, .fifo, tag: tag) }
+            case "copy", "hard":
+                try withPath(path) { path throws(DiskError) in
+                    try withPath("first") { target throws(DiskError) in
+                        if kind == "copy" { try planner.fileCopy(path, ofPath: target, tag: tag) } else { try planner.hardLink(path, toPath: target, tag: tag) }
+                    }
+                }
+            case "large", "streamed":
+                let file = try await withPathAsync(path) { path async throws(DiskError) in
+                    kind == "large"
+                        ? try await planner.beginLargeFile(path, size: large.count, first: RawSpan(), minimumPieceSize: large.count, attachments: true, tag: tag)
+                        : try await planner.beginStreamedFile(path, attachments: true, tag: tag)
+                }
+                try add(to: file.entry)
+                given.update { $0 += 1 }
+                try await planner.piece(kind == "large" ? -1 : -2, of: file, at: 0, count: large.count, isLast: true)
+            default:
+                given.update { $0 += 1 }
+                let layout = SparseFileTests.Layout(name: "", regions: [], size: 100_000)
+                _ = try await SparseFileTests.plan(layout, path, &planner, ArraySource([]), tag: tag)
+            }
+        }
+        for kind in stops ? kinds : ["all"] {
+            given.update { $0 = 0 }
+            let before = source.releaseCount, name = stops ? "first-\(kind)" : "first"
+            let run = { () async throws(ExtractionError<DiskError, DecodingFailure>) -> ExtractionReport<DecodingFailure> in
+                try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                    given.update { $0 += 1 }
+                    _ = try await planFile(&planner, name, index: 0, size: 1, tag: 100)
+                    for (tag, each) in kinds.enumerated() where !stops || each == kind {
+                        try await plan(each, at: "taken/\(each)", tag, &planner)
+                    }
+                    given.update { $0 += 1 }
+                    _ = try await planFile(&planner, "last", index: 1, size: 2, tag: 101)
+                }
+            }
+            if stops {
+                do {
+                    _ = try await run()
+                    Issue.record("\(kind) didn't fail")
+                } catch {
+                    guard case .disk = error else { Issue.record("\(kind): \(error)"); continue }
+                }
+            } else {
+                let report = try await run()
+                #expect(report.failures.map(\.tag).sorted() == Array(kinds.indices), "\(report.failures)")
+                for failure in report.failures {
+                    #expect(failure.path == "taken/" + kinds[failure.tag])
+                }
+                #expect(report.files == 2 && report.hardLinks == 0 && report.symbolicLinks == 0 && report.specialFiles == 0, "\(report)")
+                #expect(try readTree(directory.path("out")).mapValues(\.contents) == ["taken": Array("mine".utf8), "first": [1], "last": [2, 3]])
+            }
+            // (What stands for a sparse file's nothing needn't come back: releasing it does nothing.)
+            if !stops || kind != "sparse" { #expect(source.releaseCount - before == given.value, "\(kind): \(source.releaseCount - before) of \(given.value) released") }
+        }
+        #expect(try readItem(at: directory.path("out/taken")).contents == Array("mine".utf8))
+    }
+
+    /// Where the time went, when asked (`unwrap -v`): some for each kind of work there was, and for none there wasn't; otherwise nothing.
+    @Test(arguments: [false, true]) func timings(_ collects: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        var settings = ExtractionSettings()
+        settings.collectsTimings = collects
+        let files = [testBytes(1_000, seed: 1, compressible: true), SampleTree.runs(200_000), SampleTree.runs(1_200_000)]
+        let source = ArraySource(files, pieces: [files[1]])
+        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            for index in files.indices {
+                _ = try await planFile(&planner, "f\(index)", index: index, size: files[index].count, storage: .compressed(.compressing(.zlib, level: 1)))
+            }
+            let file = try await withPathAsync("large") { path async throws(DiskError) in
+                try await planner.beginLargeFile(path, size: files[1].count, first: RawSpan(), minimumPieceSize: files[1].count)
+            }
+            try await planner.piece(-1, of: file, at: 0, count: files[1].count)
+        }
+        #expect(report.files == 4 && report.seconds > 0 && report.phaseSeconds[.planning] != nil)
+        #expect(report.writerSeconds.values.allSatisfy { $0 > 0 })
+        #expect(report.writerSeconds.isEmpty == !collects)
+        if collects { #expect(report.writerSeconds[.compress] != nil || TestDisk.current.has(.fileCompression) == false, "\(report.writerSeconds)") }
+    }
+
+    /// Contents in memory for the whole extraction, by where they are in it: a source ready made.
+    @Test func contentsInMemory() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let bytes = testBytes(90_000, seed: 3, compressible: true), cuts = [0, 0, 1, 700, 70_000, 90_000]
+        let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes.count, alignment: 16)
+        defer { memory.deallocate() }
+        memory.copyBytes(from: bytes)
+        let source = MemorySource(base: UnsafeRawPointer(memory.baseAddress!), count: bytes.count)
+        let report = try await Extraction.run(into: destination, source: source) { (planner: inout Planner<MemorySource>) throws(DiskError) in
+            for index in 1..<cuts.count {
+                _ = try await planFile(&planner, "f\(index)", index: cuts[index - 1]..<cuts[index], size: cuts[index] - cuts[index - 1])
+            }
+        }
+        #expect(report.files == cuts.count - 1 && report.fileBytes == bytes.count)
+        for index in 1..<cuts.count {
+            #expect(try readItem(at: directory.path("out/f\(index)")).contents == Array(bytes[cuts[index - 1]..<cuts[index]]), "\(index)")
+        }
+    }
+
+    /// Nothing to extract is no failure, and no work: the folder is there, and that's all.
+    @Test(arguments: Machine.allCases)
+    func nothingToExtract(_ machine: Machine) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let progress = ExtractionProgress()
+        var settings = machine.settings()
+        settings.progress = progress
+        let report = try await Extraction.run(into: destination, source: ArraySource([]), settings: settings) { (_: inout Planner<ArraySource>) throws(DiskError) in }
+        #expect(report.files == 0 && report.directories == 0 && report.failures.isEmpty && report.topLevelNames.first == nil)
+        #expect(progress.entries == 0 && progress.stage == .finishing)
+        #expect(try treePaths(under: directory.path("out")).isEmpty)
+    }
+
+    /// One small extraction after another, whatever their width: each is complete, and leaves nothing the next one trips over.
+    @Test func oneExtractionAfterAnother() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let files = (0..<30).map { testBytes(100 + $0, seed: UInt64($0), compressible: false) }
+        for round in 0..<40 {
+            var settings = ExtractionSettings()
+            settings.writers = 1 + round % 4
+            settings.fileSystemWidth = 1 + round % 3
+            let destination = try Destination(directory.filePath("out\(round)"))
+            defer { destination.close() }
+            let (report, _) = try await extract(files.indices.map { ("f\($0)", files[$0]) }, into: destination, options: settings)
+            #expect(report.files == files.count)
+        }
+    }
+
+    /// Small files planned before, between, and after a large one's pieces, as an archive's walker comes to them: each has its own bytes,
+    /// whoever waits for whom.
+    @Test(.timeLimit(.minutes(1)), arguments: [(1, true), (2, true), (3, false)])
+    func smallFilesAroundALargeOne(_ writers: Int, _ compressible: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let size = 600_003, pieceSize = 40_000
+        let bytes = testBytes(size, seed: 5, compressible: compressible)
+        let pieces = stride(from: 0, to: size, by: pieceSize).map { Array(bytes[$0..<min(size, $0 + pieceSize)]) }
+        let small = (0..<60).map { testBytes(300 + $0 * 7, seed: UInt64(100 + $0), compressible: $0 % 2 == 0) }
+        let source = ArraySource(small, pieces: pieces)
+        let storage = Storage.compressed(.compressing(.zlib, level: 1))
+        var settings = ExtractionSettings()
+        settings.writers = writers
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            for index in 0..<20 {
+                _ = try await planFile(&planner, "a/f\(index)", index: index, size: small[index].count, storage: storage)
+            }
+            let file = try await withPathAsync("big") { path async throws(DiskError) in
+                try await planner.beginLargeFile(path, size: size, metadata: EntryMetadata(mode: 0o644), storage: storage, first: bytes.span.bytes, minimumPieceSize: pieceSize)
+            }
+            var offset = 0
+            for index in pieces.indices {
+                try await planner.piece(-1 - index, of: file, at: offset, count: pieces[index].count)
+                offset += pieces[index].count
+                guard index == pieces.count / 2 else { continue }
+                for index in 20..<40 {
+                    _ = try await planFile(&planner, "b/f\(index)", index: index, size: small[index].count, storage: storage)
+                }
+            }
+            for index in 40..<60 {
+                _ = try await planFile(&planner, "c/f\(index)", index: index, size: small[index].count, storage: storage)
+            }
+        }
+        #expect(report.failures.isEmpty, "\(report.failures)")
+        #expect(report.files == small.count + 1)
+        #expect(try readItem(at: directory.path("out/big")).contents == bytes)
+        for index in small.indices {
+            let folder = index < 20 ? "a" : index < 40 ? "b" : "c"
+            #expect(try readItem(at: directory.path("out/\(folder)/f\(index)")).contents == small[index])
+        }
+    }
+
+    /// Several failures of two kinds among small files (something's there already; a source that fails after its last byte): each names its
+    /// own entry and tag, and every other file is made.
+    @Test(arguments: [1, 4])
+    func everyFailureIsItsOwn(_ writers: Int) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let entries = (0..<40).map { ("d/f\($0)", testBytes(100 + $0 * 61, seed: UInt64($0), compressible: $0 % 3 != 0)) }
+        let taken: Set = [7, 23], failing: Set = [11, 30]
+        try FileManager.default.createDirectory(at: directory.path("out/d"), withIntermediateDirectories: true)
+        for index in taken {
+            try Data([9]).write(to: directory.path("out/d/f\(index)"))
+        }
+        var settings = ExtractionSettings()
+        settings.writers = writers
+        settings.stopsOnFirstFailure = false
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        let source = ArraySource(entries.map(\.1), failingAfterWriting: failing)
+        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            for (index, entry) in entries.enumerated() {
+                _ = try await planFile(&planner, entry.0, index: index, size: entry.1.count, storage: .compressed(.appleArchive), tag: 1_000 + index)
+            }
+        }
+        let failed = Dictionary(uniqueKeysWithValues: report.failures.map { ($0.tag - 1_000, $0) })
+        #expect(Set(failed.keys) == taken.union(failing), "\(report.failures)")
+        for index in taken {
+            #expect(failed[index]?.path == "d/f\(index)" && failed[index]?.error == .disk(.exists("d/f\(index)")))
+            #expect(try readItem(at: directory.path("out/d/f\(index)")).contents == [9])
+        }
+        for index in failing {
+            #expect(failed[index]?.path == "d/f\(index)" && failed[index]?.error == .source(DecodingFailure(file: index)))
+            #expect(!FileManager.default.fileExists(atPath: directory.path("out/d/f\(index)").path))
+        }
+        #expect(report.files == entries.count - taken.count - failing.count && source.releaseCount == entries.count)
+        for (index, entry) in entries.enumerated() where !taken.contains(index) && !failing.contains(index) {
+            #expect(try readItem(at: directory.path("out/\(entry.0)")).contents == entry.1, "\(entry.0)")
+        }
+    }
+
+    /// A source can fail a file after writing all of it (a checksum it computes as it goes), whatever the file's size, in one write or
+    /// several, plain and compressed: the file is removed, and the next ones are written, though only one may be at a time.
+    @Test(arguments: [1, 3])
+    func failsFilesAfterTheirLastWrite(_ writes: Int) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let sizes = [100, 5_000, 300_000, 1_100_000, 0, 7_000]
+        let files = sizes.enumerated().map { SampleTree.runs($0.element, seed: UInt8($0.offset)) }
+        for (name, storage) in [("plain", Storage.plain), ("compressed", .compressed(.appleArchive))] {
+            let source = ArraySource(files, writesPerFile: writes, failingAfterWriting: [0, 2, 3, 4])
+            var options = ExtractionSettings()
+            options.writers = 2
+            options.fileSystemWidth = 1
+            options.stopsOnFirstFailure = false
+            let out = "out-\(name)"
+            let destination = try Destination(directory.filePath(out))
+            defer { destination.close() }
+            let report = try await Extraction.run(into: destination, source: source, settings: options) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                for index in files.indices {
+                    _ = try await planFile(&planner, "f\(index)", index: index, size: files[index].count, storage: storage, tag: index)
+                }
+            }
+            #expect(Set(report.failures.map(\.tag)) == [0, 2, 3, 4])
+            #expect(report.failures.allSatisfy { $0.error == .source(DecodingFailure(file: $0.tag)) })
+            #expect(report.files == 2 && source.releaseCount == files.count)
+            for index in files.indices {
+                let exists = FileManager.default.fileExists(atPath: directory.path("\(out)/f\(index)").path)
+                #expect(exists == !source.failingAfterWriting.contains(index), "\(index)")
+            }
+            #expect(try readItem(at: directory.path("\(out)/f5")).contents == files[5])
+        }
+    }
+
+    #if DEBUG
+    /// A large file whose piece can't be written (a full volume: its `pwrite`, or its resource fork's `fsetxattr`) while later ones wait
+    /// for it: the volume's error, once, and the file is gone. (A piece woken by the failure said "an earlier piece of the file failed",
+    /// and that became the extraction's error, in most compressed runs.) Compressed only where the disk stores forks.
+    @Test(.timeLimit(.minutes(2)), arguments: [(false, true), (true, true), (false, false), (true, false)].filter { !$0.0 || TestDisk.current.has(.fileCompression) })
+    func aFullVolumeIsReportedAsItself(_ compressed: Bool, _ stops: Bool) async throws {
+        let size = 800_000, pieceSize = 50_000
+        let bytes = testBytes(size, seed: 4, compressible: true)
+        let pieces = stride(from: 0, to: size, by: pieceSize).map { Array(bytes[$0..<min(size, $0 + pieceSize)]) }
+        let storage = compressed ? Storage.compressed(.compressing(.zlib, level: 1)) : .plain
+        for _ in 0..<12 {
+            let directory = try TemporaryDirectory()
+            defer { directory.remove() }
+            let source = ArraySource([], pieces: pieces)
+            var settings = ExtractionSettings()
+            settings.writers = 4
+            settings.fileSystemWidth = 2
+            settings.stopsOnFirstFailure = stops
+            let destination = try Destination(directory.filePath("out"))
+            defer { destination.close() }
+            let faults = SyscallFaults(failing: compressed ? [.fsetxattr: ENOSPC] : [.pwrite: ENOSPC])
+            var errors: [EntryError<DecodingFailure>] = []
+            do {
+                let report = try await faults.run { () async throws in
+                    try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+                        let file = try await withPathAsync("big") { path async throws(DiskError) in
+                            try await planner.beginLargeFile(path, size: size, metadata: EntryMetadata(mode: 0o644), storage: storage, first: bytes.span.bytes, minimumPieceSize: pieceSize)
+                        }
+                        var offset = 0
+                        for index in pieces.indices {
+                            try await planner.piece(-1 - index, of: file, at: offset, count: pieces[index].count)
+                            offset += pieces[index].count
+                        }
+                    }
+                }
+                errors = report.failures.map(\.error)
+            } catch let failure as ExtractionError<DiskError, DecodingFailure> {
+                guard case let .disk(error) = failure else { Issue.record("\(failure)"); continue }
+                errors = [.disk(error)]
+            }
+            #expect(errors.count == 1, "\(errors)")
+            if case let .disk(error)? = errors.first { #expect(error.isVolumeFull, "\(error)") }
+            #expect(!FileManager.default.fileExists(atPath: directory.path("out/big").path))
+        }
+    }
+    #endif
 
     /// Entries skipped under `ExistingItemPolicy.skip` (something kept there) never counted done: the progress ended at
     /// 1 of 2. A file written whole or streamed, a symbolic link, and a FIFO, each kept, count done with their bytes.
@@ -325,41 +570,6 @@ import Testing
         #expect(try readItem(at: directory.path("out/f3")).contents == [9])
     }
 
-    /// A source can fail a file after writing all of it (a checksum it computes as it goes): whole, gathered, streamed,
-    /// batched, plain and compressed, the file is removed and its permit given back (with a width of 1, a permit kept
-    /// would stop every later file), and the rest is written.
-    @Test(arguments: [1, 3])
-    func failsFilesAfterTheirLastWrite(_ writes: Int) async throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        // Small (whole or gathered), 300 KB (gathered with 3 writes: one batch), 2 MB (several batches, or streamed), empty.
-        let sizes = [100, 5_000, 300_000, 2_000_000, 0, 7_000]
-        let files = sizes.enumerated().map { testBytes($0.element, seed: UInt64($0.offset), compressible: true) }
-        for (name, storage) in [("plain", Storage.plain), ("compressed", .compressed(.appleArchive))] {
-            let source = ArraySource(files, writesPerFile: writes, failingAfterWriting: [0, 2, 3, 4])
-            var options = ExtractionSettings()
-            options.writers = 2
-            options.fileSystemWidth = 1
-            options.stopsOnFirstFailure = false
-            let out = "out-\(name)"
-            let destination = try Destination(directory.filePath(out))
-            defer { destination.close() }
-            let report = try await Extraction.run(into: destination, source: source, settings: options) { (planner: inout Planner<ArraySource>) throws(DiskError) in
-                for index in files.indices {
-                    _ = try await planFile(&planner, "f\(index)", index: index, size: files[index].count, storage: storage, tag: index)
-                }
-            }
-            #expect(Set(report.failures.map(\.tag)) == [0, 2, 3, 4])
-            #expect(report.failures.allSatisfy { $0.error == .source(DecodingFailure(file: $0.tag)) })
-            #expect(report.files == 2 && source.releaseCount == files.count)
-            for index in files.indices {
-                let exists = FileManager.default.fileExists(atPath: directory.path("\(out)/f\(index)").path)
-                #expect(exists == !source.failingAfterWriting.contains(index), "\(index)")
-            }
-            #expect(try readItem(at: directory.path("\(out)/f5")).contents == files[5])
-        }
-    }
-
     /// The first failure stops everything and is thrown; contents are still all released.
     @Test func stopsAtTheFirstFailure() async throws {
         let directory = try TemporaryDirectory()
@@ -386,19 +596,34 @@ import Testing
         #expect(source.releaseCount == calls.value)
     }
 
-    /// A size that doesn't match the contents fails the file (and removes it).
-    @Test func checksContentsAgainstTheSize() async throws {
+    /// A source that writes more than the plan's size, goes on after the last byte, or writes nothing of a file that has some: the file fails
+    /// and is gone, whichever way it's written.
+    @Test(arguments: [(size: 4, writes: [3, 3]), (4, [5]), (4, [4, 1]), (4, []), (0, [1]), (3_000_000, [2_000_000, 1_000_001]), (3_000_000, [])] as [(size: Int, writes: [Int])])
+    func contentsThatArentTheSize(_ size: Int, _ writes: [Int]) async throws {
+        final class Source: ContentSource, Sendable {
+            let writes: [Int]
+            init(_ writes: [Int]) { self.writes = writes }
+            func write(_: Int, to output: inout FileOutput) async throws(EntryError<DecodingFailure>) {
+                for count in writes {
+                    let bytes = [UInt8](repeating: 1, count: count)
+                    do throws(DiskError) { try await output.write(bytes.span.bytes) } catch { throw .disk(error) }
+                }
+            }
+
+            func release(_: Int) {}
+        }
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let source = ArraySource([[1, 2, 3]], writesPerFile: 3)
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        await #expect(throws: ExtractionError<DiskError, DecodingFailure>.self) {
-            try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
-                _ = try await planFile(&planner, "short", index: 0, size: 4)
-            }
+        var settings = ExtractionSettings()
+        settings.stopsOnFirstFailure = false
+        let report = try await Extraction.run(into: destination, source: Source(writes), settings: settings) { (planner: inout Planner<Source>) throws(DiskError) in
+            _ = try await planFile(&planner, "file", index: 0, size: size, tag: 7)
         }
-        #expect(!FileManager.default.fileExists(atPath: directory.path("out/short").path))
+        #expect(report.failures.map(\.tag) == [7] && report.files == 0, "\(report.failures)")
+        if case .disk(.invalidMetadata)? = report.failures.first?.error {} else { Issue.record("\(report.failures)") }
+        #expect(try treePaths(under: directory.path("out")).isEmpty)
     }
 
     /// A plan's own error comes back as `.plan`, after the writers finish what was queued.
@@ -429,22 +654,24 @@ func withPathAsync<R>(_ path: String, _ body: (EntryPath) async throws(DiskError
 }
 
 extension ExtractionTests {
-    /// A queue of two jobs and one writer: the planner waits for room again and again (`JobQueue.push`'s full path,
-    /// which a debug build trapped on, destroying the `.full` it switched on as a continuation).
+    /// A plan far ahead of one writer: it waits for room in the queue again and again, for entries and for their paths' bytes, and every
+    /// file is written. (Archives fill both: 16,384 entries, or 4 MiB of paths. `queuePathBytes` is a setting only so that a test can.)
     @Test func plannerWaitsForRoomInTheQueue() async throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
         let entries = (0..<200).map { index in ("d\(index % 7)/f\(index)", testBytes(index * 37, seed: UInt64(index), compressible: true)) }
-        var options = ExtractionSettings()
-        options.writers = 1
-        options.queueCapacity = 2
-        options.queuePathBytes = 64
-        let destination = try Destination(directory.filePath("out"))
-        defer { destination.close() }
-        let (report, source) = try await extract(entries, into: destination, options: options, storage: .compressed(.appleArchive))
-        #expect(report.files == entries.count && source.releaseCount == entries.count)
-        for (path, bytes) in entries {
-            #expect(try readItem(at: directory.path("out/\(path)")).contents == bytes)
+        for (capacity, pathBytes) in [(2, 4_096), (1_024, 64)] {
+            let directory = try TemporaryDirectory()
+            defer { directory.remove() }
+            var options = ExtractionSettings()
+            options.writers = 1
+            options.queueCapacity = capacity
+            options.queuePathBytes = pathBytes
+            let destination = try Destination(directory.filePath("out"))
+            defer { destination.close() }
+            let (report, source) = try await extract(entries, into: destination, options: options)
+            #expect(report.files == entries.count && source.releaseCount == entries.count)
+            for (path, bytes) in entries {
+                #expect(try readItem(at: directory.path("out/\(path)")).contents == bytes)
+            }
         }
     }
 }

@@ -11,31 +11,32 @@ import Glibc
 
 /// How extracted files are stored.
 public enum DiskCompressionMode: Sendable, Hashable {
-    /// As the archive asks (`AFT`): APFS-compressed files, as Apple's extractor writes them (the default).
+    /// As the archive asks (`AFT`): APFS-compressed with its codec, as Apple's extractor does, where that saves space on the disk (the
+    /// default).
     case archived
     /// Uncompressed files: the fastest to write.
     case none
-    /// Every file APFS-compressed with `codec` where that saves space, whatever the archive asks: `aa extract`'s rules
-    /// (in the attribute when one chunk fits it, except LZVN; a resource fork when under 93% of the file's bytes).
+    /// Every file APFS-compressed with `codec` where that saves space on the disk, whatever the archive asks (Disk's
+    /// `StoragePolicy.compressing(_:level:)`).
     /// `level` is zlib's, 1–9 (`nil`: 6); the other codecs have none.
     case compressed(DiskCodec, level: Int? = nil)
 
-    /// The choices offered, from the fastest to extract to the smallest on disk; each saves more space than the one
-    /// before for more time (Xcode 27.3 beta 2's `.aea`: 4.9 s and 10.7 GB uncompressed, 7.4 s and 4.2 GB LZBITMAP,
-    /// 7.6 s and 3.9 GB LZFSE, 8.5 s and 3.86 GB zlib at 6; NativeAEA/RESULTS.md, 2026-12-05). Not among them: LZVN
+    /// The choices offered, from the least work to the smallest on disk (LZ4's files only macOS 27 and later read); each saves more space than
+    /// the one before for more CPU time (Xcode 27.3's `.aea`: 73 s and 10.7 GB uncompressed, 82 s and 5.0 GB LZ4, 96 s and 4.3 GB LZBITMAP,
+    /// 120 s and 4.0 GB LZFSE, 136 s and 3.9 GB zlib at 6; NativeAEA/RESULTS.md, 2027-01-01). Not among them: LZVN
     /// (slower than LZFSE and larger than LZBITMAP), zlib at 9 (3 s more than 6 for no space), zlib at 1 (LZBITMAP's
     /// time, but larger than LZFSE and slowest to read back, with every zlib level).
-    public static let choices: [DiskCompressionMode] = [.none, .compressed(.lzbitmap), .compressed(.lzfse), .compressed(.zlib)]
+    public static let choices: [DiskCompressionMode] = [.none, .compressed(.lz4), .compressed(.lzbitmap), .compressed(.lzfse), .compressed(.zlib)]
 
-    /// How a file is stored, for the `decmpfs` type the archive asks for (`AFT`): by `aa extract`'s rules for its
-    /// codec (Disk's `StoragePolicy.forArchivedType(_:)`; a `.xip`'s LZVN forks, which its walker asks for only over 16
-    /// KiB, by `xip --expand`'s), or by the codec chosen.
+    /// How a file is stored, for the `decmpfs` type the archive asks for (`AFT`): with its codec (Disk's
+    /// `StoragePolicy.forArchivedType(_:asAppleArchive:)`; a `.xip`'s LZVN forks, which its walker asks for only over 16 KiB, by
+    /// `xip --expand`'s rules), or with the codec chosen.
     @inline(__always)
-    func storage(_ archived: UInt32?) -> Storage {
+    func storage(_ archived: UInt32?, asAppleArchive: Bool) -> Storage {
         switch self {
         case .none: return .plain
         case .archived:
-            guard let archived, let policy = StoragePolicy.forArchivedType(archived) else { return .plain }
+            guard let archived, let policy = StoragePolicy.forArchivedType(archived, asAppleArchive: asAppleArchive) else { return .plain }
             return .compressed(policy)
         case let .compressed(codec, level):
             return .compressed(.compressing(codec, level: level))
@@ -44,7 +45,7 @@ public enum DiskCompressionMode: Sendable, Hashable {
 }
 
 extension DiskCompressionMode: RawRepresentable {
-    /// `archived`, `none`, a codec's name (`lzbitmap`, `lzfse`, `lzvn`, `zlib`), or zlib with its level (`zlib1` through
+    /// `archived`, `none`, a codec's name (`lz4`, `lzbitmap`, `lzfse`, `lzvn`, `zlib`), or zlib with its level (`zlib1` through
     /// `zlib9`).
     public init?(rawValue: String) {
         switch rawValue {
@@ -52,6 +53,7 @@ extension DiskCompressionMode: RawRepresentable {
         case "none": self = .none
         case "lzbitmap": self = .compressed(.lzbitmap)
         case "lzfse": self = .compressed(.lzfse)
+        case "lz4": self = .compressed(.lz4)
         case "lzvn": self = .compressed(.lzvn)
         case "zlib": self = .compressed(.zlib)
         default:
@@ -70,6 +72,7 @@ extension DiskCompressionMode: RawRepresentable {
             switch codec {
             case .lzbitmap: "lzbitmap"
             case .lzfse: "lzfse"
+            case .lz4: "lz4"
             case .lzvn: "lzvn"
             case .zlib: level.map { "zlib\($0)" } ?? "zlib"
             }
@@ -78,7 +81,7 @@ extension DiskCompressionMode: RawRepresentable {
 
     /// Every name ``init(rawValue:)`` takes.
     public static var allRawValues: [String] {
-        ["archived", "none", "lzbitmap", "lzfse", "lzvn", "zlib"] + (1...9).map { "zlib\($0)" }
+        ["archived", "none", "lz4", "lzbitmap", "lzfse", "lzvn", "zlib"] + (1...9).map { "zlib\($0)" }
     }
 }
 
@@ -121,6 +124,12 @@ public struct AEAExtractionOptions: Sendable {
     public var disk: ExtractionSettings
     /// How files are stored: compressed as the archive asks, or not.
     public var diskCompression = DiskCompressionMode.archived
+    /// With ``DiskCompressionMode/archived``: which files are compressed by `aa extract`'s own rules, so that the bytes on the disk are
+    /// its, for tests that compare the two. It compresses tens of thousands of Xcode's small files for no space.
+    package var storesAsAppleArchive = false
+    /// Whether a compressed file of independent units (`.xz` blocks, lzip members) is written in no order, as they're decoded, wherever it can be: tests'. ``CompressedFile``
+    /// chooses otherwise.
+    package var prefersPieces = false
     /// What happens to an entry where a file or link already is. Existing directories are reused.
     public var existingItems = ExistingItemPolicy.fail
     /// Restore the archived owner and group (root only).
@@ -794,6 +803,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     private var nameMask = 0
     private var nameBase = 0
     private let mode: DiskCompressionMode
+    private let storesAsAppleArchive: Bool
     private let restoresOwnership: Bool
     private let restoresDestinationMetadata: Bool
     private let stopsOnFirstFailure: Bool
@@ -873,6 +883,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         self.pool = pool
         holder = SegmentContents(pool: pool)
         mode = options.diskCompression
+        storesAsAppleArchive = options.storesAsAppleArchive
         restoresOwnership = options.restoresOwnership
         restoresDestinationMetadata = options.restoresDestinationMetadata
         stopsOnFirstFailure = options.disk.stopsOnFirstFailure
@@ -1014,7 +1025,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                     cluster = id
                 }
                 metadata = Self.metadata(entry, owner: restoresOwnership)
-                storage = mode.storage(entry.diskCompression)
+                storage = mode.storage(entry.diskCompression, asAppleArchive: storesAsAppleArchive)
                 attachments = hasBlobs
                 acceptsBlobs = hasBlobs
                 planned.addEntry(fileBytes: UInt64(entry.storedDataByteCount))
@@ -1508,6 +1519,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     /// Where this walk's buffers' names start (``SegmentContents``).
     private var nameBase = 0
     private let mode: DiskCompressionMode
+    private let storesAsAppleArchive: Bool
     private let restoresOwnership: Bool
     let maximumMetadataByteCount: Int
     var diskCompression: DiskCompressionCounts
@@ -1551,6 +1563,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         self.byHeader = byHeader
         self.late = late
         mode = options.diskCompression
+        storesAsAppleArchive = options.storesAsAppleArchive
         restoresOwnership = options.restoresOwnership
         maximumMetadataByteCount = options.maximumMetadataByteCount
         self.diskCompression = diskCompression
@@ -1601,7 +1614,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         metadata = ExtractionSink.metadata(entry, owner: restoresOwnership)
         // A file in several members is stored plain, as the first walk stores one: its pieces end where the members do.
         isContinued = entry.mayContinue
-        storage = isContinued ? .plain : mode.storage(entry.diskCompression)
+        storage = isContinued ? .plain : mode.storage(entry.diskCompression, asAppleArchive: storesAsAppleArchive)
         diskCompression.count(entry.diskCompression)
         largeFile = nil
         token = .none

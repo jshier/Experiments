@@ -4,8 +4,8 @@ internal import HTTPBytes
 
 /// What the tasks of an ``AsyncClient`` leave for its thread, in the order they leave it.
 ///
-/// The thread is woken by the first of several, while the lock is held: that's what has its queue still be there.
-final class AsyncClientMailbox: @unchecked Sendable {
+/// The thread is woken by the first of several, while the lock is held: that's what has its queue still be there. Tasks that run on it (``AsyncClient/executor``) leave theirs without.
+final class AsyncClientMailbox: TaskExecutor, @unchecked Sendable {
     enum Command {
         case start(AsyncRequest)
         /// Its reader has taken what there was, and it was held back.
@@ -26,13 +26,29 @@ final class AsyncClientMailbox: @unchecked Sendable {
     /// Why nothing is taken any more.
     private var failure: TransferError?
 
+    /// What tasks do on the client's thread.
+    private let jobs = LoopJobs()
+
+    func enqueue(_ job: consuming ExecutorJob) { jobs.leave(UnownedJob(job)) }
+
+    /// Has the tasks on the client's thread go on, those that were woken among them. For that thread, before it waits.
+    ///
+    /// - Returns: Whether there's something to take, or more for them to do.
+    func runJobs() -> Bool {
+        // Unsafe: a reference that isn't counted. Safe: the client's thread, which calls this, keeps the mailbox.
+        let hasJobs = unsafe jobs.run(on: asUnownedTaskExecutor())
+        lock.lock()
+        defer { lock.unlock() }
+        return hasJobs || !commands.isEmpty
+    }
+
     /// Leaves a command, or, once nothing is taken any more, has a request that was to start fail.
     func leave(_ command: Command) {
         lock.lock()
         let failure = failure
         if failure == nil {
             commands.append(command)
-            if commands.count == 1 { waker?.wake() }
+            if commands.count == 1, !jobs.isOnThread { waker?.wake() }
         }
         lock.unlock()
         guard let failure, case let .start(request) = command else { return }
@@ -45,6 +61,7 @@ final class AsyncClientMailbox: @unchecked Sendable {
         self.waker = waker
         if !commands.isEmpty { waker.wake() }
         lock.unlock()
+        jobs.open(waking: waker.wake)
     }
 
     /// Exchanges what has been left for `taken`, which is empty: its memory is used next.
@@ -63,6 +80,7 @@ final class AsyncClientMailbox: @unchecked Sendable {
         swap(&commands, &left)
         lock.unlock()
         for case let .start(request) in left { request.refuse(failure)?.wake() }
+        jobs.close()
     }
 }
 

@@ -3,6 +3,7 @@
 // another Mac (NativeArchives/RESULTS.md, "The sweeps behind the rules"). Widths take turns, so a drift in the machine's speed falls
 // on them all; `Tools/compare-runs` compares whole processes instead.
 import ArgumentParser
+import ArgumentParserMacros
 import BytesAsync
 import Darwin
 import Disk
@@ -64,6 +65,7 @@ private enum Width: Hashable, ExpressibleByArgument, CustomStringConvertible {
     }
 }
 
+@DirectParsing
 @main
 struct DecoderWidths: AsyncParsableCommand {
     static let configuration = CommandConfiguration(

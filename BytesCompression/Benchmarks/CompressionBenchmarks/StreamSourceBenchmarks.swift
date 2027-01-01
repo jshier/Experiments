@@ -55,6 +55,27 @@ final class StreamSourceFixture: @unchecked Sendable { // Made by one benchmark'
         return await Self.drain(source, original: checked ? original : nil)
     }
 
+    /// Takes every piece of an `.xz` stream as it comes (`UnorderedStreamSource`), as ``decode(parallel:decoders:checked:)`` takes its blocks in order.
+    func decodePieces(decoders: Int = allCores, checked: Bool = false) async -> (count: Int, matches: Bool) {
+        guard let source = UnorderedStreamSource.make(
+            stage: MemoryFileStage(bytes: compressed), format: format, file: 0..<compressed.count, decoders: decoders, budget: 2 << 30, evenIfSlower: true
+        ) else { return (0, false) }
+        let original = original
+        return await source.withDecoding {
+            var count = 0
+            var matches = true
+            while let piece = try? await source.nextPiece() {
+                if checked {
+                    let bytes = source.bytes(of: piece), expected = original.span.bytes
+                    matches = matches && bytes.bytesEqual(expected.extracting(piece.offset..<(piece.offset + piece.count)))
+                }
+                count += piece.count
+                source.release(piece)
+            }
+            return (count, matches)
+        }
+    }
+
     static func drain(_ source: some StreamingBlockSource<StreamBenchmarkFailure>, original: [UInt8]?) async -> (count: Int, matches: Bool) {
         let pool = source.pool
         return await source.withDecoding { _ in
@@ -188,6 +209,37 @@ func registerStreamSourceBenchmarks() {
                     precondition(count == fixture.original.count && matches, "\(name): wrong result")
                 }
             }
+        }
+    }
+}
+
+/// The same `.xz` stream's blocks handed out as they're decoded, in no order (`UnorderedStreamSource`), beside `Stream source xz 32 MiB`'s two rows. (What it's for is blocks of
+/// 24 to 192 MiB and a file to write them to: RESULTS.md, 2027-01-01.)
+func registerUnorderedSourceBenchmarks() {
+    let fixture = Lazy { StreamSourceFixtures.fixture("xz", megabytes: 32) }
+    Benchmark("Stream source xz 32 MiB: pieces", configuration: StreamSourceFixtures.timing(megabytes: 32)) { (benchmark: Benchmark) async in
+        let fixture = fixture.value
+        for _ in benchmark.scaledIterations {
+            await blackHole(fixture.decodePieces())
+        }
+    } setup: {
+        let fixture = fixture.value
+        let (count, matches) = await fixture.decodePieces(checked: true)
+        precondition(count == fixture.original.count && matches, "pieces: wrong result")
+    }
+    // As the sources in order: the same mallocs for 16 blocks as for 64, a piece each, so none for a piece or a block.
+    let decoders = 10
+    for megabytes in [8, 32] {
+        let fixture = Lazy { StreamSourceFixtures.fixture("xz", megabytes: megabytes) }
+        Benchmark("Allocations:Stream_xz_pieces_\(megabytes)MiB", configuration: StreamSourceFixtures.allocations) { (benchmark: Benchmark) async in
+            let fixture = fixture.value
+            for _ in benchmark.scaledIterations {
+                await blackHole(fixture.decodePieces(decoders: decoders))
+            }
+        } setup: {
+            let fixture = fixture.value
+            let (count, matches) = await fixture.decodePieces(decoders: decoders, checked: true)
+            precondition(count == fixture.original.count && matches, "pieces: wrong result")
         }
     }
 }

@@ -33,7 +33,7 @@ struct AnyOrderTests {
         options.chunkSize = 2048
         options.minimumSegment = 0
         options.maxDecoders = decoders
-        options.decodingMemory = chunks * options.chunkSize
+        options.decodingMemory = chunks * options.chunkSize!
         return options
     }
 

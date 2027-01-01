@@ -294,3 +294,145 @@ enum X25519Vectors {
         }
     }
 }
+
+#if HardwareCrypto && arch(arm64) && !Portable
+
+// MARK: - The field in vector registers, and the ladder that uses it
+
+@Suite struct Curve25519PairTests {
+    typealias Words = Curve25519FieldTests
+    typealias Limbs = [Int64]
+
+    static let minusOne: [UInt64] = [Words.p[0] - 1, .max, .max, .max >> 1]
+
+    /// Ten limbs' value mod p, limb i counting 2^⌈25.5 i⌉, by schoolbook steps.
+    static func value(_ limbs: Limbs) -> [UInt64] {
+        // What's positive and what's negative apart, each below 2²⁵⁶ · 2⁶⁴.
+        var sums = [[UInt64]](repeating: [0, 0, 0, 0], count: 2)
+        for (index, limb) in limbs.enumerated() {
+            let place = (51 * index + 1) / 2
+            var power: [UInt64] = [0, 0, 0, 0]
+            power[place / 64] = 1 << UInt64(place % 64)
+            let side = limb < 0 ? 1 : 0
+            sums[side] = Words.reduced(Words.product(power, [limb.magnitude], plus: sums[side]))
+        }
+        return Words.reduced(Words.product(sums[1], minusOne, plus: sums[0]))
+    }
+
+    static func times(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] { Words.reduced(Words.product(a, b)) }
+
+    static func pair(_ a: Limbs, _ b: Limbs) -> Curve25519Pair {
+        Curve25519Pair(limbs: InlineArray { Int32(a[$0]) }, InlineArray { Int32(b[$0]) })
+    }
+
+    static func limbs(_ pair: Curve25519Pair, _ element: Int) -> Limbs { let limbs = pair.limbs(element); return (0..<10).map { Int64(limbs[$0]) } }
+
+    /// Limbs at the ends of −`even`…`even` and −`odd`…`odd`: all at one end, the two in turn, one alone, and the last carries' places (1, 4, 6, 9) apart.
+    static func extremes(even: Int64, odd: Int64, negative: Bool = true) -> [Limbs] {
+        func limbs(_ sign: (Int) -> Int64) -> Limbs { (0..<10).map { ($0 % 2 == 0 ? even : odd) * (negative ? sign($0) : max(sign($0), 0)) } }
+        return [
+            limbs { _ in 1 }, limbs { _ in -1 }, limbs { _ in 0 }, limbs { $0 % 2 == 0 ? 1 : -1 }, limbs { $0 % 2 == 0 ? -1 : 1 }, limbs { $0 == 0 ? 1 : 0 },
+            limbs { $0 == 9 ? 1 : 0 }, limbs { $0 == 9 ? 1 : -1 }, limbs { $0 == 0 ? -1 : 1 }, limbs { $0 < 5 ? 1 : -1 }, limbs { $0 < 5 ? -1 : 1 },
+            limbs { [1, 4, 6, 9].contains($0) ? 1 : -1 }, limbs { $0 % 4 < 2 ? 1 : -1 },
+        ]
+    }
+
+    /// What a product's and a square's limbs may be (Curve25519Pair.swift), which the next operation's bounds start from.
+    static func isReduced(_ limbs: Limbs, least: Int64) -> Bool {
+        limbs.enumerated().allSatisfy { index, limb in limb >= least && limb < (1 << (index % 2 == 0 ? 26 : 25)) + 1 << 12 }
+    }
+
+    @Test func productsAtTheLimbsExtremes() {
+        let first = Self.extremes(even: 1 << 27 + 1 << 13, odd: 1 << 26 + 1 << 13), second = Self.extremes(even: 1 << 26, odd: 1 << 26)
+        for (i, f) in first.enumerated() {
+            for (j, g) in second.enumerated() {
+                // The neighbours beside them, so that neither element's products reach the other's.
+                let f2 = first[(i + 1) % first.count], g2 = second[(j + 3) % second.count]
+                let product = Self.pair(f, f2) * Self.pair(g, g2)
+                #expect(Self.value(Self.limbs(product, 0)) == Self.times(Self.value(f), Self.value(g)), "\(f) × \(g)")
+                #expect(Self.value(Self.limbs(product, 1)) == Self.times(Self.value(f2), Self.value(g2)), "\(f2) × \(g2)")
+                #expect(Self.isReduced(Self.limbs(product, 0), least: -1 << 12) && Self.isReduced(Self.limbs(product, 1), least: -1 << 12))
+            }
+        }
+    }
+
+    @Test func squaresAtTheLimbsExtremes() {
+        let values = Self.extremes(even: 1 << 26 + 1 << 12, odd: 1 << 25 + 1 << 12)
+        for (i, f) in values.enumerated() {
+            for f2 in [values[(i + 1) % values.count], values[(i + 4) % values.count]] {
+                let square = Self.pair(f, f2).squared
+                #expect(Self.value(Self.limbs(square, 0)) == Self.times(Self.value(f), Self.value(f)), "\(f)²")
+                #expect(Self.value(Self.limbs(square, 1)) == Self.times(Self.value(f2), Self.value(f2)), "\(f2)²")
+                #expect(Self.isReduced(Self.limbs(square, 0), least: 0) && Self.isReduced(Self.limbs(square, 1), least: 0))
+            }
+        }
+    }
+
+    @Test func productsByASharedFactor() {
+        let values = Self.extremes(even: 1 << 26 + 1 << 12, odd: 1 << 25 + 1 << 12, negative: false)
+        for u in Words.edges where u[3] < 1 << 63 {
+            let multiplier = Curve25519Multiplier(Words.field(u))
+            for (i, t) in values.enumerated() {
+                let product = multiplier.timesSecond(of: Self.pair(values[(i + 1) % values.count], t)), limbs = (0..<10).map { product[$0] }
+                #expect(Self.value(limbs) == Self.times(u, Self.value(t)), "\(u) × \(t)")
+                #expect(limbs.enumerated().allSatisfy { index, limb in limb >= 0 && limb < (1 << (index % 2 == 0 ? 26 : 25)) + 1 << 13 })
+            }
+        }
+    }
+
+    static func words(_ bytes: [UInt64]) -> InlineArray<4, UInt64> { [bytes[0], bytes[1], bytes[2], bytes[3]] }
+
+    /// The two ladders against each other.
+    static func laddersAgree(_ scalar: [UInt64], _ u: [UInt64]) -> Bool {
+        let lanes = X25519.multiplyAsBuilt(words(u), by: words(scalar)), general = X25519.multiplyInWords(words(u), by: words(scalar))
+        return (0..<4).allSatisfy { lanes[$0] == general[$0] }
+    }
+
+    /// u at the field's edges (not reduced, and with a top bit that's ignored, too), scalars of all zeros, all ones, and bits in turn.
+    @Test func laddersAtTheEdges() {
+        let scalars: [[UInt64]] = [[0, 0, 0, 0], [.max, .max, .max, .max], [0x5555_5555_5555_5555, 0xAAAA_AAAA_AAAA_AAAA, 0x3333_3333_3333_3333, 0x0F0F_0F0F_0F0F_0F0F]]
+        for (index, u) in Words.edges.enumerated() {
+            #expect(Self.laddersAgree(scalars[index % 3], u), "\(u)")
+        }
+    }
+
+    @Test func laddersOfRandomValues() {
+        var generator = SplitMix64(seed: 20_270_101)
+        for _ in 0..<8 {
+            let scalar = (0..<4).map { _ in generator.next() }, u = (0..<4).map { _ in generator.next() }
+            #expect(Self.laddersAgree(scalar, u), "\(scalar), \(u)")
+        }
+    }
+}
+
+@Suite(.bulk) struct Curve25519PairBulkTests {
+    @Test func laddersAgree() {
+        var generator = SplitMix64(seed: 255_19)
+        for turn in 0..<40_000 {
+            let scalar = (0..<4).map { _ in generator.next() }
+            var u = (0..<4).map { _ in generator.next() }
+            // Every fourth with limbs of all ones or all zeros, by a bit of the turn each.
+            if turn % 4 == 0 {
+                for limb in 0..<4 {
+                    u[limb] = turn >> (2 + limb) & 1 == 0 ? 0 : .max
+                }
+                u[0] ^= UInt64(turn % 128)
+            }
+            #expect(Curve25519PairTests.laddersAgree(scalar, u), "\(scalar), \(u)")
+        }
+    }
+
+    /// Limbs at random between their bounds.
+    @Test func productsOfRandomLimbs() {
+        var generator = SplitMix64(seed: 26_25)
+        func limbs(even: Int64, odd: Int64) -> [Int64] { (0..<10).map { $0 % 2 == 0 ? .random(in: -even...even, using: &generator) : .random(in: -odd...odd, using: &generator) } }
+        typealias Tests = Curve25519PairTests
+        for _ in 0..<20_000 {
+            let f = limbs(even: 1 << 27 + 1 << 13, odd: 1 << 26 + 1 << 13), g = limbs(even: 1 << 26, odd: 1 << 26)
+            let s = limbs(even: 1 << 26 + 1 << 12, odd: 1 << 25 + 1 << 12)
+            #expect(Tests.value(Tests.limbs(Tests.pair(f, s) * Tests.pair(g, s), 0)) == Tests.times(Tests.value(f), Tests.value(g)), "\(f) × \(g)")
+            #expect(Tests.value(Tests.limbs(Tests.pair(f.map { $0 / 4 }, s).squared, 1)) == Tests.times(Tests.value(s), Tests.value(s)), "\(s)²")
+        }
+    }
+}
+#endif

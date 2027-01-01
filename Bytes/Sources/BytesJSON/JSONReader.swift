@@ -46,8 +46,15 @@ public import Bytes
         guard text.byteCount <= JSONIndexer.maximumByteCount else { throw .limitExceeded }
         let nodes = unsafe room(for: JSONIndexer.capacity(forByteCount: text.byteCount, maximumDepth: maximumDepth))
         // Unsafe, here: nodes behind a pointer. Safe: there's the room the indexer asks for, and the memory stays while the view does, which this reader's next use ends.
-        if let characters = UTF8Span(validating: text) {
-            if unsafe JSONIndexer.index(text, maximumDepth: maximumDepth, maximumNodeCount: .max, into: nodes) != nil {
+        if JSONPasses.isFaster(for: text) {
+            // Its characters are checked from the first one on that isn't ASCII.
+            var asciiEnd = 0
+            if unsafe JSONPasses.index(text, maximumDepth: maximumDepth, maximumNodeCount: .max, into: nodes, asciiEnd: &asciiEnd) != nil,
+               asciiEnd == text.byteCount || UTF8Span(validating: text.extracting(asciiEnd...)) != nil {
+                return unsafe JSONView(text: text, isASCII: asciiEnd == text.byteCount, nodes: nodes, index: 0)
+            }
+        } else if let characters = UTF8Span(validating: text) {
+            if unsafe JSONIndexer.indexShort(text, maximumDepth: maximumDepth, maximumNodeCount: .max, into: nodes) != nil {
                 return unsafe JSONView(text: text, isASCII: characters.isKnownASCII, nodes: nodes, index: 0)
             }
         }

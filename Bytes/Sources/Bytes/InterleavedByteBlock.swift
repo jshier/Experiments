@@ -57,6 +57,10 @@ public struct InterleavedByteBlock: Sendable {
         #endif
     }
 
+    /// The bits that any of four neighbouring bytes has: whether all of the block is ASCII is ``ByteLanes/nonASCII`` of this, or of many blocks' combined with `|`.
+    @inlinable @inline(__always)
+    public var combinedBits: ByteLanes { ByteLanes((lanes0.vector | lanes1.vector) | (lanes2.vector | lanes3.vector)) }
+
     /// Each of the eight bits of every byte: all that ``mask(_:)`` could be asked, for the price of three or four masks.
     ///
     /// Where a loop needs ten masks or more, it's cheaper to work them out from these, 64 bytes an operation (Cameron's "parallel bit streams"): `b6 & b5 & ~b4 & …`.

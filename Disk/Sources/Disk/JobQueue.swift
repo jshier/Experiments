@@ -81,6 +81,12 @@ extension DiskError {
 /// busy consumer while another could be started: whichever job is queued next finds a consumer waiting, or one on its way
 /// that starts another when it takes a job. (One started at a time made a chain: with the thread pool busy, each waited
 /// its turn there only after the one before had, and again as they ended.)
+///
+/// Where consumers are faster than the producer, each push woke one: 5 µs of the producer's time, for which everybody waited (extracting
+/// small files). So the first consumer that finds nothing lingers for some microseconds before it sleeps (``lingerTurns``), one at a time,
+/// and takes what's pushed meanwhile; and those that sleep are woken one after another: a push wakes one unless one is on its way (a few jobs
+/// for each that is), and a consumer that takes a job while more are queued wakes the next before it works. While jobs are queued and
+/// consumers wait, one is always on its way: no job waits for a busy consumer.
 @safe
 final class JobQueue<Job: Sendable>: @unchecked Sendable {
     // Unchecked: `ring` and `paths` are written by the pusher and read by poppers only under `state`'s lock (their
@@ -101,12 +107,23 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         var closed = false
         /// Consumers started, or named to be (``Taken/starts``). The caller starts the first.
         var started = 1
-        var consumers: WaiterQueue<Continuation<Void, Never>>
+        var consumers: WaiterQueue<Continuation<Bool, Never>>
+        /// Consumers on their way: woken and not here yet, or lingering. While jobs are queued and consumers wait, there's always one.
+        var coming = 0
+        var isLingering = false
         var producers: WaiterQueue<Continuation<Void, Never>>
 
         /// Whether no job is queued.
         var isEmpty: Bool {
             count == 0
+        }
+
+        /// The consumer to wake now, if one waits and there are jobs for more than those on their way: for the first, any; for
+        /// another, four for each (one that's late, its core taken, keeps no more than that waiting).
+        mutating func nextToWake() -> Continuation<Bool, Never>? {
+            guard count > 4 * coming, let consumer = consumers.popFirst() else { return nil }
+            coming += 1
+            return consumer
         }
     }
 
@@ -117,9 +134,8 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     private let consumerLimit: Int
     private let paths: RawStorage
     private let pathCapacity: Int
-    /// The state's `count`, stored under the lock after every change, read without it by ``tryPop(pathInto:)``: a
-    /// writer with prepared files asks after every file, and finds nothing more often than not (with many writers, the
-    /// lock's contention). A stale zero only defers a job to the next `pop` (which locks); a stale count only locks.
+    /// The state's `count`, or -1 as it's closed: stored under the lock after every change, for who lingers (a hint: it looks again under the
+    /// lock).
     private let queued = Atomic<Int>(0)
     /// Nanoseconds producers waited for room.
     let pushWaitNanoseconds = Atomic<Int>(0)
@@ -195,7 +211,7 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         case added, full, closed
     }
 
-    private func offer(_ job: Job, _ address: UInt, _ pathCount: Int, _ state: inout State, waking consumer: inout Continuation<Void, Never>?) -> Offer {
+    private func offer(_ job: Job, _ address: UInt, _ pathCount: Int, _ state: inout State, waking consumer: inout Continuation<Bool, Never>?) -> Offer {
         if state.closed { return .closed }
         guard state.count < capacity, let start = reservePath(pathCount, &state) else { return .full }
         let slot = (state.head + state.count) % capacity
@@ -209,7 +225,7 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         state.pathUsed += pathCount
         state.count += 1
         queued.store(state.count, ordering: .relaxed)
-        consumer = state.consumers.popFirst()
+        consumer = state.nextToWake()
         return .added
     }
 
@@ -222,10 +238,18 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         // the caller keeps its bytes valid, until this returns.
         let address = UInt(bitPattern: path.baseAddress), pathCount = path.count
         while true {
-            var consumer: Continuation<Void, Never>?
-            switch state.withLock({ offer(job, address, pathCount, &$0, waking: &consumer) }) {
+            var consumer: Continuation<Bool, Never>?
+            // A consumer as fast as this holds the lock now and then, for a fraction of a microsecond: looked at again after a turn, a few times, before the
+            // kernel is asked to wait for it (two calls each time; a fifth of an archive's small stored files).
+            var offered: Offer?
+            for turn in 0..<4 {
+                if turn > 0 { pauseBriefly() }
+                offered = state.withLockIfAvailable { offer(job, address, pathCount, &$0, waking: &consumer) }
+                if offered != nil { break }
+            }
+            switch offered ?? state.withLock({ offer(job, address, pathCount, &$0, waking: &consumer) }) {
             case .added:
-                consumer.take()?.resume()
+                consumer.take()?.resume(returning: true)
                 return true
             case .closed:
                 return false
@@ -247,18 +271,43 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     /// two with a NUL between them) with a NUL after them; suspends while the queue is empty. `nil` once it's closed
     /// and empty.
     nonisolated(nonsending) func pop(pathInto pathBuffer: UnsafeMutableRawPointer) async -> Taken? {
+        // Whether this consumer is one on its way (``State/coming``), and whether it has lingered since it last had a job.
+        // (And whether it's the one that lingers: said and unsaid in the step that looks for a job, for one lock less.)
+        var isComing = false, lingered = false, isLingerer = false
         while true {
+            var consumer: Continuation<Bool, Never>?
             // Unsafe: the caller's buffer to `take`. Safe: the caller's contract, as `take` needs.
-            let take: Take = state.withLock { unsafe self.take(pathInto: pathBuffer, &$0) }
+            let take: Take = state.withLock { state in
+                if isComing { state.coming -= 1 }
+                if isLingerer { state.isLingering = false }
+                isComing = false
+                isLingerer = false
+                let lingers = state.isEmpty && !state.closed && !lingered && !state.isLingering
+                let take = unsafe self.take(pathInto: pathBuffer, &state)
+                if lingers {
+                    state.isLingering = true
+                    state.coming += 1
+                    isComing = true
+                    isLingerer = true
+                }
+                consumer = state.nextToWake()
+                return take
+            }
+            consumer.take()?.resume(returning: true)
             switch consume take {
             case let .job(taken, producer):
                 producer?.resume()
                 return taken
             case .done:
                 return nil
+            case .wait where isComing:
+                lingered = true
+                for _ in 0..<Self.lingerTurns where queued.load(ordering: .relaxed) == 0 {
+                    pauseBriefly()
+                }
             case .wait:
-                await wait(in: state) { state, continuation in
-                    if !state.isEmpty || state.closed { return () }
+                isComing = await wait(in: state) { state, continuation in
+                    if !state.isEmpty || state.closed { return false }
                     state.consumers.append(continuation.take()!)
                     return nil
                 }
@@ -266,22 +315,8 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         }
     }
 
-    /// The oldest job, as ``pop(pathInto:)`` takes it, if one is queued now; `nil` (never suspending) if none is, closed
-    /// or not. A writer holding prepared files takes its next job this way, and writes them before it waits.
-    func tryPop(pathInto pathBuffer: UnsafeMutableRawPointer) -> Taken? {
-        if queued.load(ordering: .relaxed) == 0 { return nil }
-        // Unsafe: the caller's buffer to `take`. Safe: the caller's contract, as `take` needs.
-        let take: Take = state.withLock { unsafe self.take(pathInto: pathBuffer, &$0) }
-        switch consume take {
-        case let .job(taken, producer):
-            producer?.resume()
-            return taken
-        case .done:
-            return nil
-        case .wait:
-            return nil
-        }
-    }
+    /// How often a consumer looks again before it sleeps, a microsecond apart: for about as long as waking one takes.
+    private static var lingerTurns: Int { 24 }
 
     /// Moves the oldest job out under the lock, its path into `pathBuffer` (``WriterCore/pathCapacity`` bytes) with a
     /// NUL after it, and picks the producer to wake at the low-water mark; or says why there's none.
@@ -320,17 +355,14 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
 
     /// No more jobs: waiting consumers finish once the queue is empty, and waiting producers give up.
     func close() {
-        // Consumers and producers alike are resumed with nothing: one queue of both, out of the lock.
-        let waiting = state.withLock { state -> WaiterQueue<Continuation<Void, Never>> in
-            guard !state.closed else { return state.consumers.removeAll() } // Empty: closing resumed them.
+        var producers = WaiterQueue<Continuation<Void, Never>>(capacity: 1)
+        let consumers = state.withLock { state -> WaiterQueue<Continuation<Bool, Never>> in
             state.closed = true
-            var all = state.consumers.removeAll()
-            var producers = state.producers.removeAll()
-            while let producer = producers.popFirst() {
-                all.append(producer)
-            }
-            return all
+            queued.store(-1, ordering: .relaxed)
+            producers = state.producers.removeAll()
+            return state.consumers.removeAll()
         }
-        waiting.resumeAll()
+        consumers.resumeAll(returning: false)
+        producers.resumeAll()
     }
 }

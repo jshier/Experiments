@@ -41,6 +41,45 @@ import Testing
         return try Fixture(directory: directory, file: MappedFile(path: directory.filePath("archive")), payload: payload, contents: contents)
     }
 
+    /// Contents given to a reader on its own thread, as the archive layer shows a file or a part of it: the range asked for and nothing
+    /// else, whatever the piece it starts in; the rest read too, for the checksum, unless the reader stops or has all it wanted.
+    @Test(arguments: [0, 1, 70_000, 200_017], [false, true])
+    func givesAPart(_ count: Int, stored: Bool) throws {
+        let contents = testBytes(count, seed: 5, compressible: true)
+        let fixture = try Self.fixture(contents, stored: stored)
+        defer { fixture.directory.remove() }
+        let pump = Self.pump()
+        func give(_ range: Range<Int>?, stopsAfter limit: Int = .max) throws(PayloadError) -> (given: [UInt8], crc: UInt32, outcome: ContentWindow.Outcome) {
+            var window = ContentWindow(range: range, size: count), crc = CRC32(), given: [UInt8] = []
+            let outcome = try pump.give(fixture.payload, of: fixture.file, part: 0..<count, into: &window, checksum: &crc, updates: true) { piece in
+                given.append(copying: piece)
+                return given.count < limit ? .continue : .stop
+            }
+            return (given, crc.value, outcome)
+        }
+        var crc = CRC32()
+        crc.update(contents.span.bytes)
+        let whole = try give(nil)
+        #expect(whole.given == contents && whole.crc == crc.value && whole.outcome == .continue)
+        for range in [0..<0, 0..<min(1, count), (count / 3)..<(count / 2), (count / 2)..<count, max(0, count - 1)..<count] {
+            let part = try give(range)
+            #expect(part.given == Array(contents[range]), "\(range)")
+            // All of it was read, so what was read can be vouched for; or it says that it stopped.
+            #expect(part.outcome == .rangeEnd || part.crc == crc.value, "\(range): \(part.outcome)")
+        }
+        if count > 0 {
+            let stopped = try give(nil, stopsAfter: 1)
+            #expect(stopped.outcome == .stop && stopped.given == Array(contents[..<stopped.given.count]))
+        }
+        // Of a size other than the archive says, or past the file's end: no contents to vouch for.
+        for payload in [Payload(range: fixture.payload.range, format: fixture.payload.format, size: count + 1), Payload(range: 0..<(fixture.file.count + 1), format: nil, size: fixture.file.count + 1)] {
+            #expect(throws: PayloadError.self) {
+                var window = ContentWindow(range: nil, size: payload.size), crc = CRC32()
+                _ = try pump.give(payload, of: fixture.file, part: 0..<payload.size, into: &window, checksum: &crc, updates: true) { _ in .continue }
+            }
+        }
+    }
+
     static func read(_ fixture: Fixture, _ payload: Payload? = nil, overlaps: Bool = true, with pump: PayloadPump) async throws(Failure) -> ([UInt8], UInt32, pieces: Int) {
         var bytes: [UInt8] = []
         var pieces = 0

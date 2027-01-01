@@ -241,6 +241,32 @@ import Unwrap
         }
     }
 
+    /// Settings' choice not to keep the archive's dates: everything is dated when it's expanded, and nothing else changes.
+    @Test(arguments: [false, true]) func `an archive's dates are kept unless ignored`(_ ignores: Bool) async throws {
+        try await withTemporaryDirectory { directory in
+            let source = directory.appending(path: "source")
+            try FileManager.default.createDirectory(at: source.appending(path: "folder"), withIntermediateDirectories: true)
+            try Data("a".utf8).write(to: source.appending(path: "folder/a.txt"))
+            try Data("b".utf8).write(to: source.appending(path: "b.txt"))
+            let then = Date(timeIntervalSince1970: 1_000_000_000)
+            for name in ["folder/a.txt", "folder", "b.txt"] {
+                try FileManager.default.setAttributes([.modificationDate: then], ofItemAtPath: source.appending(path: name).path)
+            }
+            let archive = directory.appending(path: "Archive.zip")
+            try ExternalTool.run("/usr/bin/ditto", ["-c", "-k", source.path, archive.path])
+            try FileManager.default.removeItem(at: source)
+            let started = Date(timeIntervalSinceNow: -2)
+            let outcome = await LiveArchiveExpander(journal: nil) { ExpansionSettings(ignoresDates: ignores) }.expand(archive, id: UUID(), credentials: ArchiveCredentials())
+            let folder = directory.appending(path: "Archive")
+            #expect(outcome == .expanded(folder))
+            for name in ["folder/a.txt", "folder", "b.txt"] {
+                let date = try #require(FileManager.default.attributesOfItem(atPath: folder.appending(path: name).path)[.modificationDate] as? Date)
+                #expect(ignores ? date >= started : date == then, "\(name): \(date)")
+            }
+            #expect(try Data(contentsOf: folder.appending(path: "b.txt")) == Data("b".utf8))
+        }
+    }
+
     /// Traditional encryption checks a password against one byte: about 1 wrong password in 256 passes and decrypts
     /// garbage, which fails the entry's decoding or CRC. That asks for the password again too (it was a flaky 1-in-256
     /// failure of the test below).

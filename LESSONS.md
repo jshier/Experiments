@@ -7,6 +7,14 @@ before working in it.
 
 Where to look:
 
+- Tasks on the thread that waits for the sockets, fairness between them and the sockets, work that grows with the square of the requests: "Tasks that run where their bytes arrive (2027-01-01)".
+- A script target in Xcode that runs SwiftPM: folders as inputs, compiling meanwhile, signing, Debug builds that stay quick: "SwiftPM's program in an Xcode app, by a script target (2027-01-01)".
+- Using both sets of multipliers at once, empty `asm`s that keep two computations in turns, columns whole before their carries, loads across two fresh stores, multiples of a modulus, a model of the core: "Scalar and vector units at once (2027-01-01)".
+- dyld's price for a symbol, what brings symbols in, link-time optimization with conditional records, what an `as?` sets up: "What a launch costs, symbol by symbol (2027-01-01)"; mimalloc, jemalloc, and the system's allocator under Swift: "Other allocators under Swift (2027-01-01)".
+- Pieces of a file in no order, what `close` still writes, pieces of 8 MiB at their multiples: "A file written in no order (2027-01-01)".
+- Lookups in two registers that cost one, shifts that place two values at once, chains of steps that fill the scheduler, constants loaded instead of built: "Writing numbers and Base64 past the fastest (2027-01-01)".
+- Cores and file system in turns, what shows waiting, floors, blocks that compression doesn't save, wake-ups, what deferred work leaves behind, tests that hold a design in place: "Two halves that wait for each other (2027-01-01)".
+- What a loop loads before its work, questions in the order they can be predicted, steps whose unwanted half goes nowhere, tables that needn't be emptied, tags in entries, output that depends on history, bounds against an adversary: "Codecs past their rivals (2027-01-01)".
 - A Developer ID certificate for `codesign`: which team, which keychain, and why it must not be "always trusted": "A Developer ID certificate on this Mac (2026-12-31)".
 - SwiftUI's customizable toolbar in an AppKit window, settings that a launch argument writes: "A toolbar the person can change (2026-12-31)".
 - Settings that follow the machine, what holds from 10 cores to 32 and what doesn't, efficiency cores: "Sizes chosen on 10 cores, measured on 32 (2026-12-30)".
@@ -5478,3 +5486,217 @@ Unwrap's inspector window is an `NSWindow` with an `NSHostingView` (`Unwrap/DESI
 - **Never "Always Trust" it.** The certificate then counts as a root, the chain ends there, and `codesign` fails with "unable to build chain to self-signed root" and `errSecInternalComponent`. Use System Defaults (`security remove-trusted-cert`).
 - **After "Accepted", don't ask at once whether it's notarized.** The ticket needs some seconds to get around, and `codesign --check-notarization` (through `syspolicyd`) keeps a "no" for 300 s (`cloudkit request cache info: … max-age=300` in its log), for copies of the program too. `Tools/release-cli` waits 30 s before its first question, then asks for 7 minutes. Whether the ticket is really there, without that cache: look up `2/2/CDHASH` at `api.apple-cloudkit.com/database/1/com.apple.gk.ticket-delivery/production/public/records/lookup`.
 - **A ticket belongs to a code directory's hash** (`ticketContents[].cdhash` in the submission's log), not to a zip: a program that was accepted can be zipped again without signing or sending anything, which is what `notarize` does when it's run again.
+
+## Codecs past their rivals (2027-01-01)
+
+Numbers: `BytesCompression/RESULTS.md`, 2027-01-01.
+
+### Brotli, every quality
+
+- **One loop over one mask, not a loop a vector.** Bucket searches that left an inner loop at every 16 tags had 12% fewer instructions than Google's and 23% more cycles; all tags in one 64-bit mask and one loop brought quality 6 from 1.04 to 0.91 of its time. Count the loop exits an algorithm can't predict, not its instructions.
+- **Size a table by its stream, and give the stream's own data the say.** Zeroing 2.8 MB cost 1 KB inputs more than compressing them. Growing in place is cheap if older positions can be moved out of reach and the history inserted again; the table's allocation may be larger than the stream's shape, but the shape can't depend on it, or used and fresh encoders differ.
+- **A bit buffer passed `inout` is memory**: each code of a serial decode waits for its store to come back. Take its bits into a register for as many codes as a refill holds, and consume once.
+- **A store that's kept or overwritten beats a branch** where the choice is data: write the symbol always, add 0 or 1 to the count.
+- **"Is this reachable?" has an adversary's answer.** To break a bound, work out what each byte of the input buys and what it costs, and build the input at the balance; random inputs said "28 bytes under" and nothing else. And where the answer is no, make the code say why.
+- **`env $vars` in zsh passes one word**: a sweep of two settings silently tested the first (`W8=64 LAZY=115` read as 64). Sweeps belong in a bash script, with a setting that must change the output.
+
+### LZ4 and LZFSE
+
+- **Measure a coder on data it sees for the first time.** An M3's predictor learns a file of 24 KB in a few passes, and much of 1 MB: liblz4's encoder gains 20% at 1 MB and 42% at 256 KB, one built on selections 9 and 22%. From 4 MB on, next to nothing. One pass a process, several processes, the least.
+- **A runner that picks any binary picks a stale one:** a lab's rival column came from a build of a deleted variant for half an hour. Name the binary, and delete what's built with its source.
+- **State that a loop carries across copies ends on the stack.** LZFSE's three FSE states were computed late, or spilled and loaded again, on the longest chain. Carry what comes next in the chain (the table entries) and load it before the copies: -8 to -17%.
+- **A bit buffer refilled under what's left keeps the load off the chain;** one reloaded from the place reached puts it on.
+- **Say what LLVM should keep, then look.** A condition written with `||` became two branches, twice as many mispredictions; through `optimizerBarrier`, one.
+- **A tag in a table entry beats the word it stands for:** half the cache, no load of the candidate, and the rare wrong one costs a comparison.
+- **The kernel is the reference for what APFS reads:** a file with our chunks as `com.apple.ResourceFork`, a `com.apple.decmpfs` header (`XATTR_SHOWCOMPRESSION`), and `UF_COMPRESSED` needs no privileges, and reading it back is the test.
+
+### Brotli's metablocks
+
+- **Switch the rival's features off before porting them.** Google's Brotli was 2 to 6% smaller "because it models contexts and splits blocks"; building its source with switches took five minutes and said 0.2% and 0.4%. The hash table's shape and the static dictionary were the rest. The record's cause was a guess from reading the code.
+- **Where there's a 64-bit mask with a nibble a lane, one rotation reorders it**: a ring of 16 entries newest first is `ror #(4 * head)` and then count trailing zeros, no doubled mask.
+- **Collect the finer statistics always and cluster them, rather than sample to decide.** 13 contexts of literals, with the blocks, cost 3 to 5 cycles a byte of text to count and code; clustering by real cost finds what sampling misses, and falls back to one code by itself. Below some hundred literals the fixed cost shows: count, then decide.
+- **An entropy check that samples a whole block takes a mixture for noise.** Sample pieces no larger than the blocks that could be coded apart.
+- **A table that grows, or whose slots depend on absolute positions, makes output depend on history.** A reused encoder must write a fresh one's bytes: the stream's own size picks how much of the table it uses, and stream bases are multiples of the slot count.
+- **Tuning by environment variables in one build** (a `TUNE` enum, removed after) swept some 60 settings in five builds.
+
+### LZBITMAP and LZMA
+
+- **A misprediction costs what it delays, not a fixed price.** LZMA's direct bits had 15% of all mispredictions; removing them saved nothing, because the loop's count was known long before the chain of bits reached it. Count mispredictions to find candidates, then ask when the branch is decided.
+- **Shortening one chain shows nothing while another is as long.** LZMA has two of about six cycles a bit: the range, and the load of the next probability. Cut dependencies one at a time in a copy of the loop (a constant probability, no store) to see which binds before rewriting either.
+- **Mispredictions by instruction, without sudo:** `Tools/counters --mode discarded_sampling --keep X.trace`, then `xcrun xctrace export --xpath '…/table[contains(@swift-table,"SamplingModeSamples")]'`: a program counter for every 10,000 mispredicted branches. The `time-sample` table gives the same for time. Scripts: `~/Scratch/codec-lzma.noindex/misp.sh`, `pcs.sh`, `pcs.pl` (worth a Tool).
+- **Mark a data-dependent selection as one** (`unpredictableSelect`, Bytes): LLVM otherwise decides from the surroundings, and an unrelated edit can turn `csel` into branches. An optimizer barrier only prevents some of it.
+- **A mode that has to be a constant is a type, not a stored property:** once the loop grew, `careful: false` stayed a run-time value, and every bit tested it.
+- **A value compared in vector registers and branched on comes about ten cycles later** than one compared in general registers. Where the branch is mispredicted often, load the word again.
+- **Undoing work from the input needs the input that was worked on.** Callers lend mappings, which another process can change. Record what was done, or work from a copy.
+- **M3's loads of values that don't change take a third of a cycle** (they're predicted): a latency probe needs a random ring, not one cell.
+- `perl -pe 's|…\|…|'`: an escaped delimiter in the pattern is the metacharacter again, here an alternation. Use a delimiter that the code doesn't contain.
+
+### DEFLATE
+
+- **Count what a hot loop loads before its work begins.** Three noncopyable tables passed `inout` were six loads and five masks a position; nothing in the profile names them. One address, constant offsets, and masks that the compiler knows took a third of the instructions.
+- **A plain copy from an `inout` argument into a local isn't a local**: Swift makes the argument itself of it, and every step is stored. Copy a property at a time, both ways, and look for `str` in the loop.
+- **Where a loop's end can't be predicted, do a fixed number of steps and send the unwanted ones to memory that's nobody's.** More instructions, 8% fewer cycles. It pays only where the loop is a large part: the lazy parsers lost by it.
+- **Order the questions by what can be predicted, not by what's cheap.** "Is it in the window?" first made noise and photos three times as slow as "is it the same?" first.
+- **Resolve a branch early**: one branch that waits for two loads, an XOR, and a count of zeros was slower on text than two that wait for a load each, though it was missed less often.
+- **Merging two stores into one can make a chain**: a 32-bit read, shift, and write waits for the same word's last write, where two 16-bit ones had no use for the value.
+- **LLVM turns a select whose operand is a load into a branch**, and `&&` into two. Arithmetic masks stay, and so does the smaller of two numbers compared with zero.
+- **A table needn't be emptied for a stream that knows where it begins.** What's older than the stream is out of its window by definition; empty it when positions run out.
+- **Whatever leaves something in a reused table must say so, not only the usual way out.** History without a block did and didn't say. Assume the worst until the end is known.
+- **A differential test is as wide as its driver**: it had one of three public encoders. List who calls the code first.
+- **Run a new test on the defect before the fix**: two of three passed at first. Reading past a buffer shows nothing unless what's there is chosen: give the code part of a larger buffer, and put behind it what would fool it.
+
+## Two halves that wait for each other (2027-01-01)
+
+Numbers: `Disk/RESULTS.md` and `NativeAEA/RESULTS.md`, 2027-01-01.
+
+- **Nothing that counts work shows waiting.** CPU time, instructions, and profiles of an extraction that used a quarter of the cores for two thirds of its run and no file system for the rest were those of one that overlaps them. Plot the cores over time first (`Tools/shape`), for anything meant to fill a machine.
+- **The floor first.** A program that only makes the same tree, from memory (`replay.c`), said what the file system takes whatever we do (4.9 to 5.6 s of 8.5), and so what there was to win, before any design.
+- **Price a file's calls by asking the volume.** `st_blocks` of files of every size showed that half of the compressed ones saved no block. "As Apple's tool does it" had hidden that: its rule counts bytes.
+- **The kernel accepts more than it reads.** A `decmpfs` attribute of 3,803 bytes is set without an error and reads back as nonsense; 3,802 is the limit. Write limits down with a test that reads back through the kernel.
+- **Handing one thing at a time to a thread that sleeps costs more than the thing.** 5 µs a wake-up against 18 for a file. Look again for about as long as a wake-up takes before sleeping, one thread at a time, and take several at once. Waking in a chain saves the waker's time but not the wake-ups.
+- **A short critical section deserves a second look before the kernel's wait**: `withLockIfAvailable`, a pause, again. A system call to wait for 0.2 µs costs more than the wait. And ask for the callers (`Tools/syscalls --callers`) before fixing: two plausible causes, fixed first, changed nothing.
+- **One's own load generators count as load.** 33 busy loops, started to provoke a failure and not stopped by `kill $(jobs -p)`, ran for 50 minutes under limits that were then set to what they made of the counts. Look for what's left by its number (`ps`) before measuring.
+- **Work moved off a path takes its guarantees along.** The planner set a folder's quarantine before anything went into it; lanes do it some time later, and "the extraction stops" then left folders without it. For everything deferred ask what a stop, a failure, and a kill leave.
+- **A queue of finished work needs a limit in bytes, and an end.** Whoever waits for room must have given up what the others wait for, and a stop must free it without the workers.
+- **An extraction's time beside others' file system work says nothing.** 5.9 s, and 36 while another program deleted gigabytes, with all lanes inside the kernel and the same CPU time. Sample a stall before believing it's one's own (`catch.sh`: watch the CPU time, `sample` when it stops).
+- **Tests that state how, not what, hold a design in place.** A third of Disk's had to be looked at for a change that no user could see. One table of trees, ways of handing bytes over, and machines, compared with what should be on the disk, found more and runs in a quarter of the time.
+- **Two functions that call each other once a path component use a stack as deep as the path.** 500 levels overflowed a task's 512 KB in a debug build.
+- **An existing file in the way of `cat >`**: a new test file took an existing one's name and its tests with it; the count of tests showed it (358 for 373). Check that a name is free, and compare the number of tests before and after.
+- **The thread sanitizer with BytesCompression**: the compiler's own verifier refuses its instrumentation; `-Xswiftc -Xfrontend -Xswiftc -disable-llvm-verify` builds. It reports a race on `inout` values of no size that isn't one.
+
+## Writing numbers and Base64 past the fastest (2027-01-01)
+
+Numbers: `JSONComparison/RESULTS.md` and `Bytes/Benchmarks/RESULTS.md`, 2027-01-01.
+
+- **A lookup in two registers costs what one in a single register does** (M1 Max and M3 Ultra: 4 a cycle; three registers 2, four 1.33). It's any 16 of 32 bytes in any order, so it replaces `zip`, `uzp`, and `ext`, and can do an exchange of neighbours on the way.
+- **Before counting instructions, look for a shift that does two fields' work**: 12 bits in a 16-bit lane, shifted by 2, have one 6-bit field in place and the other 2 bits off.
+- **A long chain in a small function is a limit though no number waits for the one before.** All of a number's steps wait in the scheduler until it's their turn, and with two or three numbers in it the core can't take more. 16 instructions fewer of 180 gained 3 cycles of 34; taking steps off the chain (a table for a product, a conditional multiplication replaced by another row of a table, the bits loaded as an integer and not through a vector register) took off 6 with as many again. Instructions per cycle well below the rival's at the same kind of work are the sign.
+- **LLVM builds 64-bit constants from up to four instructions each, in every call.** Loaded from one table by an index that it doesn't know (`optimizerBarrier(0)`), they're one load for two. A static `InlineArray` read through `.span` was copied to the stack, 480 bytes of it; `[unchecked:]` with such an index reads it where it is.
+- **A static method on a type without a value gets a second symbol and a jump** (the type is a parameter that isn't used): hot calls across modules go to a free function.
+- **SIMD's low half added to a product became `mul` and `uaddw`** (5 cycles for `mla`'s 3). A barrier on the widened vector keeps `mla`.
+- **The table is the argument of `lookup(in:)`, not its receiver.** Exchanged, both compile, and only tests tell.
+- **A scan of the input before a pass over the input** is worth folding into it, where the pass has its vectors in hand: 4 instructions a block for 11, and a text that's larger than the cache is read once.
+
+## A file written in no order (2027-01-01)
+
+Numbers: `BytesCompression/RESULTS.md`, 2027-01-01, "in no order".
+
+- **Time `close` too.** Writes that come back at once aren't free: pieces of 1 or 4 MiB from ten places cost 0.11 s in `pwrite` and 0.5 in `close`, where from the start they cost 0.5 and nothing. In a pipeline the first is overlapped with the decoding, the second never is. It looked like slow decoding until the calls were timed apart.
+- **Whole clusters of 8 MiB, at their multiples, go to the disk as they're written**, in any order. macOS gathers smaller writes, in 8 places at most.
+- **An order that isn't needed costs memory first and time second**: blocks that waited for their turn took their whole size. Ask what the consumer can do before sizing the slots.
+- **What a budget counts and what's allocated have to be compared by a test.** Both defects that a review found in this one's (18.8 GB for a budget of 2) were a size worked out in one place and a window made in another, from other numbers. A count of what was made, beside what was counted, and files that lie, would have shown both.
+- **A claimed size that only sizes memory is harmless when it's bounded; one that says where to write isn't.** Believe it as far as the stored bytes can decode to, and know the format's most: 7,090 for LZMA.
+- **An order that's gone takes its guarantees along**: what a file replaced stayed until its first megabytes had proved right, as long as they came first.
+- **Shared pools encode an order.** `AsyncSegmentBufferPool` keeps consumers that take segments in order from waiting for ever; without that order a plain pool needs fewer buffers and no turns.
+- **Compare errors, not only bytes, when a second decoder of a format takes over**: changing every byte of one small block three ways, and cutting it at every byte, against the old decoder found a chunk running into the block's check reported as another error. No test that only decodes shows it.
+- **Every check type, "none" too**: a block without a check or padding ends with its last byte of data, and a decoder that asks for more input before it looks at what's next calls it cut short.
+- **A class's failing initializer makes the object first**, and its properties' initial values: two mallocs for every file that it then refuses, which a threshold found (`CompressedFile-xz-32MiB-serial`, 60 by its limit, up to 66). A static `make` that decides before there's an object costs none.
+
+## What a launch costs, symbol by symbol (2027-01-01)
+
+- **A launch is mostly dyld looking up symbols**, before `main`. M instructions of `--version`, by programs that stop after each stage (a C program with the same libraries; one that also names the same symbols; the tool
+  with `mov w0, #0; ret` written over its `main` and signed again, which works on a released binary too):
+
+  | | swing (1) | swerf 1.0.0 | swurl 1.0.0 | unwrap 1.6.0 |
+  |---|--:|--:|--:|--:|
+  | A C program that returns | 8.3 | 8.3 | 8.3 | 8.3 |
+  | Its 12 to 15 libraries loaded | 1.3 | 1.6 | 1.7 | 1.8 |
+  | **Its symbols looked up** | **12.4** (870) | **17.4** (1,193) | **15.8** (1,059) | **25.0** (1,645) |
+  | The program's own pages and the rest before `main` | 0.4 | 0.5 | 0.6 | 0.9 |
+  | `main`: arguments, printing, ending | 2.8 | 3.2 | 4.9 | 6.9 |
+  | Together | 25.3 | 31.0 | 31.4 | 42.9 |
+
+  (1) Built without the compatibility library below, so 0.3 M less than 1.0.0.
+
+  An empty Swift program is 8.5: the runtime by itself is nearly free. Page faults are 300 to 400, a C program's 198.
+- **What one costs depends on where it is** (`dlsym` of each, 64 times, by the process's instruction counter): libswiftCore's 7 to 17 K instructions, 11 on average. libSystem's are searched for in its libraries one after
+  the other: `dispatch_*`, `dlsym` 15 K, libsystem_c (`memcpy`, `getenv`, `time`) 28 to 35, `getaddrinfo` 50, `malloc_size`, `free` 53 to 57, **the kernel's calls (`close`, `read`, `socket`) 64 to 70, and pthread's and
+  `os_unfair_lock_*` 72 to 74**. One system call nobody else uses costs a launch as much as six of Swift's symbols. unwrap's 79 of those were 5.5 M, 13% of its launch.
+- **Swift's are mostly conformances, once for each protocol**: the first type of ours that is a `Collection` names 24 requirement descriptors, `Sequence` 10, `BidirectionalCollection` 8, `RandomAccessCollection` 6,
+  `OptionSet` with `SetAlgebra` 24 (30 symbols in all), `KeyedDecodingContainerProtocol` 44 and the encoding one 43, the unkeyed ones 42 and 41, the single-value ones 19 each. The second type costs nothing more. So a
+  protocol is worth removing only from everywhere. The argument parser's one `OptionSet` and one `RandomAccessCollection`, both internal, were 90 symbols and 0.9 M of each of our tools.
+- **Linked isn't used, and the records keep it**: swiftc lists every type and conformance in sections the linker may not touch, so BytesJSON's `Encoder` and `Decoder` were in swerf and unwrap, which use neither, with 160
+  symbols and 1.8 M. `-conditional-runtime-records` is meant for that, and did nothing when tried before because it speaks to LLVM's optimizer, not to the linker: **with `-lto=llvm-full` it works**. swerf 1,193 → 888
+  symbols, 31.0 → 26.9 M, 2.5 → 1.6 MB; unwrap 41.1 → 36.5 M. `-enable-llvm-vfe` and `-wme` on top: 7 symbols, and they break the macro plugin, which gets the same flags. Not used.
+- **The default build system undoes it**: SwiftPM's (6.4) links each module by itself with `ld -r` first, and that writes every symbol of it into `llvm.compiler.used`. 865 symbols, not 765. `--build-system native` hands the linker
+  the modules as compiled; it's deprecated, so `Tools/tests/run build-cli` says when something changes. LTO's object file has to be kept for `dsymutil` (`-object_path_lto`).
+- **LTO left the codecs' speed alone** (11 archives with `unwrap test`, −8 to +1% instructions, cycles within 2%). By 28 archives later that day: 25 up to 7% faster, two level, and StuffIt X's Cyanide 5% slower, its loop laid out with 270 instructions for 248, whatever was kept out of line (`Unwrap/COMPARISONS.md`). The constant-time gates hold on an LTO build: all 63 rows (two crossed their limits once each at load 36, and were within
+  them with 15 repeats, as on the plain build). `SecretScan` exits 0.
+- **One `as? any P` can cost a tenth of a launch.** The runtime's first question about a conformance that isn't cached sets up its tracing log (`swift::runtime::trace::setupLogs`, `os_log_create`, which asks XPC about the program's bundle):
+  8.8% of swing's launch, 1.2 M instructions, for the parser asking whether `Options` is a command, which the compiler knew. swing, swerf, and swurl make no such lookup now. Creating the first task does the
+  same for the concurrency library (6.8% of unwrap's): an `async` main pays it.
+- **See where a launch goes with Time Profiler over a loop of launches**: `xctrace record --all-processes` for 5 s while a program starts the tool again and again, then the stacks of every process of that name added up. lldb with a breakpoint
+  on `swift_conformsToProtocolSlow` names each lookup.
+- **A package without `platforms:` is built for macOS 12, and brings `libswiftCompatibility56`** into the program: C++'s library, weak definitions, six libSystem symbols, 0.3 M. `-runtime-compatibility-version none`.
+- **Overlays that nothing uses are still loaded** (`swiftObjectiveC`, `swiftXPC`, `swift_Builtin_float`, weak, by a symbol each module has): 0.1 M each. `-Xfrontend -disable-autolink-library -Xfrontend NAME`.
+- ld has `-lazy_library` and `-lazy-l` (macOS 27: `LC_LAZY_LOAD_DYLIB_INFO`), not in its manual. Not for libSystem, whose `__dyld_lazy_load` it needs. Not tried on another.
+
+## Other allocators under Swift (2027-01-01)
+
+- **Swift allocates with `malloc_type_malloc`** and its relatives (`swift_slowAlloc`, `swift_allocObject`; C compiled for macOS 27 does as well), and the system answers with xzone malloc. Nothing in the environment brings an older one back:
+  `MallocNanoZone=0` turns off its per-CPU path, `MallocSecureAllocator=0` and `MallocXzone=0` do nothing.
+- **There are two ways to put another under it.** Registered as the default zone (`malloc_zone_register`, then the old default unregistered and registered again): works linked into the program, signed and hardened, and mimalloc and jemalloc do it
+  themselves. Or interposed, for which it must be a library of its own that the program loads. Setting `DYLD_INSERT_LIBRARIES`, as these tests did, isn't open to a hardened program.
+- **snmalloc and rpmalloc don't go under Swift as they are**: snmalloc 0.7.6 keeps its state in thread-local variables, which dyld makes with `malloc`: endless recursion as a zone. rpmalloc 2.1.0 interposes `malloc` but not
+  `malloc_type_malloc`, and can't be a zone, as it can't tell whose memory a pointer is.
+
+  | | System | mimalloc 3.7.3, zone | the same, interposed | jemalloc 5.4.0, zone |
+  |---|--:|--:|--:|--:|
+  | JSON values as trees, 20 files, mean GB/s | 0.847 | 0.860 | **0.930** | 0.773 |
+  | `unwrap list -l`, 6,649 entries, M cycles / MB | **46.2** / 4.6 | 57.6 / 14.5 | 60.3 / 9.3 | 48.3 / 5.8 |
+  | `unwrap extract`, the same ZIP, s / MB | 0.169 / 89.6 | 0.190 / 105.5 | 0.167 / 95.2 | 0.164 / 97.7 |
+  | the same tree as `.aar`, s / MB | 0.190 / 146.8 | 0.223 / 165.6 | 0.203 / 157.1 | 0.199 / 154.7 |
+  | `unwrap test vtk.7z`, s / MB | 0.643 / 39.5 | 0.633 / 49.6 | 0.645 / 41.1 | 0.637 / 40.8 |
+  | swurl for tasks, HTTP/2, 100 at a time, M cycles a 2,000 (medians of 5) | 123.8 | 115.3 | **109.3** | 114.4 |
+  | swurl in parallel, HTTP/1.1, 16 at a time, the same | 65.6 | 65.9 | 73.5 | 72.7 |
+  | 8 MB allocated, touched, freed: µs, faults | 8.7, 8 | 8.8, 7 | | 385, 512 |
+  | 64 MB, the same | **79**, 64 | 1,909, 64 | | 3,219, 4,096 |
+  | A launch, M instructions / ms | 8.2 / 1.55 | 12.2 / 1.93 | | 12.4 / 1.95 |
+  | Size of a program, KB | 17 | 383 | | 498 |
+
+- **None is worth shipping.** As a zone, the only way without a library beside the program, mimalloc gives 1.5% on trees of JSON and 7% of cycles on one network row, costs every launch 4 M instructions and 0.4 ms (a fifth of swing's launch after this
+  work), and more memory in every row. What's lost: what xzone malloc does for safety (blocks of different types kept apart, freed ones zeroed), and
+  `leaks` and `heap`, which see nothing of it (999 leaked blocks: "0 leaks").
+- **For large blocks the system's is the best**: it keeps a freed one and gives it back with its pages (64 MB in 79 µs, where `mmap` takes 3.2 ms and 4,096 faults). That's why decoders make their windows with `malloc`, and why the
+  footprint stays up after one is freed (2^32's section).
+- **What helps whoever allocates is fewer**: swurl's client for tasks made 29 mallocs a request, 15 of them because the response took its fields and body from the gatherer, which then emptied its own copies, and `removeAll(keepingCapacity: true)` of an
+  array that's shared allocates as much again at once. Now it gives them away and makes room once. See `swurl/RESULTS.md`.
+
+## Scalar and vector units at once (2027-01-01; Apple M3 Ultra; `Bytes/Benchmarks/RESULTS-ecc.md`, `RESULTS-rsa.md`)
+
+- **When one kind of unit is the bound, ask what the others do meanwhile.** X25519's ladder was within a third of its multipliers' bound, and the record said what's left is scheduling. Giving half of the work to the vector units took 26% off.
+- **LLVM begins a sum with what comes last.** z₁ = (ten products) + (the carry of z₀) became a chain that starts with the carry, so every column waited for the one before: 366 cycles against 223. Put a sum through an empty `asm` (`bytes_in_register_…`) before its carry is added.
+- **Two computations in turns need something that holds them in turns.** LLVM's scheduler gathers each one's instructions again. An empty `asm` with values of both as operands, in and out, orders them without an instruction or a dependency in hardware. What's before it must have its results among the operands, or it doesn't count as before.
+- **The place of work that waits matters too**: the same instructions in another order of turns were 164 to 178 cycles a step. Try orders with a script that takes seconds, not with the package's build.
+- **A load that spans two recent stores waits for both to leave the core**, and since stores leave in order, for everything before them. It doesn't show in instruction counts or in a latency model; an IPC far below the ports' bound with nothing else wrong is the sign.
+- **Measured here**: `smlal`, `ssra`, `mla`, `shrn` 3 cycles, also from the sum; `add`, `and`, `ext`, `trn`, `uzp`, `sshl` 2; between general and vector registers 5 each way, with an insert 7; `extr` and `bfi` one a cycle; about three instructions a cycle that read or write the flags.
+- **A model of the core from `objdump`'s loop** (100 lines of Perl: latencies, ports, window) names the critical path in a second. It was 3 to 20% too optimistic, the more so the more flags and multiplications the code had; use it for which dependency to cut, not for how much.
+- **Montgomery with limbs without carries**: pick a multiple of the modulus that's −1 modulo as many limbs as a pass clears. The multiples are then the columns' own low bits.
+- **A larger workspace moves what it calls further down the stack.** Two numbers a vector and limbs of 28 bits took RSA's deepest frames from under 48 KB to 62 KB, past what `erasingDeadStack(depth:)` erases, with every test passing. Run `SecretScan` after any change to an operation's buffers, and compare with an older build's output.
+- **Arm's list of data-independent instructions has gaps**: look an instruction up before it touches a secret.
+
+## Tasks that run where their bytes arrive (2027-01-01; `swurl/RESULTS.md`, `WebTransportComparison/RESULTS.md`)
+
+- **Compare runtimes before comparing code.** "Ours from tasks takes 2.5 times Rust's CPU" was ours on many threads against theirs on one; on several, theirs took 2 to 6 times ours for the same echoes. What a client like that needs is a `TaskExecutor` on the thread that has the sockets (`LoopJobs`, BytesSockets), not faster code: 46 → 13.5 µs, with 42% fewer instructions and twice as many a cycle.
+- **A loop that also runs tasks has to stop by the clock, not by a count.** 256 jobs a turn looked like nothing, and one task that worked for 50 µs and yielded held every socket up for 12.9 ms. 200 µs a turn costs nothing that could be measured. (From the second job on: a small request's one job needs no clock.)
+- **Whoever skips a wake-up because it's on the loop's own thread relies on the loop looking once more before it waits.** So nothing between that look and the wait may resume a task or let go of a user's object; say so where the next one would add it.
+- **A class's computed list, sorted, under a question with one answer** ("is anybody here still reading?") is work squared once a hundred ask it. It was 30% of a profile and in nobody's benchmark, since 16 at a time don't show it. Look at inclusive time with a hundred at a time.
+- **Fewer mallocs aren't less time.** One shared default in place of seven small objects was no faster on one thread, and 11 times slower on eight, which all count the same references. Measure what replaces a malloc on several threads.
+- **A `_read` with two `yield`s isn't inlined** (Swift 6.4.4), and its frame can be a malloc of its own. One `yield`, or a getter.
+- **A random test that bounds time fails by chance**: count how often the bad case comes before looking for the bug. A fifth lost each way, two packets a probe, seven probes in 30 s, thousands of seeds: about once. The trace took ten minutes, and showed every timer going off. Then take the limit out of the test, so that the real defect (a client that goes quiet) still can't pass.
+- **Little Snitch also holds back link-local addresses** (`fe80::1%lo0`) for a program it doesn't know: swing's `answers(_:)` fails in a new clone, and passes in the tree.
+
+## SwiftPM's program in an Xcode app, by a script target (2027-01-01; `Unwrap/Scripts/build-tool`)
+
+The app's `unwrap` is built by SwiftPM now, since Xcode's own link of a package keeps what nothing uses ("What a launch costs, symbol by symbol").
+
+- **A script phase's folder inputs are only the folders themselves**: a change inside one doesn't run the script. `USE_RECURSIVE_SCRIPT_INPUTS_IN_SCRIPT_PHASES = YES` has it look at everything in them (an edit, a new file, and a
+  deleted one each ran it once; no change, never). List `Sources` and `Package.swift`, not the package's folder, whose `.build` changes with every build.
+- **An app waits for a script in a target it depends on before it compiles anything**, parallel as Xcode is otherwise: 71 s with nothing else running. `EAGER_COMPILATION_ALLOW_SCRIPTS = YES` on the script's target lets it compile meanwhile; only the copy into the
+  app waits.
+- **Xcode signs what it links, not what a script makes**, and doesn't say so. In a target of the type `tool` the script has `EXPANDED_CODE_SIGN_IDENTITY` and the flags to do it with. It makes no dSYM either, nor an archive's link from `BUILT_PRODUCTS_DIR`.
+- **SwiftPM under Xcode takes its settings for its own** (`SDKROOT`, `TOOLCHAINS`): run it with `env -i` and the few variables it needs. Homebrew's folder among them: without `pkg-config` SwiftPM warns of a library some tests use.
+- **A list of inputs kept by hand goes stale without a word**: the script works out which packages the program needs from the manifests and fails if one isn't listed.
+- **Linking the whole program takes a minute on one core** (65 s for `unwrap`'s 61 MB of code, whatever changed). Worth it for a program that's measured or given to somebody, not for every Debug build: those have a debug build of it, 3 to 5 s.
+- **Xcode 27's JSON project**: `"kind": "script"` takes `shell`, `script`, `input-paths`, `output-paths`, `input-file-list-paths`. Keys it doesn't know are ignored, so a misspelled one only shows in the build ("does not specify any outputs"); values it doesn't know are errors
+  with their place, by `xcodebuild -list`.

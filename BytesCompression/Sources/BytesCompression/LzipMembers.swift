@@ -89,6 +89,11 @@ package enum LzipMemberIndex {
     }
 }
 
+package extension LzipDecoder {
+    /// The dictionary of a member, by its `header` (``headerSize`` bytes); `nil` for one that can't be read.
+    static func dictionarySize(ofMember header: RawSpan) -> Int? { header.byteCount >= headerSize ? dictionarySize(header.byte(at: headerSize &- 1)) : nil }
+}
+
 package extension LZMA2Decoder {
     /// Decodes one lzip member on its own, as ``LzipMemberIndex/locate(fileSize:maximumMembers:read:)`` located it:
     /// its header, its LZMA data straight into `output` (ending with its end marker exactly where its trailer starts),

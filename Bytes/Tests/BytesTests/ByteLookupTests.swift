@@ -22,8 +22,10 @@ import Testing
         let vectors = (0..<4).map { vector(table[($0 * 16)..<($0 * 16 + 16)]) }
         for start in stride(from: 0, to: 256, by: 16) {
             let indices = vector((start..<(start + 16)).map(UInt8.init))
+            let from32 = array(ByteLanes(indices).lookup(in: (vectors[0], vectors[1])))
             let from48 = array(ByteLanes(indices).lookup(in: (vectors[0], vectors[1], vectors[2])))
             let from64 = array(ByteLanes(indices).lookup(in: (vectors[0], vectors[1], vectors[2], vectors[3])))
+            #expect(from32 == (start..<(start + 16)).map { $0 < 32 ? table[$0] : 0 })
             #expect(from48 == (start..<(start + 16)).map { $0 < 48 ? table[$0] : 0 })
             #expect(from64 == (start..<(start + 16)).map { $0 < 64 ? table[$0] : 0 })
         }

@@ -89,10 +89,27 @@ public enum TreeRemoval {
         // Unsafe (the calls below): `name` to `openat` and `fchmodat`. Safe: as above; read only during each.
         let directory = unsafe Sys.openat(parent, name, flags)
         if directory >= 0 || errno != EACCES { return directory }
-        // Unreadable: made the owner's, then opened again.
-        _ = unsafe Sys.fchmodat(parent, name, 0o700, AT_SYMLINK_NOFOLLOW)
+        // Unreadable: made the owner's, then opened again. Its flags may refuse that, and can't be cleared through a descriptor.
+        if unsafe Sys.fchmodat(parent, name, 0o700, AT_SYMLINK_NOFOLLOW) != 0 {
+            unsafe clearFlagsUnopened(parent, name)
+            _ = unsafe Sys.fchmodat(parent, name, 0o700, AT_SYMLINK_NOFOLLOW)
+            Sys.countOther()
+        }
         Sys.countOther()
         return unsafe Sys.openat(parent, name, flags)
+    }
+
+    /// Clears the flags of an item that can't be opened (a link isn't followed).
+    private static func clearFlagsUnopened(_ parent: Int32, _ name: UnsafePointer<CChar>) {
+        #if canImport(Darwin)
+        var list = attrlist()
+        list.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        list.commonattr = attrgroup_t(ATTR_CMN_FLAGS)
+        var flags: UInt32 = 0
+        // Unsafe: the name, the list, and the value to `setattrlistat`. Safe: the caller's NUL-terminated string, and two locals, read only
+        // during the call; the value is the 4 bytes that the one attribute takes.
+        _ = unsafe Sys.setattrlistat(parent, name, &list, &flags, MemoryLayout<UInt32>.size, UInt32(FSOPT_NOFOLLOW))
+        #endif
     }
 
     private static func removeEntry(_ parent: Int32, _ name: UnsafePointer<CChar>, budget: Int) -> Bool {

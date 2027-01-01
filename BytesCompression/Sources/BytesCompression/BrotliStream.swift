@@ -307,113 +307,127 @@ struct BrotliPrefixCodes: ~Copyable {
         _ bits: inout BitBuffer, skip: Int, alphabetSize: Int,
         symbols: inout MutableSpan<UInt16>, lengths: inout MutableSpan<UInt8>, counts: inout InlineArray<17, Int>
     ) throws(BytesError) -> Int {
-        var codeLengthLengths = InlineArray<18, UInt8>(repeating: 0)
+        // The code-length code's own lengths, 0 through 5, each coded in 2 to 4 bits (Google's `kCodeLengthPrefixLength` and `kCodeLengthPrefixValue`,
+        // a nibble for each value of the next 4 bits). 14 fit a refill.
+        let prefixLengths: UInt64 = 0x4222_3222_4222_3222, prefixValues: UInt64 = 0x5340_2340_1340_2340
+        let order = Brotli.codeLengthOrder
+        // The symbols of each length, a bit each.
+        var symbolsOfLength: InlineArray<8, UInt32> = [0, 0, 0, 0, 0, 0, 0, 0]
         var space = 32
         var codes = 0
-        for index in skip..<18 {
+        var index = skip
+        while index < 18 && space > 0 {
             bits.refill()
-            let peek = Int(bits.peek(bitCount: 4))
-            let value = Brotli.codeLengthPrefixValues[peek]
-            bits.consume(bitCount: Int(Brotli.codeLengthPrefixLengths[peek]))
-            codeLengthLengths[Int(Brotli.codeLengthOrder[index])] = value
-            if value != 0 {
-                space &-= 32 &>> Int(value)
-                codes &+= 1
-                if space <= 0 { break }
+            var window = bits.bits
+            var taken = 0
+            let stop = min(index &+ 14, 18)
+            while index < stop && space > 0 {
+                let shift = (window & 15) &<< 2
+                let length = Int(truncatingIfNeeded: prefixLengths &>> shift & 15), value = Int(truncatingIfNeeded: prefixValues &>> shift & 7)
+                window &>>= UInt64(truncatingIfNeeded: length)
+                taken &+= length
+                symbolsOfLength[value] |= 1 &<< UInt32(order[index])
+                space &-= (32 &>> value) & (value == 0 ? 0 : 63)
+                codes &+= value == 0 ? 0 : 1
+                index &+= 1
             }
+            bits.consume(bitCount: taken)
         }
         if bits.isOverrun { return 0 }
         guard codes == 1 || space == 0 else { throw .invalidValue }
-        // The code-length code: codes of at most 5 bits, decoded with a direct 32-entry table.
-        var table = InlineArray<32, UInt16>(repeating: 0) // symbol << 8 | length
+        // Decoded with a direct table of the next 5 bits, `symbol << 8 | length`: canonical codes in order are runs of it, its index read from its highest bit
+        // down (so the n-th entry of all goes where n's 5 bits reversed say).
+        var table = InlineArray<32, UInt16>(repeating: 0)
         if codes == 1 {
-            var symbol = 0
-            for index in 0..<18 where codeLengthLengths[index] != 0 {
-                symbol = index
-            }
+            // The one symbol, in no bits.
+            let used = symbolsOfLength[1] | symbolsOfLength[2] | symbolsOfLength[3] | symbolsOfLength[4] | symbolsOfLength[5]
+            let entry = UInt16(truncatingIfNeeded: used.trailingZeroBitCount &<< 8)
             for index in 0..<32 {
-                table[index] = UInt16(symbol) &<< 8
+                table[index] = entry
             }
         } else {
-            // Canonical order for 18 symbols on the stack (the code-length form zeroes room for 320).
-            var counts = InlineArray<17, Int>(repeating: 0)
-            for index in 0..<18 {
-                counts[Int(codeLengthLengths[index]) & 7] &+= 1
-            }
-            counts[0] = 0
-            var offsets = InlineArray<8, Int>(repeating: 0)
-            for length in 1..<7 {
-                offsets[length &+ 1] = offsets[length] &+ counts[length]
-            }
-            var sorted = InlineArray<18, UInt16>(repeating: 0)
-            for index in 0..<18 {
-                let length = Int(codeLengthLengths[index]) & 7
-                if length != 0 {
-                    sorted[offsets[length]] = UInt16(truncatingIfNeeded: index)
-                    offsets[length] &+= 1
+            let reversed: InlineArray<32, UInt8> = [
+                0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31,
+            ]
+            var next = 0
+            for length in 1...5 {
+                var symbols = symbolsOfLength[length]
+                while symbols != 0 {
+                    let entry = UInt16(truncatingIfNeeded: symbols.trailingZeroBitCount &<< 8 | length)
+                    symbols &= symbols &- 1
+                    // (`space == 0`: the runs fill the table exactly.)
+                    for _ in 0..<(32 &>> length) {
+                        table[Int(reversed[next & 31])] = entry
+                        next &+= 1
+                    }
                 }
             }
-            var span = table.mutableSpan
-            _ = try HuffmanTable.build(
-                sortedSymbols: sorted.span.extracting(0..<codes), counts: counts, bitOrder: .leastSignificantFirst,
-                rootBits: 5, maximumCodeLength: 5, allowingIncomplete: false, into: &span, invalid: 0,
-                symbol: { symbol, length in UInt16(truncatingIfNeeded: symbol &<< 8 | length) },
-                subtable: { _, _ in 0 }
-            )
         }
         precondition(symbols.count >= alphabetSize && lengths.count >= alphabetSize)
         var used = 0
         var symbol = 0
-        var previous: UInt8 = 8
+        var previous = 8
         var repeatCount = 0
-        var repeatLength: UInt8 = 0
+        var repeatLength = 0
         var remaining = 32768
         while symbol < alphabetSize && remaining > 0 {
+            // As many codes as a refill holds (7 at least, of 5 bits and 3 extra ones at most), from a window in a register: `bits` is memory here, and each
+            // code waits for the one before it. Past the input's end the codes are zeros: `symbol` still moves on, and the overrun is found below.
             bits.refill()
-            let entry = table[Int(bits.peek(bitCount: 5))]
-            bits.consume(bitCount: Int(entry & 0xFF))
-            let code = Int(entry &>> 8)
-            if code < 16 {
-                repeatCount = 0
-                if code != 0 {
+            var window = bits.bits
+            var taken = 0
+            repeat {
+                let entry = Int(table[Int(truncatingIfNeeded: window & 31)])
+                let code = entry &>> 8
+                window &>>= UInt64(truncatingIfNeeded: entry & 0xFF)
+                taken &+= entry & 0xFF
+                if code < 16 {
+                    // A symbol's length or, as likely, none: the same stores either way, kept only for a length. (`used <= symbol`.)
+                    let isUsed = code == 0 ? 0 : 1
                     symbols[used] = UInt16(truncatingIfNeeded: symbol)
                     lengths[used] = UInt8(truncatingIfNeeded: code)
-                    used &+= 1
+                    used &+= isUsed
                     counts[code] &+= 1
-                    previous = UInt8(truncatingIfNeeded: code)
-                    remaining &-= 32768 &>> code
-                }
-                symbol &+= 1
-            } else {
-                let extraBits = code == 16 ? 2 : 3
-                let length: UInt8 = code == 16 ? previous : 0
-                if repeatLength != length {
+                    previous = code == 0 ? previous : code
+                    remaining &-= (32768 &>> code) & (0 &- isUsed)
                     repeatCount = 0
-                    repeatLength = length
-                }
-                let old = repeatCount
-                if repeatCount > 0 {
-                    repeatCount = (repeatCount &- 2) &<< extraBits
-                }
-                repeatCount &+= Int(bits.read(bitCount: extraBits)) &+ 3
-                let delta = repeatCount &- old
-                guard symbol &+ delta <= alphabetSize else {
-                    if bits.isOverrun { return used }
-                    throw .invalidValue
-                }
-                if length != 0 {
-                    for offset in 0..<delta {
-                        symbols[used &+ offset] = UInt16(truncatingIfNeeded: symbol &+ offset)
-                        lengths[used &+ offset] = length
+                    symbol &+= 1
+                } else {
+                    let extraBits = code == 16 ? 2 : 3
+                    let length = code == 16 ? previous : 0
+                    if repeatLength != length {
+                        repeatCount = 0
+                        repeatLength = length
                     }
-                    used &+= delta
-                    counts[Int(length)] &+= delta
-                    remaining &-= delta &<< (15 &- Int(length))
+                    let old = repeatCount
+                    if repeatCount > 0 {
+                        repeatCount = (repeatCount &- 2) &<< extraBits
+                    }
+                    repeatCount &+= Int(truncatingIfNeeded: window) & ((1 &<< extraBits) &- 1) &+ 3
+                    window &>>= UInt64(truncatingIfNeeded: extraBits)
+                    taken &+= extraBits
+                    let delta = repeatCount &- old
+                    guard symbol &+ delta <= alphabetSize else {
+                        bits.consume(bitCount: taken)
+                        if bits.isOverrun { return used }
+                        throw .invalidValue
+                    }
+                    if length != 0 {
+                        for offset in 0..<delta {
+                            symbols[used &+ offset] = UInt16(truncatingIfNeeded: symbol &+ offset)
+                            lengths[used &+ offset] = UInt8(truncatingIfNeeded: length)
+                        }
+                        used &+= delta
+                        counts[length] &+= delta
+                        remaining &-= delta &<< (15 &- length)
+                    }
+                    symbol &+= delta
                 }
-                symbol &+= delta
-            }
-            if bits.isOverrun { return used }
+            } while taken <= BitBuffer.minimumRefill &- 8 && symbol < alphabetSize && remaining > 0
+            bits.consume(bitCount: taken)
         }
+        counts[0] = 0
+        if bits.isOverrun { return used }
         guard remaining == 0 else { throw .invalidValue }
         return used
     }

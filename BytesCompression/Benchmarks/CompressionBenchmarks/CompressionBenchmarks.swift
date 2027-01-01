@@ -58,6 +58,8 @@ let benchmarks: @Sendable () -> Void = {
     registerLZEncodeAllocationBenchmarks()
     registerLZBitmapBenchmarks()
     registerLZBitmapAllocationBenchmarks()
+    registerLZ4EncodeBenchmarks()
+    registerLZ4EncodeAllocationBenchmarks()
     registerBZip2Benchmarks()
     registerBZip2AllocationBenchmarks()
     registerBZip2StreamingBenchmarks()
@@ -71,6 +73,7 @@ let benchmarks: @Sendable () -> Void = {
     registerOffloadedBenchmarks()
     registerSmallInputBenchmarks()
     registerStreamSourceBenchmarks()
+    registerUnorderedSourceBenchmarks()
     registerStreamSourceAllocationBenchmarks()
     registerStagedPiecesBenchmarks()
     BenchmarkLimit.enforce()
@@ -432,6 +435,14 @@ func registerCodecAllocationBenchmarks() {
     }
 
     let brotli5 = Lazy { BrotliEncodeFixture(content.value, quality: 5) }
+    for quality in [3, 4, 6, 9] {
+        let fixture = Lazy { BrotliEncodeFixture(content.value, quality: quality) }
+        register("Allocations:Brotli_encode_q\(quality)", configuration: configuration, fixture, check: { f, count in
+            Fixtures.brotliDecodes(f.output[..<count], to: f.input)
+        }) { f in
+            brotliEncodeAll(&f.encoder, f.input, into: &f.output)
+        }
+    }
     let brotli1 = Lazy { BrotliEncodeFixture(content.value, quality: 1) }
     register("Allocations:Brotli_encode_q5", configuration: configuration, brotli5, check: { f, count in
         Fixtures.brotliDecodes(f.output[..<count], to: f.input)

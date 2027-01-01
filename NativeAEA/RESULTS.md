@@ -7,6 +7,33 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2027-01-01: Xcode's `.aea` extracted faster than by xaea (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 25, others building)
+
+Xcode 27.3 RC, 167,542 items, five rounds in turn, each into an empty folder after `sync` and two seconds (`turns`), medians (the least). CPU time in user code and the kernel, the program's own memory:
+
+| | Seconds | CPU, user and kernel | Memory | G instructions |
+|---|---:|---:|---:|---:|
+| Unwrap 1.6.0 | 9.22 (8.75) | 77.9, 32.0 | 1,239 MiB | 927 |
+| **Now** | **7.20** (6.63) | 76.1, 27.0 | 1,730 | 879 |
+| 1.6.0, `--no-quarantine` | 8.03 (7.61) | 77.0, 26.9 | 1,241 | 895 |
+| **Now, `--no-quarantine`** | **6.06** (5.96) | 75.9, 23.2 | 1,638 | 848 |
+| Now, `--no-quarantine --disk-compression lz4` | 6.28 (5.84) | 60.5, 24.1 | 1,795 | 683 |
+| xaea 0.3.2 | 6.89 (6.36) | 75.5, 24.7 | 4,918 | 829 |
+
+**With nothing else running** (load 2, the final code, three rounds in turn): 1.6.0 9.03 s (8.47), now **6.98** (6.38), now with `--no-quarantine` **5.49** (5.45), xaea 6.16 (5.96).
+
+xaea marks nothing as quarantined, so our rows without it stand against its: 11 to 12% faster, in a third of the memory. In the 31 runs of this night on a less quiet Mac both moved between 5.7 and 11 s; only versions in turn say anything.
+
+- **What changed** is in `../Disk/RESULTS.md` (2027-01-01): no compression that saves no block (1.3 s), writers that don't wait for small files (0.6 to 1.0), folders marked by the lanes (0.5 to 0.7).
+- **xaea's source** (MIT, Rust) has the same rule about blocks (a file of one block is compressed only into an attribute of 128 bytes, else left plain), four to six files made at a time, a cache of chunks it has compressed, and decoders that run ahead of the small files as ours do now: up to 160 segments of 16 MiB wait decoded, which is its memory. Ours wait as they'll be stored, a quarter of the size. It writes neither dates nor a quarantine.
+- **Dates**: Xcode's `.aea` has none (no `MTM` in its entries), so not keeping them gains nothing here. It gains up to a tenth on archives of many small files that have them.
+- **LZ4 on the disk** (`decmpfs` types 15 and 16, macOS 27): a fifth less CPU time, no time here, since the file system is what's waited for. A choice for Macs with few cores (`unwrap --disk-compression lz4`, the app's Compression settings); older systems can't read such files, and they're 24 to 25% larger than LZBITMAP's.
+- **Every way of storing it**, CPU time (user and kernel) and space: uncompressed 73 s and 10.7 GB, LZ4 82 and 5.0, LZBITMAP 96 and 4.3, LZFSE 120 and 4.0, zlib 136 and 3.9.
+- **The decode window and the writers stay as they were**: 16 or 32 segments beside the decoders' for 8, medians 7.47 and 9.23 s for 6.79; 32 writers for 24, 7.93.
+- **The quarantine costs a second**, 4 µs a file in APFS. Making each file as a clone of an empty one that has the mark takes 43 µs a file for 26: no.
+
+Checked: every attribute, link, mode, and byte the same as 1.6.0's tree, and `codesign --deep --strict` of the extracted Xcode valid. 60,687 files are compressed for 125,890, in 2% fewer blocks.
+
 ## 2026-12-30, evening: segments waiting, by the width (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
 
 `unwrap test` of Xcode 27.3 RC, best of the rounds, by the buffers beside the decoders' own (32 decoders):

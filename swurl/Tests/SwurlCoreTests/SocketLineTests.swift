@@ -55,16 +55,17 @@ import Testing
         return words
     }
 
-    /// Waits as a thread does until there's something, and takes it.
-    private static func hear(_ line: SocketLine) -> (words: [String], error: Int32) {
+    /// Waits as a thread does until there's something, and takes it: nothing and no error if it takes too long.
+    private static func hear(_ line: SocketLine, within milliseconds: Int32 = 20_000) -> (words: [String], error: Int32) {
         while true {
             var buffer = ByteBuffer(capacity: 0)
             let (count, error, _) = line.take(&buffer)
             if count > 0 || error != 0 { return (words(&buffer), error) }
             guard let own = line.beginWaiting() else { continue }
             var entries = [own.socket, own.bell]
-            poll(&entries, 2, -1)
+            let ready = poll(&entries, 2, milliseconds)
             line.endWaiting()
+            if ready == 0 { return ([], 0) }
         }
     }
 
@@ -131,15 +132,23 @@ import Testing
 
     /// The system's error comes right after a datagram, and nobody sends anything more: all hear of it nonetheless.
     @Test(.timeLimit(.minutes(1))) func errorAfterDatagram() throws {
-        for _ in 0..<20 {
+        var rounds = 0
+        // Some are lost: the system says every 100 ms at most that a port is closed, whoever asked, and other tests ask too.
+        for _ in 0..<100 where rounds < 20 {
             let bench = try Bench(), lines = try (0..<2).map { _ in try #require(bench.shared.join(to: nil)) }
             bench.say("bye", to: lines[0].id)
             bench.stop()
             var byte: UInt8 = 0
             _ = send(bench.shared.descriptor, &byte, 1, 0)
-            #expect(Self.hear(lines[0]).words == ["bye"] && Self.hear(lines[0]).error == ECONNREFUSED && Self.hear(lines[1]).error == ECONNREFUSED)
+            #expect(Self.hear(lines[0]).words == ["bye"])
+            let error = Self.hear(lines[0], within: 250).error
+            if error != 0 {
+                #expect(error == ECONNREFUSED && Self.hear(lines[1]).error == ECONNREFUSED)
+                rounds += 1
+            }
             for line in lines { line.leave(hasGoneSilent: false) }
         }
+        #expect(rounds == 20)
     }
 
     /// Each gets its own, from its own server.

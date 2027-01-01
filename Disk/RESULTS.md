@@ -13,6 +13,37 @@ Disk/bench syscalls        # + Disk syscalls
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2027-01-01: files and decoding at once, and no block spent on nothing (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+Xcode 27.3's `.aea` (167,542 items, 126,000 files that the archive wants compressed) took 8.5 to 9.1 s, xaea 0.3.2 6.4 to 7.0. Three things, each measured alone (`../NativeAEA/RESULTS.md` has the whole table):
+
+**1. Half of its files were compressed for nothing.** `aa extract` stores every file compressed whose bytes get fewer. On APFS an attribute of up to 128 bytes is part of the file's record; a longer one takes blocks of its own, so a file of one block (4 KiB) takes the same space compressed as plain, for two calls more.
+Prices on five lanes, in µs of wall time a file (`ways.c`): empty 10, plain up to 4 KiB 18, compressed into an attribute 29, a fork of 40 KB 40, the quarantine 3 more.
+`savingBlocks` compresses only where the volume's blocks get fewer: 60,687 files for 125,890, 4,147.8 MB of blocks for 4,246.9, 1.3 s less. The attribute may be as long as the kernel reads, 3,802 bytes with its header; one of 3,803 can be set, and the file then reads as nonsense without an error.
+Found by asking the volume (`st_blocks`) about files of every size; HFS+ keeps attributes in a tree, where a short file goes in one whatever it saves.
+
+**2. The writers waited for the files, so the cores and the file system took turns.** `Tools/shape`: under a quarter of the cores busy for two thirds of the run, and the lanes idle for the rest. CPU time and instructions were those of a program that overlaps them.
+Now a writer leaves finished files in blocks of memory and goes on, and the lanes make them as fast as APFS takes them (`ARCHITECTURE.md`, "Prepared files"). Up to a 64th of the memory waits, 64 MiB to 1 GiB. Another 0.6 to 1.0 s.
+
+**3. The planner set each folder's quarantine itself**, 30,000 calls of 45 µs for which everybody waited. The lanes do it. Another 0.5 to 0.7 s with a quarantine; without one nothing changes.
+
+Rejected, with what they gave: more lanes (4: 7.35 s, **5: 6.87**, 6: 7.27); processes instead of threads; making the folders beforehand; other orders of files; other priorities: none was faster than the noise. What's left is APFS: a program that only makes Xcode's tree from memory (`replay.c`) takes 4.9 to 5.6 s, however it's done.
+
+**Waking is what small files cost next.** With files passed on without waiting, an archive of 6,600 small ones made each side wake the other for every file, about 5 µs a time. The first idle writer and the last lane look again for 30 µs before they sleep, resting between looks (`wfe`, `pauseBriefly()`), those asleep are woken one after another, and a lane takes up to eight files at a time: 10,483 waits in the kernel became 5,000, and instructions are 1.6.0's again.
+Waking in a chain without lingering was worse than neither. Then planner and writer, both running flat out on stored files, met at the queue's lock (400 times for 2,000 files, two system calls each): the planner looks again up to four times, a microsecond apart, before the kernel is asked to wait.
+LHA's 2,000 small files with one writer: 8,544 system calls before all this, 8,640 after it, about 8,100 now.
+
+**Allocations.** A block of its own for each megabyte that waits was two allocations, 130 more for an SDK with one writer, and broke the limits of NativeAEA, NativeZip, and Native7z. In slabs that double they are ten at most, and every extraction allocates less than before the change: with 10 cores described 20 to 45 fewer of 150 to 340 (28 limits lowered).
+
+**Dates.** `restoresTimestamps = false` (`unwrap --no-dates`, the app's "Don't keep the archive's dates") saves a system call for a plain file: 6 to 7% of the instructions for the SDK's small files (ZIP 7.06 → 6.66 G, tar.gz, 7z) and up to a tenth of the time. Off by default. Xcode's `.aea` has no dates, so nothing changes there.
+
+**What an extraction that stops leaves.** A review found that folders whose mark was still waiting stayed without a quarantine when a file failed (245 of 300 in one case, bundles among them). Folders' marks go before files now, and those left are set at the end (`StoppedQuarantineTests`).
+
+**The tests** were reworked so that they say what a user of the library can rely on, not how it's done (`EveryWayTests`: one tree through every way of writing it): 399 tests in 19 s, where 373 took 70; lines covered 91.5 → 94.9%. They found three more defects, all older than this: a file 500 unlisted folders down overflowed the stack in a debug build, a folder both locked and closed survived `discard()`,
+and an empty write at a file's end failed for some sizes.
+
+**`Overlap-small-files-then-large`** (`Benchmarks`) is the row for the second point: files alone, work alone, and both together, and how much longer both take than the longer of the two. 100% is perfect; it's 94 to 116% here on a quiet Mac, and anything up to 159 beside four builds, so it has no threshold: `WaitingFilesTests` is the gate.
+
 ## 2026-12-31: files written in any order (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 8)
 
 A source whose parts are decoded in no order can write each where it belongs: `FileOutput.takesAnyOrder()`, then `write(_:at:)`. One 2 GB file in a 7z archive took 6.59 s with its parts written in order and takes 1.06 (`../Native7z/RESULTS.md`).

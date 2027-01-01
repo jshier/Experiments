@@ -15,8 +15,8 @@ import os
 ///   `VolumeSlots`). The first on a container always starts; others on another container never wait on it.
 ///   - Behind one of many entries (more than 1,024, or a count not known yet), the next starts once it's past writing
 ///     (Disk's `finishing` stage), so its passes and publishing overlap the next one's start. File creation limits
-///     there in a way the backlog can't see: a lone Xcode archive leaves its lanes and two-thirds of the cores idle,
-///     yet two at once took as long as two in turn, and four at once 1.15× (in turn, the first is ready at a quarter
+///     there: a lone Xcode archive keeps its lanes busy from start to end (since 2027-01-01; before, it left them idle half the
+///     time, and yet two at once took as long as two in turn, and four at once 1.15×; in turn, the first is ready at a quarter
 ///     of the time). Beside it, one archive known to have few entries at a time starts at once, opened with it or
 ///     later: it runs in the file system slots the large one leaves (Disk's `VolumeSlots` serves older extractions
 ///     first), so the large one isn't slowed.
@@ -417,7 +417,7 @@ public final class ExpansionAdmission: Sendable {
     /// What an expansion of `archive` needs, roughly: its format's decoding memory as configured, and Disk's per
     /// writer buffers (its plan, ~250 bytes an entry, is 40 MB for Xcode's 167 K: left out).
     package static func estimate(for archive: Archive, options: ArchiveOptions) -> Int {
-        decodingEstimate(for: archive, options: options) + max(1, options.disk.writers) * (8 << 20)
+        decodingEstimate(for: archive, options: options) + max(1, options.disk.writers) * (8 << 20) + options.disk.waitingBytes
     }
 
     /// The decoding's part of ``estimate(for:options:)``: all of it when nothing is written (``ReadingAdmission``).

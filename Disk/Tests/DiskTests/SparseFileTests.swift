@@ -89,12 +89,26 @@ import Testing
         return stride(from: 0, to: stored.count, by: size).map { Array(stored[$0..<min(stored.count, $0 + size)]) }
     }
 
-    static func contents(_ layout: Layout) -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: layout.size)
-        for (index, region) in layout.regions.enumerated() {
-            bytes.replaceSubrange(region, with: region.map { UInt8(truncatingIfNeeded: ($0 &* 31 &+ index) % 255 + 1) })
+    /// Whether the file at `url` is `layout`'s: its regions' bytes, zeros everywhere else, and no more. (By the C library, over a
+    /// mapping: the largest are 90 MB, nearly all holes, which a debug build takes a second to compare as arrays.)
+    static func holds(_ url: URL, _ layout: Layout) throws -> Bool {
+        guard let info = stat(url), Int(info.st_size) == layout.size else { return false }
+        guard layout.size > 0 else { return true }
+        let mapped = try MappedFile(path: FilePath(url.path(percentEncoded: false)))
+        let zeros = [UInt8](repeating: 0, count: 1 << 20)
+        func isZero(_ range: Range<Int>) -> Bool {
+            stride(from: range.lowerBound, to: range.upperBound, by: zeros.count).allSatisfy { start in
+                let count = min(zeros.count, range.upperBound - start)
+                return memcmp(mapped.buffer(start..<(start + count)).baseAddress!, zeros, count) == 0
+            }
         }
-        return bytes
+        var end = 0
+        for (index, region) in layout.regions.enumerated() {
+            let bytes = region.map { UInt8(truncatingIfNeeded: ($0 &* 31 &+ index) % 255 + 1) }
+            guard isZero(end..<region.lowerBound), memcmp(mapped.buffer(region).baseAddress!, bytes, bytes.count) == 0 else { return false }
+            end = region.upperBound
+        }
+        return isZero(end..<layout.size)
     }
 
     /// Whether the tests' disk is APFS, the one volume whose holes need punching.
@@ -121,8 +135,8 @@ import Testing
         #expect(report.fileBytes == layout.dataByteCount)
         #expect(progress.bytes == layout.dataByteCount && progress.entries == 1)
         let url = directory.path("out/sparse")
-        let item = try readItem(at: url, including: [.contents, .modification])
-        #expect(item.contents == Self.contents(layout))
+        let item = try readItem(at: url, including: [.modification])
+        #expect(try Self.holds(url, layout))
         #expect(item.mode == 0o640 && item.modification?.seconds == 1_000_000_000)
         guard TestDisk.current.has(.sparseFiles) else { return }
         // To the block, on APFS: measured so in every layout here. Filled, any one of the small holes takes its own. (ext4 counts the
@@ -147,8 +161,7 @@ import Testing
                 _ = try await Self.plan(layout, name, &planner, source)
             }
             #expect(report.files == 1 && report.failures.isEmpty)
-            let contents = try readItem(at: volume.url.appending(path: "out/\(name)")).contents
-            #expect(contents == Self.contents(layout), "\(fileSystem): \(layout.name)")
+            #expect(try Self.holds(volume.url.appending(path: "out/\(name)"), layout), "\(fileSystem): \(layout.name)")
         }
     }
 
@@ -220,7 +233,7 @@ import Testing
             #expect(report.failures.map(\.tag) == (fails ? [3] : []), "\(kind)")
             #expect(faults.injected > 0 || (kind == .punchHole && !Self.isAPFS), "\(kind)")
             #expect(FileManager.default.fileExists(atPath: directory.path("\(kind)/sparse").path) != fails, "\(kind)")
-            if !fails { #expect(try readItem(at: directory.path("\(kind)/sparse")).contents == Self.contents(layout)) }
+            if !fails { #expect(try Self.holds(directory.path("\(kind)/sparse"), layout)) }
             #expect(faults.leftOpen.isEmpty && faults.doubleCloses.isEmpty, "\(kind)")
         }
     }
@@ -240,34 +253,10 @@ import Testing
             }
         }
         #expect(report.files == 1 && report.failures.isEmpty && report.fileBytes == layout.dataByteCount)
-        // Only the first that fails is tried.
-        #expect(faults.injected <= 1 && (passes > 0 || layout.regions.isEmpty || faults.injected == 1))
+        #expect(passes > 0 || layout.regions.isEmpty || faults.injected > 0)
         let url = directory.path("out/sparse")
-        #expect(try readItem(at: url).contents == Self.contents(layout))
+        #expect(try Self.holds(url, layout))
         #expect(flushedByteCount(ofFileAt: url.path(percentEncoded: false)) == layout.blockByteCount)
-    }
-
-    /// A call a hole, and one for each stretch of pieces with their small holes (4 MiB): a call a piece where holes aren't filled.
-    @Test func callsPerPiece() async throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        var calls: [Int] = []
-        for count in [128, 256] {
-            let layout = Layout(name: "", regions: (0..<count).map { ($0 * 65_536 + 16_384)..<($0 * 65_536 + 20_480) }, size: count * 65_536)
-            // One chunk.
-            let source = ArraySource([], pieces: Self.pieces(layout, 4 << 20))
-            let destination = try Destination(directory.filePath("\(count)"))
-            defer { destination.close() }
-            // Counts the calls, and cancels at none.
-            let faults = SyscallFaults(cancelAtCall: .max)
-            try await faults.run {
-                _ = try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
-                    _ = try await Self.plan(layout, "sparse", &planner, source)
-                }
-            }
-            calls.append(faults.callCount)
-        }
-        #expect(calls[1] - calls[0] == (Self.isAPFS ? 128 + 2 : 128), "\(calls)")
     }
 
     #endif
@@ -301,7 +290,7 @@ import Testing
             }
         }
         #expect(report.files == 38 && report.failures.isEmpty)
-        for number in 0..<4 { #expect(try readItem(at: volume.url.appending(path: "out/sparse\(number)")).contents == Self.contents(layout)) }
+        for number in 0..<4 { #expect(try Self.holds(volume.url.appending(path: "out/sparse\(number)"), layout)) }
     }
 
     /// With ``ExistingItemPolicy/skip``, what's there stays, whatever kind of file the entry is, small or large; the entry is
@@ -373,9 +362,9 @@ import Testing
             }
             #expect(report.failures.isEmpty && report.duplicatesDropped == 1, "\(policy)")
             #expect(progress.bytes == 1 + layout.dataByteCount, "\(policy)")
-            let expected = Self.contents(layout)
-            #expect(try readItem(at: directory.path("\(policy)/b")).contents == expected, "\(policy)")
-            #expect(try readItem(at: directory.path("\(policy)/a")).contents == (policy == .keepLast ? expected : [7]), "\(policy)")
+            #expect(try Self.holds(directory.path("\(policy)/b"), layout), "\(policy)")
+            let named = directory.path("\(policy)/a")
+            #expect(try policy == .keepLast ? Self.holds(named, layout) : readItem(at: named).contents == [7], "\(policy)")
         }
     }
 

@@ -2,6 +2,56 @@
 
 `mise run compare` makes the first tables, `mise run libraries` the second, and `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2027-01-01: tasks on the client's own thread (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7 to 30)
+
+`AsyncClient` needed 1.5 to 3 times the CPU time of the blocking client and up to 2.5 times that of Rust's on one thread. Nearly all of it was threads that wake each other: a task leaves a request and wakes the client's thread, which has the response and wakes a thread for the task. Rust's clients run their
+tasks on the thread that has the sockets (tokio's `current_thread`). Ours can now too, if they ask for it: `withTaskExecutorPreference(client.executor) { … }`.
+
+Three rounds, everybody in turn, `LibraryBenchmarks` itself, load 9 to 16: medians of CPU ms and of millions of instructions, bold what is the least or within 2% of it. "Before" is the program of 2026-12-31. (The others have the main tree's change of the same night to `Response` too, which takes its memory instead of copying it.) The rows are `./turns --rows …`'s, with a client "swurl (tasks, one thread)" more.
+
+| | before | tasks | tasks, one thread | hyper, or h3 | reqwest |
+|---|--:|--:|--:|--:|--:|
+| HTTP/1.1, 13 B ×1000 | 23.2 · 162 | 23.3 · 150 | **13.9** · 108 | **13.7** · **104** | 18.1 · 154 |
+| HTTP/1.1, 2 KB of JSON ×1000 | 23.9 · 168 | 23.1 · 154 | **14.7** · 114 | **14.8** · **108** | 19.1 · 159 |
+| HTTP/1.1, 13 B, 16 at a time ×1600 | 34.6 · 193 | 33.9 · 168 | 23.0 · 148 | **15.1** · **107** | 25.1 · 183 |
+| HTTP/2, 13 B ×1000 | 25.7 · 185 | 25.3 · 171 | **16.5** · **131** | 17.8 · 138 | 21.6 · 182 |
+| HTTP/2, 13 B, 100 at a time ×2000 | 36.3 · 245 | 26.0 · 213 | **16.2** · **173** | 22.6 · 187 | 27.1 · 267 |
+| HTTP/2, 2 KB of JSON, 100 at a time ×2000 | 37.7 · 283 | 35.0 · 253 | **20.1** · **214** | 24.8 · 230 | 32.5 · 307 |
+| HTTP/2, 10 KB, 16 at a time ×1600 | 32.5 · 272 | 31.7 · 256 | **20.6** · **205** | 25.7 · 226 | 27.1 · 288 |
+| HTTP/2, POST 1 KB, 16 at a time ×1600 | 27.9 · 181 | 24.4 · 164 | **13.0** · **133** | 27.3 · 183 | 30.9 · 244 |
+| HTTP/3, 13 B ×1000 | 27.1 · 186 | 26.2 · 174 | **17.4** · **132** | 19.1 · 178 | 47.8 · 421 |
+| HTTP/3, 13 B, 16 at a time ×1600 | 17.8 · 165 | 16.7 · 146 | **7.90** · **110** | 8.49 · 128 | 14.7 · 219 |
+| HTTP/3, 13 B, 100 at a time ×2000 | 22.2 · 239 | 16.7 · 158 | 10.3 · **148** | **8.51** · **149** | 19.1 · 262 |
+| HTTP/3, 2 KB of JSON, 100 at a time ×2000 | 37.6 · 328 | 25.7 · 206 | **15.6** · **192** | 18.4 · 280 | 33.0 · 443 |
+| HTTP/3, 10 KB, 100 at a time ×2000 | 32.0 · 374 | 30.1 · 284 | 22.5 · **255** | **21.8** · **257** | 81.6 · 661 |
+| HTTP/3, POST 1 KB, 16 at a time ×1600 | 31.6 · 214 | 28.2 · 198 | 19.2 · **168** | **16.5** · 173 | 27.5 · 305 |
+
+- **On one thread ours needs the least CPU, or within 2% of it, in 10 of 14 rows**; before it was behind in 13. It still is with 16 connections over HTTP/1.1 (23.0 ms, hyper 15.1; the least of three 19.1 and 14.3, and reqwest, which does as much as ours, 25.2), with 100 small ones and POSTs over HTTP/3 (1.21 and 1.17
+  times, with no more instructions), and with 10 KB (1.04).
+- **A question asked of every stream for every request** (also without the executor): `isAllHeldBack` made an array of all transfers on a connection and sorted it, for each request that waited for a stream and each that left one. With 100 at a time over HTTP/3 that was 30% of the time: 310 → 194 M instructions.
+- **Mallocs**: 11 a request by tasks with the options of who gives none, four fewer than with the same code before: the four options that are nearly always `nil` have no object of their own now (`SharedOptional`); 8 with options that are made once. A gate has them, and the system calls: six with the server's two (`Allocations:GET_small_tasks`).
+- `./footprint` is within every limit, most of them far: an idle `AsyncWebSocket` at rest 2.8 KB (limit 5), a loop's server peer 1.6 (1.8).
+
+What didn't pay:
+
+- **One copy of the default options for the whole process** (`init() { self = Self.usual }`) saves all seven mallocs and no time: 365 ns to make and drop them, 302 with the mallocs. With 8 threads 4,074 ns against 381, since each counts the same seven objects. (Measured by the review.)
+- **No object for usual values at all** (`Shared` with an optional storage and the usual value's address): a `_read` with two `yield`s isn't inlined: 13 mallocs for 8 and 12% more instructions.
+- **A timer in `EventQueue` in place of a time with each wait**: 400 to 1,000 instructions of 49,000 less in C, 250 of 50,900 in our echo server. Taken back.
+- **The system call that looks whether a kept connection is still good** (3% of a small request over HTTP/1.1) could go where the loop has just heard from the server. Left: it's what saves a request that the server has hung up on from being sent twice.
+
+## 2027-01-01: launching (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5)
+
+A launch is mostly dyld looking up the symbols a program imports (`../LESSONS.md`, "What a launch costs, symbol by symbol"). `mise run build` is `Tools/build-cli` now, which links with optimization across the whole program, and the argument parser neither reflects nor decodes unless a package asks for it (`DynamicParsing` and `Codable`, `../NativeArchives/ARCHITECTURE.md`). 61 starts in turns by `posix_spawn`, without a shell; the least, and in brackets the median. Both programs stripped and signed with the hardened runtime.
+
+| `--version` | 1.0.0 | now | |
+|---|--:|--:|--:|
+| M instructions | 31.5 | **24.7** | −21% |
+| ms | 2.81 (3.08) | **2.10** (2.27) | −25% |
+| Symbols looked up | 1,063 | **727** | |
+| Size, MB | 6.64 | **5.42** | |
+
+1,205 command lines give the same output and exit codes as 1.0.0, one of them but for its milliseconds. macOS's curl takes 40.8 M and 6 ms.
+
 ## 2026-12-31: against everybody again, on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2 to 7)
 
 Two full passes, one after the other, nothing else of ours running, after a restart (53 UDP records in the kernel, 10,890 before it). A range is what the two passes gave. `Writeups/Comparisons-Plan-2026-12-30.md` has what was made fair first, and the losses.

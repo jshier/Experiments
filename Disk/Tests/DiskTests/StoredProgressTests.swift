@@ -3,71 +3,67 @@ import Disk
 import DiskTesting
 import DiskTestSupport
 import Foundation
-import Synchronization
 import Testing
 
 /// `ExtractionProgress`' finished and stored bytes and codecs, on every path a file is finished by, against what's on
 /// disk: a compressed file's `decmpfs` attribute and resource fork, a plain file's size.
 @Suite(.diskLifetimes) struct StoredProgressTests {
-    /// How the files are written: prepared and made together (small ones; larger ones whole, one batch or several),
-    /// each whole on its own, or streamed (several writes past the staging buffer).
+    /// How the files come: in one write, the small ones gathered first or none; or in several, past what's gathered.
     enum Path: CaseIterable, CustomTestStringConvertible {
-        case prepared, whole, streamed
+        case gathered, whole, streamed
 
         var testDescription: String { "\(self)" }
 
         var settings: ExtractionSettings {
             var settings = ExtractionSettings()
-            // A file is prepared up to the staging capacity: 64 KiB prepares the small ones, 1 byte none.
-            settings.stagingCapacity = self == .prepared ? 64 << 10 : 1
+            settings.stagingCapacity = self == .gathered ? 64 << 10 : 1
             return settings
         }
 
         var writesPerFile: Int { self == .streamed ? 3 : 1 }
     }
 
-    /// Files for every form: empty, one byte (inline, stored larger than itself), inline, a one-chunk fork, one batch
-    /// and several batches, and files that don't pay at each size (plain, or rewritten plain).
+    /// Files for every form: empty, one byte (an attribute larger than itself), one that fits an attribute, forks of a chunk, of a few,
+    /// and of more than are written at once, and files that don't pay at each size (plain, or rewritten plain).
     static let files: [(path: String, bytes: [UInt8])] = [
         ("empty", []),
         ("tiny", Array("x".utf8)),
         ("inline", [UInt8](repeating: 0x61, count: 2_000) + Array("end".utf8)),
         ("fork", DecmpfsTests.zlibData(60_000, seed: 1)),
         ("random", testBytes(30_000, seed: 2, compressible: false)),
-        ("batch", DecmpfsTests.zlibData(300_007, seed: 3)),
-        ("random-batch", testBytes(200_000, seed: 4, compressible: false)),
-        ("batches", DecmpfsTests.zlibData(1_500_013, seed: 5)),
-        ("random-batches", testBytes(1_200_000, seed: 6, compressible: false)),
+        ("chunks", DecmpfsTests.zlibData(140_007, seed: 3)),
+        ("random-chunks", testBytes(90_000, seed: 4, compressible: false)),
+        ("many-chunks", SampleTree.runs(1_100_013)),
+        ("random-many-chunks", testBytes(1_060_000, seed: 6, compressible: false)),
     ]
 
-    /// A file's bytes as stored: its `decmpfs` attribute and resource fork if it's compressed, else its size.
+    /// A file's bytes as stored: its `decmpfs` attribute and resource fork if it's compressed, else its size, and its own resource fork's.
     static func storedSize(_ url: URL) -> Int {
         if decmpfsType(url) != nil { return decmpfsStoredBytes(url).count }
-        return stat(url).map { Int($0.st_size) } ?? -1
+        return stat(url).map { Int($0.st_size) + (extendedAttribute("com.apple.ResourceFork", of: url)?.count ?? 0) } ?? -1
     }
 
-    /// Checks `progress` against the files at `names` in `directory` (and their codecs: `codecs`, or none if no file
-    /// ended up compressed).
+    /// Checks `progress` against the files at `names` in `directory`: their sizes (their sources' resource forks with them), what they're stored in, and by which codecs.
     static func expectStored(
-        _ progress: ExtractionProgress, _ directory: URL, _ names: [(path: String, size: Int)], codecs: Set<DiskCodec>,
+        _ progress: ExtractionProgress, _ directory: URL, _ names: [(path: String, size: Int)], _ comment: Comment = "",
         sourceLocation: SourceLocation = #_sourceLocation
     ) {
         var stored = 0
-        var anyCompressed = false
+        var codecs = Set<DiskCodec>()
         for (path, _) in names {
             let url = directory.appending(path: path)
             stored += storedSize(url)
-            anyCompressed = anyCompressed || decmpfsType(url) != nil
+            if let type = decmpfsType(url), let codec = DiskCodec(decmpfsType: type) { codecs.insert(codec) }
         }
         let finished = names.reduce(0) { $0 + $1.size }
-        #expect(progress.finishedBytes == finished, sourceLocation: sourceLocation)
-        #expect(progress.storedBytes == stored, sourceLocation: sourceLocation)
-        #expect(progress.codecs == (anyCompressed ? codecs : []), sourceLocation: sourceLocation)
+        #expect(progress.finishedBytes == finished, comment, sourceLocation: sourceLocation)
+        #expect(progress.storedBytes == stored, comment, sourceLocation: sourceLocation)
+        #expect(progress.codecs == codecs, comment, sourceLocation: sourceLocation)
         let reading = progress.read()
-        #expect(reading.finishedBytes == finished && reading.storedBytes == stored && reading.codecs == progress.codecs, sourceLocation: sourceLocation)
+        #expect(reading.finishedBytes == finished && reading.storedBytes == stored && reading.codecs == codecs, comment, sourceLocation: sourceLocation)
     }
 
-    @Test(.needs(.fileCompression), arguments: [StoragePolicy.appleArchive, .appleArchiveLZFSE, .lzvnForks, .compressing(.zlib)], Path.allCases)
+    @Test(.needs(.fileCompression), arguments: [StoragePolicy.appleArchive, .appleArchiveLZFSE, .compressing(.lz4), .lzvnForks, .compressing(.zlib)], Path.allCases)
     func everyWholeFilePath(_ policy: StoragePolicy, _ path: Path) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -76,13 +72,15 @@ import Testing
         let progress = ExtractionProgress()
         var settings = path.settings
         settings.progress = progress
-        let (report, _) = try await extract(Self.files, into: destination, options: settings, storage: .compressed(policy), writesPerFile: path.writesPerFile)
-        #expect(report.files == Self.files.count)
-        // Both forms where they can be made: a fork always; inline except LZVN's (none) and streamed files'.
-        #expect(report.forkFiles > 0)
-        #expect(report.inlineFiles > 0 || policy.codec == .lzvn || path == .streamed)
-        #expect(report.plainFiles > 0)
-        Self.expectStored(progress, directory.path("out"), Self.files.map { ($0.path, $0.bytes.count) }, codecs: [policy.codec])
+        // (Over a second in a debug build to find that a megabyte of noise doesn't compress: two codecs' alone.)
+        let files = Self.files.filter { $0.path != "random-many-chunks" || [.lzfse, .zlib].contains(policy.codec) }
+        let (report, _) = try await extract(files, into: destination, options: settings, storage: .compressed(policy), writesPerFile: path.writesPerFile)
+        #expect(report.files == files.count)
+        let out = directory.path("out")
+        Self.expectStored(progress, out, files.map { ($0.path, $0.bytes.count) })
+        // Something of both kinds: what compresses well is compressed, and noise isn't.
+        #expect(decmpfsType(out.appending(path: "chunks")) != nil && decmpfsType(out.appending(path: "random-chunks")) == nil)
+        #expect(progress.codecs == [policy.codec] && progress.storedBytes < progress.finishedBytes)
     }
 
     @Test func plainExtraction() async throws {
@@ -96,16 +94,16 @@ import Testing
         try await extract(Self.files, into: destination, options: settings)
         let total = Self.files.reduce(0) { $0 + $1.bytes.count }
         #expect(progress.finishedBytes == total && progress.storedBytes == total && progress.codecs.isEmpty)
-        Self.expectStored(progress, directory.path("out"), Self.files.map { ($0.path, $0.bytes.count) }, codecs: [])
+        Self.expectStored(progress, directory.path("out"), Self.files.map { ($0.path, $0.bytes.count) })
     }
 
-    /// A large file in pieces: a fork that pays, and one that doesn't (read back and rewritten plain), with LZBITMAP
-    /// and zlib (type 4, its table and resource map counted).
-    @Test(arguments: [(DiskCodec.lzbitmap, true), (.zlib, true), (.lzbitmap, false), (.zlib, false)])
+    /// A large file in pieces: a fork that pays, and one that doesn't (read back and rewritten plain), with an Apple codec's table and with
+    /// zlib's (type 4, its table and resource map counted).
+    @Test(arguments: [(DiskCodec.lzfse, true), (.lz4, true), (.zlib, true), (.lzfse, false), (.zlib, false)])
     func largeFilesInPieces(_ codec: DiskCodec, _ compressible: Bool) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let size = 3_000_017, pieceSize = 100_000
+        let size = 1_100_017, pieceSize = 100_000
         let bytes = compressible ? DecmpfsTests.zlibData(size, seed: 11) : testBytes(size, seed: 12, compressible: false)
         let pieces = stride(from: 0, to: size, by: pieceSize).map { Array(bytes[$0..<min(size, $0 + pieceSize)]) }
         let source = ArraySource([], pieces: pieces)
@@ -115,7 +113,7 @@ import Testing
         var settings = ExtractionSettings()
         settings.writers = 4
         settings.progress = progress
-        let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+        try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
             let file = try await withPathAsync("big") { path async throws(DiskError) in
                 try await planner.beginLargeFile(path, size: size, storage: .compressed(.compressing(codec)), first: bytes.span.bytes, minimumPieceSize: pieceSize)
             }
@@ -125,9 +123,9 @@ import Testing
                 offset += pieces[index].count
             }
         }
-        #expect(report.forkFiles == (compressible ? kept(1, .fileCompression) ?? 0 : 0))
         #expect(progress.bytes == size)
-        Self.expectStored(progress, directory.path("out"), [("big", size)], codecs: [codec])
+        Self.expectStored(progress, directory.path("out"), [("big", size)])
+        #expect(progress.codecs == (compressible ? kept([codec], .fileCompression) ?? [] : []))
     }
 
     /// Files under two policies in one extraction: both codecs.
@@ -138,7 +136,7 @@ import Testing
             ("bitmap", DecmpfsTests.zlibData(60_000, seed: 21), .compressed(.appleArchive)),
             ("vn", DecmpfsTests.zlibData(70_000, seed: 22), .compressed(.lzvnForks)),
             ("plain", DecmpfsTests.zlibData(80_000, seed: 23), .plain),
-            ("big-vn", DecmpfsTests.zlibData(2_000_000, seed: 24), .compressed(.lzvnForks)),
+            ("big-vn", SampleTree.runs(1_100_000), .compressed(.lzvnForks)),
         ]
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
@@ -152,20 +150,22 @@ import Testing
             }
         }
         #expect(progress.codecs == [.lzbitmap, .lzvn])
-        Self.expectStored(progress, directory.path("out"), files.map { ($0.path, $0.bytes.count) }, codecs: [.lzbitmap, .lzvn])
+        Self.expectStored(progress, directory.path("out"), files.map { ($0.path, $0.bytes.count) })
     }
 
-    /// A compressed file the deferred pass gives a resource fork is decompressed by the kernel: stored at its size
-    /// afterwards (inline and in a fork, attachments planned or given by path). Its codec stays among the codecs used.
+    /// A resource fork among a compressed file's attachments (AppleDouble from a ZIP, cpio, or tar carries one): setting it makes the
+    /// kernel decompress the file, its data intact, the fork the archive's. What it takes is its size then, though it was written
+    /// compressed (in an attribute and in a fork, with attachments planned or given by path). Its codec stays among the codecs used.
     @Test(.needs(.fileCompression), arguments: [false, true])
     func filesTheKernelDecompressesAreStoredPlain(_ byPath: Bool) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        let files = [testBytes(200_000, seed: 1, compressible: true), [UInt8](repeating: 0x61, count: 20_000)]
+        let files = [testBytes(70_000, seed: 1, compressible: true), [UInt8](repeating: 0x61, count: 20_000)]
+        let fork = Array("RESOURCE FORK DATA".utf8)
         var blob = ExtendedAttributeBlob()
-        blob.append(name: "com.apple.ResourceFork", value: Array("RESOURCE FORK DATA".utf8).span.bytes)
+        blob.append(name: "com.apple.ResourceFork", value: fork.span.bytes)
         let progress = ExtractionProgress()
         var settings = ExtractionSettings()
         settings.progress = progress
@@ -181,34 +181,27 @@ import Testing
                 }
             }
         }
-        #expect(report.plainFiles == 2)
+        #expect(report.files == 2)
+        for (index, name) in ["forked", "inline"].enumerated() {
+            let url = directory.path("out/" + name), item = try readItem(at: url, including: [.contents, .flags])
+            #expect(item.contents == files[index] && item.isCompressed == false, "\(name)")
+            #expect(extendedAttribute("com.apple.ResourceFork", of: url) == fork, "\(name)")
+        }
         let total = files.reduce(0) { $0 + $1.count }
         #expect(progress.finishedBytes == total && progress.storedBytes == total)
         #expect(progress.codecs == [.lzbitmap])
     }
 
-    /// The counts by hand, and a reading's defaults.
+    /// What a client counts itself: every writer's counts add up, however many write, and a reading has them.
     @Test func readingsCarryTheCounts() {
         let progress = ExtractionProgress()
         #expect(progress.read() == ExtractionProgress.Reading())
         #expect(ExtractionProgress.Reading().codecs.isEmpty && ExtractionProgress.Reading().storedBytes == 0)
-        progress.slot(3).add(entries: 2, bytes: 10)
-        let reading = progress.read()
-        #expect(reading.entries == 2 && reading.bytes == 10 && reading.finishedBytes == 0 && reading.storedBytes == 0)
-    }
-
-    /// The slots' counters are a 128-byte line each: one block aligned to a line, the counters' stride a line, so no two
-    /// slots' counters share one.
-    @Test func slotsKeepTheirLinesToThemselves() {
-        #expect(MemoryLayout<Atomic<Int>>.size == 8 && MemoryLayout<InlineArray<11, Int>>.size == 11 * 8)
-        #expect(ExtractionProgress.lineBytes == 128)
-        #expect(ExtractionProgress.countersStride == ExtractionProgress.lineBytes)
-        // Every slot's counts its own.
-        let progress = ExtractionProgress()
-        for index in 0..<64 {
-            progress.slot(index).add(entries: 1, bytes: index)
+        for index in 0...64 {
+            progress.slot(index).add(entries: 2, bytes: index)
         }
-        progress.slot(64).add(entries: 1, bytes: 0)
-        #expect(progress.entries == 65 && progress.bytes == 64 * 63 / 2)
+        let reading = progress.read()
+        #expect(reading.entries == 130 && reading.bytes == 64 * 65 / 2 && reading.finishedBytes == 0 && reading.storedBytes == 0)
+        #expect(progress.entries == 130 && progress.bytes == 64 * 65 / 2)
     }
 }

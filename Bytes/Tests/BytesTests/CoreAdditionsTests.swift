@@ -572,3 +572,15 @@ enum BitWriterHelper {
         #expect(try UTCDateTime(year: -44, month: 3, day: 15, hour: 12, minute: 0, second: 0).description == "-0044-03-15T12:00:00Z")
     }
 }
+
+@Suite struct UnpredictableSelectTests {
+    @Test("The first value where the condition holds, the second where it doesn't, in 32 and 64 bits")
+    func selects() {
+        for index in 0..<64 {
+            let condition = index % 3 == 0, a = index &* 0x0123_4567_89AB, b = ~index
+            #expect(unpredictableSelect(condition, a, b) == (condition ? a : b))
+            let low = UInt32(truncatingIfNeeded: a), high = UInt32(truncatingIfNeeded: b)
+            #expect(unpredictableSelect(condition, low, high) == (condition ? low : high))
+        }
+    }
+}

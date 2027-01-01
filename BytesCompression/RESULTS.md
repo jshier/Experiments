@@ -8,6 +8,329 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2027-01-01: `.xz` blocks and lzip members written as they're decoded, in no order (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 12 to 25, other agents building)
+
+`ParallelStreamSource` hands out a stream in order, so each block waits in a slot of its whole size until those before it are written. With `xz -9`'s blocks of 192 MiB ten such slots are more than the 2 GiB allowed: 8 decoded, then 2. A file doesn't need its bytes in order.
+`UnorderedStreamSource` decodes each block through its decoder's window (`XZDecoder.reset(block:)`; `LzipDecoder` for members) into pieces of 8 MiB and hands out each as it's done, with its place; `CompressedFile.extract` writes it there (`FileOutput.write(_:at:)`).
+`unwrap extract -q`, one file of 2,000,000,000 bytes (Xcode's platforms and toolchain as one tar, its start changed so that it's a file), 5 rounds in turn, least wall time, CPU time, and most memory:
+
+| File | | Before | Now | 7-Zip 26.07 | `xz -T0`, `plzip` |
+|---|---|--:|--:|--:|--:|
+| `xz -9 -T0`: 10 blocks of 192 MiB, 227 MB | time | 2.15 s | **1.24 s** | 1.89 s | 2.48 s |
+| | CPU time | 6.5 s | 6.6 s | 7.7 s | 11.2 s |
+| | memory | 1,744 MiB | **848 MiB** | 2,144 MiB | 2,769 MiB |
+| `xz -6 -T0`: 80 blocks of 24 MiB, 243 MB | time | 0.67 s | **0.56 s** | 0.76 s | 1.49 s |
+| | CPU time | 7.3 s | 7.3 s | 8.6 s | 12.6 s |
+| | memory | 985 MiB | **683 MiB** | 922 MiB | 1,987 MiB |
+| `plzip -9`: 30 members of 64 MiB, 226 MB (3 rounds) | time | 0.90 s | **0.63 s** | can't open it | 1.72 s |
+| | CPU time | 7.1 s | 7.1 s | | 19.5 s |
+| | memory | 1,836 MiB | **1,337 MiB** | | 2,772 MiB |
+| `xz -9 -T0`, the file not in memory (3 clones) | time | 2.19 s | **1.44 s** | | |
+
+- **Every block has its decoder at once**: a decoder takes its dictionary, a quarter of it as room, a read buffer of 256 KiB, and a piece or two: about 90 MiB for `xz -9`, 20 for `xz -6`.
+- **Pieces of 8 MiB are half of the gain.** With pieces of 1 MiB the 2 GB took 1.46 s with `xz -9`, and with `xz -6` 0.75, *longer* than in order (0.61). The time was in `close`. macOS gathers a file's writes in clusters of up to 8 MiB and starts each on its way to the disk once it's full, but it
+  keeps track of 8 at most: pieces from more places than that are all left until the file is closed, 0.3 to 0.4 s for 2 GB, when nothing else is left to do. A piece that is a whole cluster goes at once (`probe/w.c`, one thread, 10 blocks in turn):
+
+  | Written in | `pwrite`s | `close` |
+  |---|--:|--:|
+  | 1 MiB, from the file's start | 489 to 649 ms | 0 to 3 ms |
+  | 1 MiB, from 10 places | 111 to 146 ms | 508 to 770 ms |
+  | 4 MiB, from 10 places | 110 to 121 ms | 484 to 539 ms |
+  | 8 MiB, from 10 places | 510 to 636 ms | 2 ms |
+  | 16 or 32 MiB, from 10 places | 498 to 671 ms | 1 to 4 ms |
+
+- **So blocks that don't start at a multiple of 8 MiB stay in order** wherever each decoder can hold one (`isSlower`): `xz -4`'s 12 MiB (0.49 s in order, 0.62 in pieces), `xz -1`'s 3 MiB (0.46, 0.66), and 25,000,000 bytes (0.69, 0.72). Where they can't all be held, in pieces is still better.
+- **One writer is enough.** With pieces of 8 MiB it writes the 2 GB in 0.26 to 0.29 s, and 2 and 4 threads take as long (0.26 to 0.31), so decoders that write their own pieces would gain nothing.
+- **The room in the window**: with the decoders' own 4 MiB, a dictionary of 64 MiB moves to the front 31 times a block, 16 bytes for each decoded (7.15 s of CPU time for 6.68). A quarter of the dictionary (16 MiB) is as good as half or all of it (6.60, 6.62).
+- **Buffers beside one for each decoder**: 2, 4, 8, 16, and 32 took the same time with 32 decoders (0.50 to 0.52 s) and 668 to 908 MiB. An eighth of the decoders, 2 at least.
+- What's left is the slowest block: 40 of the 227 MB are in one of `xz -9`'s ten, which no one can share (LZMA2 without a dictionary reset).
+- **Failures**: the first damaged block's in the file, whichever fails first, and no file. It's named as in order but for about 1 damaged file in 1,000, which is called damaged in another way (`mismatch` for `insufficientData`): the two decoders check in another order. A damaged lzip file, and one whose trailing bytes look like a member's end, is decoded again in order, which decides; its progress counts the first try's bytes in both the bytes and the total.
+- **What files claim** (found by a review the same day, with files made for it). A decoder's window is never larger than the budget counts for it: a member decodes to what its trailer says and no further (32 members of 3 MB in all, which said 8 MiB, decoded to 640 each, and named dictionaries of
+  512 MiB, took 18.8 GB; 0.9 now), and each block's room is its own dictionary's, not the largest of any block's (a budget of 2 GiB was passed by half; 2,050 MiB now). A size that the stored bytes can't decode to (more than 8,192 times them: `LZMADecoder.maximumExpansion`) isn't a place to write at: such a file is
+  decoded in order, which says what's wrong.
+- **Where something is at the file's name already, the file is decoded in order**, at that speed. What's to be replaced goes when the first piece is written. In order that's after the first megabytes are known to be right; in no order it was whichever block came first, so a damaged file took the old one with it or didn't.
+  Writing the new file beside the old one and moving it into place would keep both the speed and the old file, for the space of both. Not done: Disk has no such move for one entry.
+- `cat`, `.tar.xz`, and verifying are as they were. Verifying already ran 16 blocks of 192 MiB at once (its budget is 3.1 GiB).
+- **Mallocs**: 75 for 8 MiB in 16 blocks, 74 for 32 MiB in 64 (`Allocations:Stream_xz_pieces_*`): none for a block or a piece. As many as the source in order (74). `Stream source xz 32 MiB`, blocks of 512 KiB in memory: 22 ms in pieces, 33 in order on all cores, 208 on one.
+
+Not done, measured or thought of:
+
+- **An `AsyncSegmentBufferPool`**, a unit a segment (the first version): its turns are for consumers that take units in order. Here nobody who holds a buffer waits for another, and a plain `AsyncBufferPool` lends any buffer to any decoder: a few spare ones for all, not a few for each (16 MiB less a decoder).
+- **Joining the pieces on both sides of a block's start**, so that blocks of any size go to the disk in whole clusters: the piece at a block's start would wait, in its buffer, until the block before it has ended. It would gain `xz -4`'s files about 0.1 s at most.
+- **Writing from the window** (no piece buffers, no copy): the copy is 2 GB, about 0.1 s of CPU time over all decoders.
+
+## 2027-01-01, later: Brotli qualities 6 to 9, tables as large as the stream needs, small decoding (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 10 to 60, other agents building: cycles of one core)
+
+Qualities 6 to 9 on the finders and meta-blocks that 4 and 5 got earlier today. Against Google's brotli 1.2.1 at the same quality, window 22, one call, geometric means over 20 files ("before": 17 of them, without mozilla, nci, and webster):
+
+| Quality | Size over Google's: before | after | Cycles over Google's: before | after | Size against the level below |
+|---|--:|--:|--:|--:|--:|
+| 3 | | −0.72% | | 0.90 | |
+| 4 | | −1.15% | | 1.00 | −5.6% |
+| 5 | | −0.66% | | 0.90 | −6.6% |
+| 6 | +4.60% | **−0.54%** | 0.95 | 0.94 | −1.7% |
+| 7 | +4.22% | **−0.47%** | 0.78 | 0.82 | −1.4% |
+| 8 | +3.58% | **−0.40%** | 0.85 | 0.86 | −0.9% |
+| 9 | +4.28% | **−0.28%** | 0.65 | 0.84 | −0.7% |
+
+- **Files that aren't smaller than Google's**: sao (+0.4 to +0.5%), dickens (+0.3%, +0.7% at 9), webster (+0.2%, +0.6% at 9), CodeMirror.js (+0.1, +0.6, +0.8, +1.1% from 6 to 9), Main.html (+1 to +3 bytes), Three.js (+0.2 to +0.6% from 7 on), reymont (+0.2% at 9). None of the 17 files measured before is larger than our old one of its level.
+- **Than the level below**: the 1.6 KB JSON at 6 (288 bytes for 286), Main.html at 7 (by 2 bytes), the 119 KB JSON at 9; x-ray and sao at 4 (as Google's 4 is, for the same 7-byte hash).
+- **Files slower than Google's, for a mean under 1**: text and JavaScript at 7 to 9, and nci, by 1 to 19%, and the 119 KB JSON by 12 to 32%. Binaries and noise pay for them (x-ray, sao, random).
+- **`DeepFinder`**: Google's buckets (32, 64, 128, 256) and last distances (4, 10, 10, 16), all tags of a bucket in one 64-bit mask (Bytes' `ByteBlock.gather`), rotated to the newest. **One loop over one mask**: a loop for each 16 tags took fewer instructions than Google's and a third more cycles on text,
+  a misprediction at each group's end (dickens at 6: 88.9 to 78.0 cycles a byte).
+- **The old bucket code is gone**, with its choice between tags and no tags by the last meta-block: `BrotliMatcher` is the one-entry parse of qualities 1 and 2, whose bytes and instructions are as they were or fewer (2: −1 to −7%).
+- Looking ahead is taken at 115 points at 6 to 9 too: −0.15% in size.
+
+**Tables as large as the stream needs** (`BrotliMatcher.Shape`): 4 entries a position at quality 5, 2 at 6 to 8, 1 at 9, from 64 buckets (4 at 9) to 2^15. Making an encoder, compressing 1 KB of JSON, and dropping it:
+
+| Quality | Memory touched: this morning | after the first change | now | Cycles: this morning | | now | Google's | (used encoder) |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 564 KB | | 48 KB | 39 K | | 20 K | 18 K | 16 K |
+| 3 | 811 KB | 576 KB | 60 KB | 79 K | 52 K | 39 K | 34 K | 35 K |
+| 4 | 427 KB | 706 KB | 192 KB | 75 K | 77 K | 65 K | 51 K | 53 K |
+| 5 | 1,389 KB | 2,805 KB | 180 KB | 101 K | 119 K | 66 K | 61 K | 54 K |
+| 6 | 1,698 KB | | 97 KB | 139 K | | 68 K | 62 K | 56 K |
+| 9 | 10,406 KB | | under 200 KB | 369 K | | 80 K | 73 K | 69 K |
+
+- malloc hands out 6 to 7.5 MB in all cases (the streaming window of 4.3 MB, commands, staging), of which a one-shot encoder touches what it writes. For a stream of megabytes the table is 2.6 MB at quality 5, 4 MB at 4, 5 and 10 MB at 6 and 7, 21 MB at 8 and 9 (10 MB before; Google's 17 and 34), with a window of 22 bits.
+- A stream that isn't known to end gets a table for eight times what it has, 64 KB at least. When it outgrows that, positions move past the old ones and the parse inserts the window's history again: at most three times a stream. The shape is the stream's own, whatever table a used encoder has, so its bytes are a fresh one's.
+
+**The suspected overrun of `maximumCompressedSize`**: not found. 328,000 outputs of inputs with many kinds of command, and 1,700 inputs built to keep their savings at the 300 bytes that the writer allowed for its codes' descriptions while those grow (every insert length's code, skewed literals, copies of 4 bytes from 16 KB back that
+lose bits): the descriptions took about 100 bytes at that point, where more than 327 are needed. A command that adds a symbol saves more than the symbol's 3 bits. But nothing in the code said so: `writeMetablock` now compares the real size once the header is written, as the other writer does, and quality 3 no longer stores what would have shrunk by under 300 bytes.
+
+**Decoding 1.6 KB of JSON**: 10.0 K cycles to 8.1 K at quality 5, 13.7 K to 11.5 K at 11 (alternating), 1.35 to 1.47 times Apple's before and 1.10 to 1.24 now, about level with Google's.
+
+- **Where they go** (`Tools/profile`, after the first of the two steps below): half to the header (the code lengths 23%, building the tables 28% of all), 36% to the commands, 2 to 4% to dictionary words. Setup and the window are nothing: one call decodes into the caller's buffer.
+- **Code lengths several to a refill, from a window in a register** (the bit buffer came `inout`, so each code waited for a store and a load), **without a branch for zeros**: a length's stores are made either way and kept only if it isn't 0. −9%.
+- **The code-length code's own table filled by runs in bit-reversed order**, not by the general builder: −9%.
+- Larger streams: 0 to −1% in instructions. What's left is `HuffmanTable.build` in Bytes: its codes are stepped one from the other (`next(after:)`, 5 or 6 cycles each), where reversing a counter (`rbit`) would let them overlap. Proposed there, not done: every codec uses it.
+
+**Left**: cycles at 7 to 9 on text; streams at qualities 1 and 2 still store messages of under about 300 bytes that would shrink (found 2026-12-21; the check after the header would allow taking them, at the cost of building the codes).
+
+Tests: the suites of this morning over qualities 3 to 9, tables that grow (fails when the history isn't inserted again), the size bound with exactly that much room. An independent review found no memory error and no illegal stream (170,000 fuzzed encodings, 435,000 corrupted streams against Google's decoder, 18.6 million random prefix codes read alike by the old and
+new readers, all under Address Sanitizer), and two slips, fixed: a stream could build its table again at 1 MB for nothing, and a precondition let a 16-entry bucket into the deep finder.
+
+## 2027-01-01, later: an LZ4 encoder, and LZFSE decoding past Compression's (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 10 to 60, other agents and builds beside it: cycles of one core, in turn, the least of each)
+
+**First passes.** Every figure here is of a process that encodes or decodes its files once. A small input repeated is learnt by the branch predictor, and the more a coder branches, the more it gains. The least of 50
+passes against the first, samba in chunks of 64 KiB:
+
+| Input | Compression | liblz4 | Bytes |
+|---|--:|--:|--:|
+| 256 KB | 3.13 → 2.43 | 3.43 → 1.98 | 2.72 → 2.13 |
+| 1 MB | 3.56 → 3.22 | 4.13 → 3.31 | 3.30 → 3.00 |
+| 4 MB | 4.42 → 4.28 | 4.98 → 4.77 | 3.80 → 3.69 |
+
+Xcode's text files, 24 KB on average, each nine times in a row: Compression 1.72 instead of 2.33. So the figures for those files in the section before this one (LZ4 1.85, LZBITMAP 5.76) are too low; LZBITMAP's first passes
+are 8.51 → 7.42 on all of the files, 7.54 → 6.45 on the text, 8.14 → 7.08 on the archive (-13 to -14%). The package's rows of 1 MiB in chunks repeat their input too.
+
+**`LZ4Encoder`**, one fast level: raw blocks, Compression's `bv41` stream (`decmpfs` types 15 and 16), and the `lz4` tool's frame, through `Compressor` as `.lz4(framed:)` and `.lz4Frame`.
+Cycles a byte and size, in chunks of 64 KiB (liblz4 1.12's default level, acceleration 1):
+
+| | Bytes | | Compression | | liblz4 | |
+|---|--:|--:|--:|--:|--:|--:|
+| Xcode's archive (218 MB) | **2.99** | 36.9% | 3.27 | 37.8% | 3.73 | **36.9%** |
+| 765 files of Xcode.app (39 MB) | **3.20** | **36.0%** | 3.70 | 38.2% | 4.18 | 36.9% |
+| of them text | **2.30** | 20.6% | 2.33 | 21.3% | 2.59 | **20.4%** |
+| dickens | **5.90** | **61.3%** | 7.19 | 64.9% | 8.40 | 63.1% |
+| samba | **3.23** | **37.0%** | 3.72 | 38.5% | 4.10 | 37.3% |
+| mozilla | **3.62** | 51.7% | 3.89 | 52.2% | 4.45 | **51.3%** |
+| xml | **2.94** | 24.8% | 3.23 | 26.6% | 3.42 | **24.2%** |
+| x-ray | **1.91** | 97.3% | 2.53 | 97.2% | 2.89 | **95.4%** |
+
+As one block of up to 16 MiB: 3.14 against liblz4's 3.48 on the archive (35.2% against 36.1%), 6.06 against 6.74 on dickens (58.1, 62.8%), 3.41 against 4.07 on samba, 3.84 against 4.12 on mozilla,
+2.94 against 3.14 on xml (23.0, 22.0%). x-ray is behind there: 2.44 against 1.43 (96.1% against 98.9%: liblz4 skips more of it).
+
+- Four positions at a time are looked up, and the first match chosen by selections: one branch for the four. (A sequence is 10 to 34 bytes of Xcode's segments, and half to three quarters start where the last ended.)
+- A table entry is a position's 16 bits and 16 bits of its 5-byte word's hash: whether there's a match is known without loading the candidate, which was on the chain from one match to the next, and 2^13 entries take 32 KB.
+  Against entries of 8 bytes with the word itself: -3%, at the same size.
+- A match's first 20 bytes are compared without a branch; longer ones 8 bytes at a time.
+- Hashing 5 bytes instead of 4: -7% and slightly smaller: a match of 4 saves one byte and costs a misprediction.
+- The table is sized by the input, 2 KB up to 4 KB of it: -20% for such files.
+- What it writes depends on the input alone; it succeeds with exactly the room its stream takes. An input that changes meanwhile can't take it out of bounds (lengths come from positions, and the table is
+  cleared for each input).
+
+Not kept: 16 positions at once in vectors (+28%), 16 or 64 bytes a step for long matches (+1 to +3%), 2^14 entries (+3% for 1% less), inserting a position behind each match (+1%).
+
+**A `decmpfs` chunk.** `Compressor` with `.lz4(framed: true)` into 65,548 bytes (`maximumCompressedSize(forByteCount: 65_536)`; a chunk that doesn't shrink makes a stored block of that size). If the stream is smaller than
+the chunk, it is the chunk, `bv41` through `bv4$`; otherwise 0xFF and the chunk's bytes. Ten files written so (types 15 and 16, 1 to 256 chunks, raw ones among them) read back the same through the kernel.
+
+**LZFSE decoding**, whole files that Compression encoded:
+
+| | Before | After | | Compression |
+|---|--:|--:|--:|--:|
+| xml | 1.20 | **1.04** | -13% | 1.11 |
+| dickens | 2.62 | **2.14** | -18% | 2.41 |
+| samba | 1.67 | **1.44** | -14% | 1.58 |
+| mozilla | 2.24 | **1.93** | -14% | 2.16 |
+| x-ray | 3.52 | **3.08** | -12% | 3.61 |
+
+- The bitstream's refill adds bytes under the bits that are left, so the next match's bits don't wait for its load: -1 to -5% alone.
+- The next match's three table entries are loaded as soon as their states are known, before its literals and match are copied. Kept as states, LLVM put them on the stack across the copies: -8 to -17% more.
+- 14 to 17% more instructions. The same for the literals' loop: +2 to +10%, not kept.
+- 60,000 streams, whole, cut, and damaged, between guard pages: the same bytes, sizes, and errors as before.
+
+Checks: 937 tests in debug; 937 in release with the bulk sweeps before LZFSE's change, and the 281 of LZFSE, LZ4, and the formats near them again after it; the portable builds' suites of LZ4, LZFSE (with `Portable`), and `Compressor`; 68 of 68
+gates, four of them new; 128 of 128 thresholds, three of them new (no allocations); `Tools/fuzz` for a minute each on two new targets, `lz4-encode` and `lzbitmap-encode`, and on `lzfse` and `lz4-frame`: nothing found. At a load of 45
+to 87 `Allocations:Stream_lz4_parallel_8MiB` made 69 to 72 mallocs instead of 62 (tolerance 6); at a load of 20 it makes 62 or 63, before this change and after it.
+
+---
+
+## 2027-01-01: Brotli qualities 3, 4, and 5 against Google's (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 20, other agents building: cycles of one core, least of 0.25 s of runs)
+
+Against Google's brotli 1.2.1 at the same quality, window 22, one call, geometric means over 20 files (Silesia, five web files, two JSONs, random bytes). Before and after are from different runs, each with Google's beside it:
+
+| Quality | Size over Google's: before | after | Cycles over Google's: before | after |
+|---|--:|--:|--:|--:|
+| 3 | −1.75% | −0.76% | 1.39 | **0.90** |
+| 4 | +0.83% | **−1.10%** | 1.09 | 1.01 |
+| 5 | +3.67% | **−0.66%** | 1.05 | **0.86** |
+
+Quality 5, bytes and cycles a byte (before, after, Google's):
+
+| File | Before | After | Google | | Before | After | Google | |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| JSON 1.6 KB | 296 | 286 | 290 | −1.4% | 35.3 | 38.9 | 42.5 | 0.92 |
+| JSON 119 KB | 13,291 | 12,882 | 13,183 | −2.3% | 23.1 | 19.0 | 22.6 | 0.84 |
+| Main.css | 56,523 | 54,275 | 55,454 | −2.1% | 27.5 | 25.6 | 28.1 | 0.91 |
+| Main.js | 692,704 | 670,710 | 672,116 | −0.2% | 33.7 | 31.7 | 32.8 | 0.96 |
+| dickens | 3,586,549 | 3,390,466 | 3,381,416 | +0.3% | 67.7 | 58.1 | 60.6 | 0.96 |
+| xml | 552,974 | 519,353 | 520,795 | −0.3% | 23.5 | 20.2 | 21.6 | 0.93 |
+| x-ray | 5,629,844 | 5,422,003 | 5,503,290 | −1.5% | 68.5 | 47.6 | 62.3 | 0.76 |
+| samba | 4,627,304 | 4,416,813 | 4,461,158 | −1.0% | 33.5 | 29.1 | 33.7 | 0.86 |
+| random | 1,048,590 | 1,048,584 | 1,048,581 | 0.0% | 5.6 | 1.5 | 3.6 | 0.40 |
+
+- **The recorded cause was mostly wrong.** With Google's features switched off one at a time in its source (sizes, mean of 19 files): literal contexts save 0.23% (at most 1.3%), splitting into blocks 0.37% at meta-blocks of 256 KB. What we lacked was its match finder's table, **2^15 buckets of
+  16 over a hash of five bytes** where ours had 2^14 over four (1.6%, 4.9% on dickens), and the **static dictionary** (1.0%; 15% on a 2.8 KB page, 2% on the 1.6 KB JSON).
+- **`BrotliMatchFinders.swift`** (qualities 3 to 5; one parse, generic over its table): quality 5's buckets with 8 more bits of hash each, all 16 compared at once, and their mask as nibbles, so that one rotation puts the newest first; the last four distances
+  tested in one branch; no ring buffer's masks. 139 instructions a byte on dickens for Google's 195 before any of the coding below. Qualities 3 and 4 have Google's "quick" tables, 2 and 4 entries in place of chosen slots: 2^17 of them, quality 4 2^20 of seven-byte strings from 1 MB on.
+- **`BrotliMetablock.swift`, `BrotliMetablockWriter.swift`** (4 and 5): Google's greedy splitter for the three categories, over meta-blocks of 512 KB. Literals are always counted by its 13 static contexts, and the histograms of every type and context then clustered by what their codes
+  would cost, descriptions included; Google picks 1, 2, or 13 contexts from samples and codes each alone. That is where most files end up smaller than Google's (x-ray −1.5%, osdb −2.0%, which Google codes without contexts).
+- **Looking ahead is taken at 115 points, not Google's 175** (quality 5): −0.2% on average for no time.
+- **Incompressible data** was most of quality 5's worst row: the tags rule out random candidates, and past 2 KB without a match the parse steps 32 bytes, not 16. The check that stores such blocks samples 64 KB at a time: sampled whole, different alphabets one after the other look like noise (Google's
+  quality 4 stores them).
+- **Binaries are larger than before at 3 and 4**, as Google's are: mozilla 5.3% and 2.4%, x-ray 1.8% and 6.6%, sao 1.7% and 5.3%, the 119 KB JSON 5.0% and 6.4%; text is smaller (dickens −3.3% and −10.8%). For that, quality 3 takes a third less time; quality 4 half as long on x-ray, but about as long as before on most
+  (mozilla 1.03 of Google's cycles before, 1.06 after; dickens 1.12 and 1.15).
+- **Qualities 1, 2, and 6 to 9**: the same bytes (42 outputs compared), instructions within 1%. **Quality 5 is now smaller than 6 in less time** (dickens 3,390,466 bytes against 3,547,013): 6 to 9 keep the old table and one code a category. Moving them over is the next step, not taken here.
+- **Left**: dickens +0.3%, webster +0.2%, sao +0.4%, Main.html +0.1% at quality 5 (larger meta-blocks give text 0.1% and cost binaries 0.5%); quality 4 is 1.05 to 1.2 times Google's cycles on text and JavaScript; nci is 1% larger at 3 and 4; a 455-byte page 219 bytes for Google's 197. Decoding the 1.6 KB response
+  wasn't touched: 1.17 times Apple's cycles in `bench-rivals`, 1.41 in the program these were measured with.
+
+**Tried, not kept**
+
+| | |
+|---|---|
+| A look-ahead search that starts from the length it needs to win | +8% cycles on dickens, with the dictionary left out of it +2% size on Main.html |
+| Meta-blocks of 1 MB | mozilla +0.5%, samba +0.3%, text −0.1% |
+| No contexts below 1,000 literals | Main.html +2.1%; below 600 they cost the 1.6 KB JSON 26% of its time |
+| Block splitting at quality 3 | samba −1.2%, mozilla −2.2%, but 0.13 of Google's cycles more |
+| Prefetching quality 4's next bucket | nothing |
+| Literal score 125 or 145, distance bit 27 or 33 | −0.1% here, +0.9% there |
+
+Tests: `BrotliSplitMetablockTests` (every length to 40, every window, dictionary words at each cut, changing statistics, more types than there may be, long last copies, more commands than a meta-block holds, flushed pieces of 1 to 1,000 bytes, sliding windows, lanes, reuse; all three decoders), the corpus and 12,000 mixtures in the bulk set.
+An independent review found no memory error and no illegal stream in 167,000 fuzzed cases under Address Sanitizer (8.6 GB), and that quality 4's table, once grown, changed later streams' bytes (fixed).
+
+## 2027-01-01: LZBITMAP encoding 12 to 18% faster, LZMA's selections kept selections (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5 to 50, other agents and builds beside it: cycles of one core, old and new alternated, the least of each)
+
+The two codecs that take most of the extraction of Xcode's `.aea`, on its own data: LZMA on 78 of the 623 compressed segments of 16 MiB (every eighth), LZBITMAP on 13 of them decoded and
+cut into 64 KiB (218 MB), and on 765 files of Xcode.app (39 MB), each 64 KiB with 64 KiB of room as `decmpfs` has it. Cycles a byte; `lzma-turbo` is 7-Zip's assembly loop in xaea's fork (64c2208).
+
+| LZMA decoding, by how small the segment got | Segments | Before | After | lzma-turbo |
+|---|--:|--:|--:|--:|
+| under 15% | 29 | 7.80 | **7.70** | 8.21 |
+| 15 to 25% | 32 | 18.84 | **18.63** | 19.86 |
+| 25 to 50% | 12 | 23.63 | **23.44** | 24.89 |
+| over 50% | 2 | **43.45** | 43.57 | 45.59 |
+| stored, for the most part | 3 | **6.60** | 6.62 | 6.94 |
+| all | 78 | 15.63 | **15.49** (-0.9%; instructions -3.0%) | 16.47 |
+
+| LZBITMAP encoding, 64 KiB chunks | Before | After | | Compression |
+|---|--:|--:|--:|--:|
+| Xcode's archive | 7.91 | **6.96** | -12.0% | 8.88 |
+| Xcode's files | 8.17 | **6.96** | -14.7% | 9.28 |
+| of them text (average 24 KB) | 7.01 | **5.76** | -17.8% | 8.30 |
+| of them Mach-O | 8.31 | **6.79** | -18.3% | 9.20 |
+| random | 8.78 | **8.29** | -5.6% | 10.5 |
+
+**LZBITMAP's encoder**, the same bytes as before (Compression's):
+
+- Whether a group repeats the one a period back is compared in general registers, by loads of its own (-3.3%). It was taken from the vectors, some ten cycles later, and one group in six is mispredicted there.
+- A byte repeated through a group is inserted once (-2.9%): its eight positions share a bucket, and each insertion waited for the store of the one before.
+- In an input of 64 KiB or less the table's entries are positions, so the candidates are addressed from them directly, not through a vector and back (-4.8%). A copy of the loop for it; longer inputs keep the other.
+- One loop over a chunk's groups where the room can't run out, instead of blocks of 16 whose end was mispredicted (-1.8%).
+- After an input of 8 KB or less only the buckets it filled are emptied, not all 512 KB (12,000 cycles): 11% on Xcode's text files. **Such an input is encoded from a copy**, since the
+  buckets are found by hashing it again: a review showed that an input changing meanwhile (a mapped archive) left positions behind that the next call believed, and read out of bounds.
+  With the copy, its probe finds none in 3 × 2,000 calls.
+
+**LZMA**: LLVM guesses whether a selection is predictable, and turns it into a branch where it thinks so. Any change around the loop could tip it: with the loop's mode as a type, the same
+source went from 15.7 to 19.1 cycles a byte. Bytes' new `unpredictableSelect` (`__builtin_unpredictable`, which marks the `select`; no assembly) keeps every bit's selections, and the mode
+is a type now, so it can't become a run-time value as the loop grows.
+
+**LZBITMAP decoding**: 16 groups of nothing but literals are copied as 128 bytes: the first megabyte of mozilla in 64 KiB chunks 0.737 → 0.620 cycles a byte (Compression 0.520: from 1.42 to
+1.19 times). Others -3 to +1.5% (dickens 0.584 → 0.587, xml 0.677 → 0.687, samba 0.723 → 0.701, Xcode's 0.762 → 0.766). Xcode's own data was ahead already: LZBITMAP 0.92 of Compression's cycles, LZFSE 0.98, LZ4 0.88.
+
+**LZ4 for `decmpfs`** (types 15 and 16; `COMPRESSION_LZ4`, the `bv41` framing): there is no LZ4 encoder here, only decoders. Compression's, on the same chunks:
+
+| | LZ4: cycles a byte | size | LZBITMAP (ours): cycles | size |
+|---|--:|--:|--:|--:|
+| Xcode's archive | 3.25 | 37.8% | 6.96 | 29.8% |
+| Xcode's files | 3.39 | 38.2% | 6.96 | 28.9% |
+| of them text | 1.85 | 21.3% | 5.76 | 19.7% |
+
+Its streams decode with our framed decoder. For text it costs a third of the cycles for 8% more space, which is why xaea chooses it for small and text files.
+
+Chunks that don't compress: 6 of 3,328 in the archive (0.2%). Giving up on them early without changing any output can't save anything: a chunk is stored when it reaches its own size, which
+random data does only at its end.
+
+No gain, not kept (LZMA unless said, cycles a byte against the version it changed):
+
+- Normalizing without a branch: everywhere +5 to +6%, in matched literals only (the fork's change) +2.5%. It lengthens every bit's chain by a cycle or two; the branches it saves cost less than that.
+- A step of 5 cycles instead of 6 (both outcomes' ranges from `mul` and `msub`, both shifted before the selection): right on its own, nothing in the loop (+1 to +2%), since finding a
+  bit's probability is a second chain of 6. With four grandchildren in one load, that one is 4.7, and the next input byte read ahead: -0.1 to -0.8% for 11% more instructions.
+- Direct bits by division (two mispredictions fewer a match, 15% of all of them): +1.6%. They were decided early, off the chain, and cost next to nothing. Trees written out: +0.2%.
+- LZBITMAP encoding: a block's buckets prefetched +4.9%; the slow choice taken only where it can differ +3.7%.
+- LZBITMAP decoding: blocks of literals found in the vector pass: mozilla -12%, the others +1 to +7%.
+
+Checks: 928 tests in release with the bulk sweeps, and in debug; the portable builds' LZBITMAP and LZMA suites; 64 of 64 gates; 125 of 125 thresholds; `Tools/fuzz` for a minute each on lzma, lzma2, xz, lzip, lzbitmap: nothing found.
+
+---
+
+## 2027-01-01: the DEFLATE encoder past libdeflate 1.27 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 42, other agents building: cycles of one core)
+
+Yesterday's encoder took 1.01 to 1.4 times libdeflate's cycles on nearly every row. It's ahead now at all nine levels but for three rows: JSON (119 KB) at level 1 (1.07), Main.css at level 7 (1.10), and xml at level 1 (level). Every byte of output is the same as before. Cycles a byte, the least of 2
+rounds in turn (old, new, libdeflate):
+
+| File | Level 1 | Level 2 | Level 4 | Level 6 | Level 9 |
+|---|---|---|---|---|---|
+| dickens | 14.3, **12.8**, 13.7 | 23.7, **18.4**, 20.0 | 29.0, **23.5**, 25.7 | 40.5, **36.3**, 37.0 | 77.2, **69.7**, 73.0 |
+| xml | 6.73, 6.38, 6.34 | 10.7, **8.29**, 8.86 | 12.3, **9.82**, 10.6 | 16.1, **14.2**, 14.8 | 34.8, **32.6**, 35.2 |
+| samba | 9.75, **7.99**, 9.04 | 15.0, **11.8**, 12.7 | 17.3, **14.0**, 15.0 | 23.9, **21.3**, 22.2 | 49.3, **46.7**, 51.8 |
+| Main.js | 8.84, **8.19**, 8.24 | 13.5, **10.4**, 11.3 | 16.6, **13.4**, 14.3 | 22.0, **19.9**, 20.8 | 44.7, **42.3**, 45.6 |
+| Main.css | 6.91, **5.47**, 5.78 | 10.5, **7.44**, 8.61 | 12.8, **10.2**, 10.7 | 19.7, **16.7**, 17.0 | 33.3, **31.2**, 33.4 |
+| x-ray | 23.4, **13.2**, 22.1 | 32.4, **25.5**, 27.9 | 32.6, **25.5**, 27.9 | 37.2, **28.4**, 31.3 | 41.4, **32.8**, 35.8 |
+| JSON, 119 KB | 4.20, 4.06, **3.81** | 7.15, **4.57**, 5.79 | 9.08, **5.87**, 7.48 | 14.9, **11.9**, 16.5 | 93.4, **91.7**, 102 |
+| random, 1 MB | 20.5, **6.14**, 20.2 | 30.6, **23.6**, 26.7 | 30.7, **23.5**, 27.0 | 32.6, **24.5**, 28.5 | 33.4, **24.9**, 28.2 |
+| 200 × 1 KB | 32.9, **21.0**, 28.8 | 50.8, **27.8**, 44.2 | 49.8, **27.6**, 44.7 | 53.3, **30.3**, 47.2 | 56.0, **33.4**, 49.4 |
+| a flat screenshot | 2.78, **2.47**, 2.75 | 4.69, **3.06**, 3.44 | 5.29, **3.65**, 4.05 | 6.24, **5.32**, 6.79 | 26.3, **25.6**, 27.8 |
+| a photo's filtered rows | 22.9, **7.13**, 22.1 | 34.1, **27.1**, 30.0 | 34.0, **27.1**, 30.1 | 37.4, **29.2**, 32.6 | 37.7, **29.5**, 32.4 |
+
+At levels 1 and 6 also: 1,000 × 64 B 369 → **150** (280) and 440 → **159** (379); 50 × 4 KB 18.4 → **15.2** (16.5) and 36.0 → **26.8** (32.0); JSON of 1.6 KB 16.3 → **10.2** (14.9) and 25.0 → **14.1** (24.5).
+
+- **One address for all tables** (`MatchTables`), and a parser's state in a local that's never lent out: each position had loaded three tables' addresses and masks from memory. With the next two: 85 instructions a byte → 52 at level 2 (dickens), and −17 to −34% of the cycles there, −7 to −25% at level 6 on files of 100 KB and more.
+- **Two copies of each parser**: far from the data's end nothing checks a length.
+- **Blocks are split by sums of the symbol counts**, made every 512 symbols, where every symbol had counted in two places.
+- **Insertions after a match without asking how many** (levels 1 to 4): eight at a time, then seven of which those past the match go to a place that's nobody's. −8% at level 1 on dickens, −13% on JSON at level 2. The lazy levels got only the eights: with the seven, Main.css lost 4%.
+- **Level 1 compares both entries of a bucket before it asks whether they're in the window** (from 32 KB on, where whatever they say is in the input): that question can't be predicted where there are few matches. x-ray 21.9 → 12.8, photos 21.8 → 7.5, random data 19.9 → 6.2, in the same run.
+- **Three or seven** (added after the merge): with seven steps always, PNGs of photos at level 1 took 10% more instructions than before and broke BytesImage's limits. Where a block's matches were 5 bytes or fewer on average (photos 4.0 to 4.9, text 5.2 and up) the next one's shortest matches take three steps: 347 → 314 M instructions for a
+  photo at the same cycles. In text that question can't be predicted (dickens +7% cycles), so there it's seven. An image encoder says what its data are (`isPixels`) and always gets three or seven. PNGs against the code before: level 1 −3 to −35% cycles, small ones at levels 6 and 9 −32% instructions.
+- **The block writer** masks a run's last three literals instead of asking how many there are, and has one table entry for a symbol's code, base, and extra bits. −2% on large files, −5 to −14% on streams up to 4 KB, which also lose the table of 256 match lengths made for each block.
+- **Streams up to 8 KB don't empty the tables** (128 or 192 KB of stores): they begin where the last one ended, and what's before that isn't theirs. Once for 64 KB of streams instead of once for each.
+
+**Tried and rejected.** A bucket as one 32-bit load and store: 2.7 times as long in runs of one byte, each position waiting for the store before. Comparing 8 bytes of both entries at once, with no branch but one: −39 to −64% where there are few matches, but +8% on Main.js, since whether it's a match is known later. Measuring both matches and choosing without a branch: LLVM
+made branches of it in three forms, and the plain order was 2 to 8% faster once the insertions had changed. For the **decoder**, 48 bytes of each match at once, as libdeflate copies: xml −5%, Main.js −2%, but Main.css +3.6% and 1 KB streams +2.4%; 32 bytes a round after the first 32: xml −3 to −4%, samba −1.7%, Main.js −1.4%, but JSON up to +2.7%, 1 KB +1%, a flat image +1.5%. Neither was kept: decoding is as it was, 1.01 to 1.09 of libdeflate's.
+
+**Two defects that a review found**, and no test, nor 1,600 random streams against the old encoder: after history with no block behind it (the parallel encoder's empty last chunk, `DeflatePieceEncoder`'s empty piece) the next short stream took the history's positions for its own, read past its input, and wrote a stream that doesn't inflate; and after 98,304 bytes of
+flushes of fewer than 5 bytes the window lagged behind (valid, 2 or 3 bytes larger than before). Both have tests that failed first, and the random streams have pieces behind history now: 6,000, all the same as the old encoder's.
+
 ## 2026-12-31, night: every codec against its rivals, on the final code (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3 to 4)
 
 `Tools/bench-rivals BytesCompression CompressionBenchmarks`: 666 rows in processes of their own, three rounds in turn, medians. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. One core. Each of the 287 things compared by the cycles of our best form (whole input, in pieces, as a message) against the best of libdeflate, zlib, zlib-ng, libzstd, Google's brotli, liblz4,

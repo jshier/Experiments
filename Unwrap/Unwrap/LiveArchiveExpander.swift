@@ -116,6 +116,7 @@ public final class LiveArchiveExpander: ArchiveExpander {
             do throws(ArchiveError) {
                 var options = ArchiveOptions(resources: resources)
                 options.diskCompression = settings.diskCompression
+                options.disk.restoresTimestamps = !settings.ignoresDates
                 // The inspector's choice: only those entries, re-rooted at their common parent.
                 if let selection {
                     options.selection = selection.entries

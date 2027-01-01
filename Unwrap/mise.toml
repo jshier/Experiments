@@ -3,6 +3,7 @@
 # repository root. A fresh clone trusts this file once: `mise trust Unwrap/mise.toml`.
 #
 #   mise run build [--release] [XCODEBUILD_ARG...]   Debug build ("Unwrap Debug.app"), or Release ("Unwrap.app")
+#   mise run tool                                    the command-line tool the app embeds, by itself (the builds run it)
 #   mise run test [--release | --archives | --ui | --all] [XCODEBUILD_ARG...]   the unit tests (Debug: immediate), the
 #                                                    real-archive tests or the UI tests (Release), or all three
 #   mise run version [--bump PART | --set X.Y.Z] [--build N]   print or change the version and build number
@@ -679,6 +680,14 @@ check_app "$(built_app "$config")"
 {% endraw %}
 '''
 
+# The command-line tool the app embeds (Contents/Helpers/unwrap): NativeArchives' own `unwrap`, built by Tools/build-cli for a quick
+# launch, or for a Debug app as a debug build, which takes seconds. Xcode's UnwrapTool target runs this when what the tool's made of
+# changed (Scripts/build-tool.xcfilelist), and says which, where it goes, and how it's signed; by itself it makes .build/tool/unwrap.
+[tasks.tool]
+description = "Build the command-line tool as the app embeds it (.build/tool/unwrap, or --debug; what Xcode's UnwrapTool target runs)"
+quiet = true
+run = "Scripts/build-tool"
+
 [tasks.test]
 description = "Run the app's tests: the unit tests (Debug, or --release), --archives, --ui, or --all"
 quiet = true
@@ -1039,7 +1048,7 @@ keep=0
 [ "${usage_keep:-}" = true ] && keep=1
 # Every Settings choice at its default for each launch (the argument domain wins over the saved preferences), the
 # same as `unwrap`'s defaults, except the reveal, which is off: a Finder window per archive otherwise.
-app_defaults=(-RevealsExpandedItems NO -IgnoresQuarantine NO -DiskCompression archived)
+app_defaults=(-RevealsExpandedItems NO -IgnoresQuarantine NO -IgnoresDates NO -DiskCompression archived)
 cli=${usage_cli:-}
 if [ -n "$cli" ]; then
   [ -x "$cli" ] || { echo "bench: no unwrap at $cli" >&2; exit 2; }

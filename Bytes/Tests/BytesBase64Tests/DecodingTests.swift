@@ -152,6 +152,25 @@ func decodingError(_ text: [UInt8], alphabet: Base64.Alphabet = .standard, paddi
         }
     }
 
+    /// Lines into exactly as much room as they need, and a byte less: nothing is written past it.
+    @Test func linesIntoExactRoom() throws {
+        for lineLength in [16, 20, 28, 32, 64, 76, 100, 256] {
+            for count in [1, 11, 12, 13, 48, 57, 58, 192, 228, 229, 1_000] {
+                let bytes = SampleBytes.random(count, seed: UInt64(count)), characters = Array(Base64.encodedString(bytes.span.bytes).utf8)
+                let text = Array(stride(from: 0, to: characters.count, by: lineLength).map { characters[$0..<min($0 + lineLength, characters.count)] }.joined(separator: "\r\n".utf8))
+                for missing in 0...1 {
+                    var output = [UInt8](repeating: 0xEE, count: count + 32)
+                    var whole = output.mutableSpan
+                    var span = whole._mutatingExtracting(first: count - missing)
+                    var writer = AlignedBytesWriter(&span), failure: BytesError?
+                    do throws(LocatedBytesError) { try Base64.decode(ignoringWhitespaceIn: text.span.bytes, into: &writer) } catch { failure = error.error }
+                    #expect(failure == (missing == 0 ? nil : .insufficientCapacity) && writer.byteCount == (missing == 0 ? count : 0), "\(count) in lines of \(lineLength)")
+                    #expect((missing != 0 || output.starts(with: bytes)) && output[(count - missing)...].allSatisfy { $0 == 0xEE }, "\(count) in lines of \(lineLength)")
+                }
+            }
+        }
+    }
+
     /// Out of room in the second buffer: the error is at the start, and the writer keeps nothing.
     @Test func whitespaceCapacity() throws {
         let text = Array(Array(repeating: String(repeating: "QUJD", count: 16), count: 20).joined(separator: "\n").utf8)

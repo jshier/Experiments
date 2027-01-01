@@ -1,4 +1,5 @@
 import ArgumentParser
+import ArgumentParserMacros
 import Bytes
 import BytesSockets
 import Darwin
@@ -74,7 +75,7 @@ final class Times: Sendable {
 
 struct Failure: Error, CustomStringConvertible { var description: String }
 
-enum Runtime: String, ExpressibleByArgument, CaseIterable { case waits, async }
+enum Runtime: String, ExpressibleByArgument, CaseIterable { case waits, async, oneThread = "one-thread" }
 enum Sockets: String, ExpressibleByArgument, CaseIterable {
     case own, handedOn = "handed-on", shared, sharedByAll = "shared-all"
 
@@ -106,6 +107,7 @@ func options(resumes: Bool, _ sockets: Sockets) -> WebTransportClientOptions {
 func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: value >> (56 - 8 * $0)) } }
 
 /// swurl's WebTransport client in the scenarios of ../../../README.md: by calls that wait, or ``Tasks``.
+@DirectParsing
 @main struct Ours: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "ours")
 
@@ -114,7 +116,7 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
     @Option var count: Int?
     @Option var size: Int?
     @Option var parallel: Int?
-    @Option(help: "Calls that wait on this thread, or tasks.") var runtime = Runtime.waits
+    @Option(help: "Calls that wait on this thread, tasks on the threads they have without asking, or tasks on the one that waits for the sockets.") var runtime = Runtime.waits
     @Option(help: "How connections come by their sockets.") var sockets = Sockets.own
     @Option(help: "How many servers there are, at the URL's port and those after it.") var servers = 1
     @Option(help: "Not looked at: any certificate is trusted.") var certificateHash: String?
@@ -134,11 +136,14 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
         getrlimit(RLIMIT_NOFILE, &limit)
         limit.rlim_cur = min(limit.rlim_max, 10_240)
         setrlimit(RLIMIT_NOFILE, &limit)
-        if runtime == .async {
-            try await Tasks(url: url, resumes: scenario == .setupResumed, sockets: sockets, servers: servers).run(
-                scenario, count: count ?? scenario.count, size: size ?? (scenario.isTrip ? 32 : scenario == .streams ? 1_024 : 1_000), parallel: parallel ?? scenario.parallel
-            )
-        } else { try wait() }
+        if runtime == .waits { try wait() } else {
+            let tasks = Tasks(name: runtime == .async ? "ours (async)" : "ours (async, one thread)", url: url, resumes: scenario == .setupResumed, sockets: sockets, servers: servers)
+            try await withTaskExecutorPreference(runtime == .async ? nil : AsyncWebTransport.executor) {
+                try await tasks.run(
+                    scenario, count: count ?? scenario.count, size: size ?? (scenario.isTrip ? 32 : scenario == .streams ? 1_024 : 1_000), parallel: parallel ?? scenario.parallel
+                )
+            }
+        }
         fflush(stdout)
         _exit(0)
     }

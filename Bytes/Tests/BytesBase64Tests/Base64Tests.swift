@@ -94,6 +94,24 @@ func reference(_ bytes: [UInt8], alphabet: Base64.Alphabet = .standard, padding:
         #expect(String(decoding: output, as: UTF8.self) == ">>Zm9vYmFy")
     }
 
+    /// Every length from every alignment: nothing is written before the text or after it, and as much as was said.
+    @Test func writesOnlyTheText() throws {
+        for count in 0...160 {
+            let start = count % 16, bytes = SampleBytes.random(count + start, seed: UInt64(count))
+            for padding in [true, false] {
+                let size = Base64.encodedByteCount(of: count, padding: padding)
+                var output = [UInt8](repeating: 0xEE, count: size + 40)
+                var span = output.mutableSpan
+                var writer = try AlignedBytesWriter(&span, atByteOffset: 7)
+                try Base64.encode(bytes.span.bytes.extracting(droppingFirst: start), into: &writer, padding: padding)
+                let end = writer.byteOffset
+                #expect(end == size + 7)
+                #expect(output[7..<end].elementsEqual(reference(Array(bytes[start...]), padding: padding).utf8), "\(count)")
+                #expect(output[..<7].allSatisfy { $0 == 0xEE } && output[end...].allSatisfy { $0 == 0xEE }, "\(count)")
+            }
+        }
+    }
+
     /// The same past a block, where the last block overlaps the one before (1 to 47 bytes after 48), and
     /// past the bytes before the reader's position.
     @Test(arguments: [49, 64, 95, 96, 143])

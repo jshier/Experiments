@@ -25,7 +25,7 @@ import Testing
             try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
                 for index in files.indices {
                     planned.add()
-                    _ = try await planFile(&planner, "d\(index % 10)/f\(index)", index: index, size: files[index].count, storage: .compressed(.appleArchive))
+                    _ = try await planFile(&planner, "d\(index % 10)/f\(index)", index: index, size: files[index].count, storage: .compressed(.compressing(.zlib, level: 1)))
                     if index + 1 == cancelAfter {
                         reached.arrive()
                         await cancelled.wait()
@@ -58,7 +58,7 @@ import Testing
     func cancellingMidFileRemovesIt() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let size = 4_000_000
+        let size = 1_000_000
         let bytes = testBytes(size, seed: 3, compressible: true)
         let pieces = stride(from: 0, to: size, by: 100_000).map { Array(bytes[$0..<min(size, $0 + 100_000)]) }
         let source = ArraySource([], pieces: pieces)
@@ -70,7 +70,7 @@ import Testing
         let task = Task(executorPreference: OwnThreads.executor) {
             try await Extraction.run(into: destination, source: source) { (planner: inout Planner<ArraySource>) throws(DiskError) in
                 let file = try await withPathAsync("big") { path async throws(DiskError) in
-                    try await planner.beginLargeFile(path, size: size, storage: .compressed(.appleArchive), first: bytes.span.bytes, minimumPieceSize: 100_000)
+                    try await planner.beginLargeFile(path, size: size, storage: .compressed(.compressing(.zlib, level: 1)), first: bytes.span.bytes, minimumPieceSize: 100_000)
                 }
                 for index in pieces.indices {
                     try await planner.piece(-1 - index, of: file, at: index * 100_000, count: pieces[index].count)

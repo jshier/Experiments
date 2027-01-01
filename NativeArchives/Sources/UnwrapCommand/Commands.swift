@@ -85,6 +85,7 @@ package extension Unwrap {
             readTuning.apply(to: &options)
             writeTuning.apply(to: &options)
             options.diskCompression = storage.diskCompression
+            options.disk.restoresTimestamps = storage.dates
             let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options, outputIsProduct: false)
             let command = self
             let shown = storage.showsProgress(quiet: verbosity.quiet)
@@ -186,6 +187,7 @@ package extension Unwrap {
             readTuning.apply(to: &options)
             writeTuning.apply(to: &options)
             options.diskCompression = storage.diskCompression
+            options.disk.restoresTimestamps = storage.dates
             options.existingItems = existing.policy
             // An archive's own duplicates as items already there by default: the later replaces the earlier with
             // `--existing replace` (as the command-line tools do), else fails without stopping the rest (as unzip does).

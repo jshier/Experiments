@@ -31,7 +31,7 @@ servers=("rust|web-transport-quinn 0.15.1|$rust/wt-server|29210" "go|webtranspor
 # Ours is whatever has the same command line.
 ours=${OURS:-$bin/ours}
 clients=(
-    "ours|$ours" "ours|$ours --runtime async" "web-transport-quinn|$rust/wt-quinn --runtime current" "web-transport-quinn|$rust/wt-quinn --runtime multi"
+    "ours|$ours" "ours|$ours --runtime async" "ours|$ours --runtime one-thread" "web-transport-quinn|$rust/wt-quinn --runtime current" "web-transport-quinn|$rust/wt-quinn --runtime multi"
     "wtransport|$rust/wt-wtransport --runtime current" "wtransport|$rust/wt-wtransport --runtime multi" "webtransport-go|$bin/wt-go"
     "fails-components|node Node/node.js" "Chrome|node Node/chrome.js"
 )

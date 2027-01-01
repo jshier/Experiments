@@ -126,7 +126,7 @@ leftovers() {
     local count volume
     count="$(find "$1" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
     if [[ "$count" != 0 ]]; then
-        { echo "error: $count left behind in the tests' directory:"; (cd "$1" && find . -mindepth 1 -maxdepth 2 | head -60); } >> "$2"
+        { echo "error: $count left behind in the tests' directory:"; (cd "$1" && find . -mindepth 1 -maxdepth 2 | head -60; echo "the first of it, in full:"; find . -mindepth 1 -maxdepth 8 -exec ls -ldeO {} + 2>&1 | head -60); } >> "$2"
         echo "$count left behind"
     fi
     # Volumes first: a disk image's tests that died left it attached, and `rm` would go on into it.

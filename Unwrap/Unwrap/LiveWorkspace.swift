@@ -11,11 +11,15 @@ public struct ExpansionSettings: Equatable, Sendable {
     /// Whether expanded items are left without the archive's quarantine (`unwrap --no-quarantine`): Gatekeeper then
     /// doesn't check apps and scripts from a downloaded archive when they're first opened.
     public var ignoresQuarantine: Bool
+    /// Whether expanded items are dated when they're expanded, not as their archive says (`unwrap --no-dates`): a little faster for many
+    /// small files.
+    public var ignoresDates: Bool
 
-    /// Archive Utility's way: the archive's compression, and its quarantine on everything.
-    public init(diskCompression: DiskCompressionMode = .archived, ignoresQuarantine: Bool = false) {
+    /// Archive Utility's way: the archive's compression and dates, and its quarantine on everything.
+    public init(diskCompression: DiskCompressionMode = .archived, ignoresQuarantine: Bool = false, ignoresDates: Bool = false) {
         self.diskCompression = diskCompression
         self.ignoresQuarantine = ignoresQuarantine
+        self.ignoresDates = ignoresDates
     }
 }
 
@@ -39,6 +43,8 @@ struct LiveWorkspace: Workspace {
     static let diskCompressionKey = "DiskCompression"
     /// The `UserDefaults` key the Settings toggle for leaving out the archive's quarantine writes.
     static let ignoresQuarantineKey = "IgnoresQuarantine"
+    /// The `UserDefaults` key the Settings toggle for not keeping the archive's dates writes.
+    static let ignoresDatesKey = "IgnoresDates"
 
     var revealsExpandedItems: Bool {
         UserDefaults.standard.bool(forKey: Self.revealsExpandedItemsKey)
@@ -49,13 +55,14 @@ struct LiveWorkspace: Workspace {
         UserDefaults.standard.string(forKey: Self.openActionKey).flatMap(OpenAction.init(rawValue:)) ?? .expand
     }
 
-    /// The settings for the next expansion. Unset or unknown values are Archive Utility's: the archive's compression,
+    /// The settings for the next expansion. Unset or unknown values are Archive Utility's: the archive's compression and dates,
     /// and its quarantine copied.
     static var expansionSettings: ExpansionSettings {
         let defaults = UserDefaults.standard
         return ExpansionSettings(
             diskCompression: defaults.string(forKey: diskCompressionKey).flatMap(DiskCompressionMode.init(rawValue:)) ?? .archived,
-            ignoresQuarantine: defaults.bool(forKey: ignoresQuarantineKey)
+            ignoresQuarantine: defaults.bool(forKey: ignoresQuarantineKey),
+            ignoresDates: defaults.bool(forKey: ignoresDatesKey)
         )
     }
 

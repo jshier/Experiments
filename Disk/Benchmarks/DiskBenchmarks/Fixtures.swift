@@ -251,6 +251,15 @@ func extract(
     _ tree: Tree, into path: FilePath, options: ExtractionSettings = .init(), destinationOptions: DestinationOptions = .init(),
     storage: Storage = .plain
 ) async throws -> ExtractionReport<Never> {
+    try await extract(tree, from: tree.source, into: path, options: options, destinationOptions: destinationOptions, storage: storage)
+}
+
+/// Extracts `tree`, its files' contents from `source` (named as ``MemorySource`` names them).
+@discardableResult
+func extract<Source: ContentSource>(
+    _ tree: Tree, from source: Source, into path: FilePath, options: ExtractionSettings = .init(), destinationOptions: DestinationOptions = .init(),
+    storage: Storage = .plain
+) async throws -> ExtractionReport<Never> where Source.Contents == Range<Int>, Source.Failure == Never {
     let destination = try Destination(path, options: destinationOptions)
     defer { destination.close() }
     // As every client does: the counts from the headers.
@@ -263,7 +272,7 @@ func extract(
     let attributes = blob.bytes
     // Archived files have times: every file gets one (one `fsetattrlist` with the mode).
     let times = EntryTimes(modification: Timestamp(seconds: 1_700_000_000))
-    return try await Extraction.run(into: destination, source: tree.source, settings: options) { (planner: inout Planner<MemorySource>) throws(DiskError) in
+    return try await Extraction.run(into: destination, source: source, settings: options) { (planner: inout Planner<Source>) throws(DiskError) in
         var tokens: [EntryToken] = []
         let hasLinks = tree.entries.contains { $0.kind == .hardLink }
         if hasLinks { tokens = Array(repeating: .none, count: tree.entries.count) }

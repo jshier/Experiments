@@ -17,7 +17,7 @@ import Glibc
 /// - A bigger file (or one of unknown size): streamed, each write written as it comes (or compressed a 64 KiB chunk at
 ///   a time into the resource fork, a batch of 16 chunks per call).
 ///
-/// A small whole file is prepared instead (compressed, and copied with its path into the writer's prepared files):
+/// A small whole file is prepared instead (compressed, and copied with its path into the writer's block):
 /// the writer makes it later, with others, in one lane's job (``PreparedFiles``).
 ///
 /// A file planned with a resource fork takes its bytes through ``writeResourceFork(_:)``, in any order with the data's.
@@ -114,15 +114,11 @@ public struct FileOutput: ~Copyable {
     /// A file written whole: its contents are written and it's still open (`descriptor`) until `complete()` finishes it
     /// (or `abandon()` removes it). Whether it's compressed.
     var unfinished: Bool?
-    /// Whether a whole file is prepared (``PreparedFiles``) instead of made: the writer makes it later, with others.
+    /// Whether a whole file is prepared (``PreparedFile``) instead of made: a lane makes it once the writer has published it.
     let prepares: Bool
-    /// The file is prepared, the last of the core's prepared files: made later, counted then.
-    private(set) var isPrepared = false
-    /// Where the writer offered the files it holds prepared while the source writes (``PreparedOffers``), until they're
-    /// taken back: before this file joins them.
-    var offered: PreparedOffers?
-    /// A wait took the files offered (to make them): this file starts a new batch.
-    private(set) var preparedTaken = false
+    /// The file prepared: in the core's block past the files before it, but for its record, which the writer completes and
+    /// publishes. Counted once it's made.
+    private(set) var preparedFile: PreparedFile?
 
     init(
         scratch: WriterScratch, lanes: FileSystemLanes, timings: WorkTimings?, progress: ExtractionProgress.Slot?,
@@ -250,6 +246,8 @@ public struct FileOutput: ~Copyable {
                 mode = .streaming
             }
         case .done:
+            // (A decoder's last call may give nothing.)
+            if count == 0 { return }
             throw .invalidMetadata("contents written after the file was complete, \(core.pathRef.string)")
         case .staged, .streaming:
             break
@@ -456,7 +454,7 @@ public struct FileOutput: ~Copyable {
             try await finishWhole()
         }
         // A prepared file is counted when it's made.
-        if isPrepared { return }
+        if preparedFile != nil { return }
         // A resource fork counts with the data, when the file is done: in its size, and stored as it is (a forked file
         // is plain), refused by the volume or not.
         if result != .skipped {
@@ -468,23 +466,10 @@ public struct FileOutput: ~Copyable {
         uncountedBytes = 0
     }
 
-    /// Takes back the writer's prepared files, offered while the source wrote (``PreparedOffers``): into the core, before
-    /// this file joins them. If a wait took them they're its to make, and the core's files (none) are this file's batch.
-    mutating func reclaimPrepared() {
-        guard let offers = offered.take() else { return }
-        if let batch = offers.takeBack(writer: writerIndex) {
-            swap(&core.prepared, &batch.files)
-        } else {
-            preparedTaken = true
-        }
-    }
-
     /// Closes and removes what a failed file left (and forgets a prepared one: it's never made).
     mutating func abandon() {
-        if isPrepared {
-            core.prepared.removeLast()
-            isPrepared = false
-        }
+        // (Its bytes in the block are written over by the next file's.)
+        preparedFile = nil
         if let open = file.take() {
             core.abandon(open.release(), directory: directory, leaf: leaf)
         }
@@ -508,16 +493,15 @@ public struct FileOutput: ~Copyable {
         let form = unsafe core.prepare(data, count: count, storage: storage)
         timings?.add(.compress, since: started)
         if prepares {
-            reclaimPrepared()
-            // Kept, with its path, in the core's prepared files: made later with others. The writer checked the file is
-            // one `prepareFile` takes (one batch at most) and that the arena has room for it.
+            // Kept, with its path, in the writer's block: a lane makes it once the writer has published it. The writer checked
+            // that the file is one `prepareFile` takes (one batch at most).
+            let (block, offset) = await roomInBlock(core.preparedNeed(form, count: count, pathCount: pathCount))
             // Unsafe: `data` to `prepareFile`. Safe: the caller's `count` bytes (or `nil`), as above, read during the
             // call; `form` is what `prepare` made from them, its bytes still in the core's output.
-            unsafe core.prepareFile(
-                form, data: data, count: count, directory: directory, leaf: leaf, pathCount: pathCount, metadata: metadata,
-                finalMode: finalMode, deferred: deferred, attributes: attributes, identity: identities != nil ? identity : -1
+            preparedFile = unsafe core.prepareFile(
+                form, data: data, count: count, in: block, at: offset, directory: directory, leaf: leaf, pathCount: pathCount, metadata: metadata,
+                finalMode: finalMode, deferred: deferred, attributes: attributes, identity: identities != nil ? identity : -1, writer: writerIndex
             )
-            isPrepared = true
             return
         }
         // Made (or skipped) below, by `writeBatches` or the lane's job: a large resource fork appends to it.
@@ -562,6 +546,22 @@ public struct FileOutput: ~Copyable {
         }
         stored = form.stored(count: count)
         uncountedBytes = count
+    }
+
+    /// The writer's block and the place in it for its next file, `need` bytes: after the files before it, at the start if all
+    /// of them are made, or in another block (``FileSystemLanes/block(after:)``, which may wait for one).
+    private func roomInBlock(_ need: Int) async -> (PreparedBlock, Int) {
+        if let block = scratch.core.block {
+            if block.isIdle { scratch.core.blockUsed = 0 }
+            if scratch.core.blockUsed + need <= PreparedBlock.byteCount { return (block, scratch.core.blockUsed) }
+        }
+        let started = timings != nil ? MonotonicClock.now : 0
+        let full = scratch.core.block.take()
+        let block = await lanes.block(after: full)
+        timings?.add(.wait, since: started)
+        scratch.core.block = block
+        scratch.core.blockUsed = 0
+        return (block, 0)
     }
 
     /// A whole file in memory of more than one batch: each batch compressed here, written on a lane.
@@ -806,8 +806,6 @@ struct Writer<Source: ContentSource>: ~Copyable {
     /// This writer's part of the extraction's path buffers (``WriterCore/pathCapacity`` bytes): `pop` copies each
     /// job's path here, and the core names files from it.
     let pathBuffer: UnsafeMutableRawPointer
-    /// The prepared files on their way to a lane (``PreparedBatch``): made on first use, and again after a wait took them.
-    var batch: PreparedBatch?
 
     init(_ context: ExtractionContext<Source>, index: Int) {
         self.context = context
@@ -818,7 +816,6 @@ struct Writer<Source: ContentSource>: ~Copyable {
         scratch = nil
         slot = context.options.progress?.slot(index + 1)
         self.index = index
-        batch = nil
     }
 
     var timings: WorkTimings? { context.timings }
@@ -830,48 +827,27 @@ struct Writer<Source: ContentSource>: ~Copyable {
         // `context.writerPaths` (`init`), which is passed along for the core to keep alive.
         let options = context.options
         let made = unsafe WriterScratch(WriterCore(
-            context.destination, stagingCapacity: options.stagingCapacity, path: pathBuffer, in: context.writerPaths,
-            preparedFiles: options.preparedFiles, preparedBytes: options.preparedBytes
+            context.destination, stagingCapacity: options.stagingCapacity, path: pathBuffer, in: context.writerPaths
         ))
         scratch = made
-        return made
-    }
-
-    /// The batch, made on first use.
-    mutating func ownBatch() -> PreparedBatch {
-        if let batch { return batch }
-        let options = context.options
-        let files = PreparedFiles(
-            largestFile: WriterCore.largestPreparedFile(stagingCapacity: options.stagingCapacity), fileLimit: options.preparedFiles,
-            byteLimit: options.preparedBytes
-        )
-        let made = PreparedBatch(files, slot: slot)
-        batch = made
         return made
     }
 
     /// Writes jobs until the queue is closed and empty. After a failure (or cancellation) it still takes every job,
     /// skipping the work, so every content reference is released and the planner's pushes land.
     ///
-    /// Small whole files are prepared (compressed) one after another and made together in one lane's job
-    /// (``PreparedFiles``): when the writer has prepared as many as it keeps, when the queue has no job ready, and before
-    /// any other job (whose waits mustn't depend on files it holds). While a prepared file's source writes, the files
-    /// held are offered to whatever waits for one of them (``PreparedOffers``).
+    /// Small whole files are prepared (compressed) here and published, each once its source is done with it, for a lane to make
+    /// (``PreparedFile``): the writer goes on with the next job. So it never holds a finished file that something waits for.
     ///
     /// - Parameter start: Starts another writer: called when a job is taken and no writer waits for the next (for each of
     ///   ``JobQueue/Taken/starts``), before the job's work, which may wait for a later job's writer.
     nonisolated(nonsending) mutating func run(starting start: () -> Void) async {
         let source = context.source
         while true {
-            // Unsafe (both): the path buffer's pointer to `tryPop` and `pop`, which write a job's path and a NUL there.
-            // Safe: this writer's own `pathCapacity` bytes (`init`), all they need; no one else writes them, and the
-            // context keeps them allocated across the wait.
-            var next = hasPrepared ? unsafe context.queue.tryPop(pathInto: pathBuffer) : nil
-            if next == nil {
-                await makePrepared()
-                next = unsafe await context.queue.pop(pathInto: pathBuffer)
-            }
-            guard let taken = next else { break }
+            // Unsafe: the path buffer's pointer to `pop`, which writes a job's path and a NUL there. Safe: this writer's own
+            // `pathCapacity` bytes (`init`), all it needs; no one else writes them, and the context keeps them allocated
+            // across the wait.
+            guard let taken = unsafe await context.queue.pop(pathInto: pathBuffer) else { break }
             // After a stop, the writers running skip what's queued.
             if !context.isStopped {
                 for _ in taken.starts {
@@ -889,10 +865,7 @@ struct Writer<Source: ContentSource>: ~Copyable {
                         // The data and the fork, saturating as the planner's sum does (both are an archive's claims).
                         slot?.add(entries: 1, bytes: max(0, job.size).addingSaturating(max(0, job.count)))
                     } else {
-                        let prepares = preparesFile(job)
-                        // Made first: the arena hasn't room for this one, or this one isn't prepared (it may wait).
-                        if !prepares || !fitsPrepared(job.size) { await makePrepared() }
-                        switch await writeFile(job, pathCount: pathCount, prepares: prepares) {
+                        switch await writeFile(job, pathCount: pathCount, prepares: preparesFile(job)) {
                         case .made: made = true
                         case .notMade: context.noteNotMade(job.order)
                         case .parked:
@@ -900,21 +873,17 @@ struct Writer<Source: ContentSource>: ~Copyable {
                             source.release(job.contents)
                             continue
                         case .prepared:
-                            // Its bytes are copied: released now. Its state is finished once it's made.
+                            // Its bytes are copied: released now. Its state is finished by the lane that makes it.
                             source.release(job.contents)
-                            if preparedIsFull { await makePrepared() }
                             continue
                         }
                     }
                 case .piece:
-                    await makePrepared()
                     await writePiece(job)
                 case .sparsePiece:
-                    await makePrepared()
                     await writeSparsePiece(job)
                 }
             } else if job.kind != .file {
-                await makePrepared()
                 // Mark the file failed, so later pieces don't wait for this one's turn.
                 context.largeFiles[job.largeFile].failTurns()
                 await pieceDone(job.largeFile)
@@ -948,7 +917,7 @@ struct Writer<Source: ContentSource>: ~Copyable {
         if job.sequence >= 0 { context.jobStates?.park(job.sequence) }
     }
 
-    /// Writes a file, or with `prepares` prepares it (``PreparedFiles``): made later, by `makePrepared()`.
+    /// Writes a file, or with `prepares` prepares it and publishes it (``PreparedFile``): a lane makes it.
     private nonisolated(nonsending) mutating func writeFile(_ job: WriteJob<Source.Contents>, pathCount: Int, prepares: Bool) async -> FileOutcome {
         if job.after >= 0, await !setAside(job) { return .notMade }
         var outcome = FileOutcome.notMade
@@ -960,18 +929,17 @@ struct Writer<Source: ContentSource>: ~Copyable {
             writerIndex: index, identities: job.identity >= 0 ? context.identities : nil, identity: job.identity, prepares: prepares,
             resourceForkSize: job.count
         )
-        if prepares, await offerPrepared() { output.offered = context.offers }
         do throws(EntryError<Source.Failure>) {
             let started = timings != nil ? MonotonicClock.now : 0
             try await context.source.write(job.contents, to: &output)
-            output.reclaimPrepared()
             timings?.add(.produce, since: started)
             do throws(DiskError) {
                 try await output.complete()
             } catch {
                 throw .disk(error)
             }
-            if output.isPrepared {
+            if let file = output.preparedFile {
+                publish(file, job)
                 outcome = .prepared
             } else {
                 context.counters.count(output.result, bytes: output.bytesWritten, resourceFork: output.forkSize)
@@ -980,7 +948,6 @@ struct Writer<Source: ContentSource>: ~Copyable {
                 if let failure = output.attributesFailure { context.fail(.disk(failure), path: scratch.core.pathRef.string, tag: job.tag) }
             }
         } catch {
-            output.reclaimPrepared()
             output.abandon()
             if case .disk(.deferred) = error {
                 // Removed, as a failed file is, but parked instead of failed: the planner queues it again. Bytes
@@ -992,100 +959,29 @@ struct Writer<Source: ContentSource>: ~Copyable {
                 context.fail(error, path: scratch.core.pathRef.string, tag: job.tag)
             }
         }
-        // A wait took the files offered: they're its to make, and the next ones go in a new batch.
-        if output.preparedTaken { batch = nil }
-        if outcome == .prepared { scratch.core.prepared.setLast(sequence: job.sequence, order: job.order, tag: job.tag) }
         return outcome
     }
 
     // MARK: Prepared files
 
-    /// Whether the writer has prepared files to make.
-    private var hasPrepared: Bool {
-        guard let scratch else { return false }
-        return !scratch.core.prepared.isEmpty
-    }
-
-    /// Whether the writer has prepared as many files as it keeps.
-    private var preparedIsFull: Bool {
-        guard let scratch else { return false }
-        return scratch.core.prepared.isFull
-    }
-
-    private func fitsPrepared(_ size: Int) -> Bool {
-        scratch.map { $0.core.prepared.fits(size: size) } ?? true
-    }
-
-    /// Whether a file is prepared and made later with others: a whole file of known size the core takes
+    /// Whether a file is prepared for a lane to make: a whole file of known size the core takes
     /// (`WriterCore.largestPreparedFile`), with no earlier item to set aside first (that waits) and no resource fork.
     private func preparesFile(_ job: WriteJob<Source.Contents>) -> Bool {
         job.size >= 0 && job.size <= WriterCore.largestPreparedFile(stagingCapacity: context.options.stagingCapacity)
             && job.after < 0 && job.asidePath == 0 && job.count == 0
     }
 
-    /// Makes the prepared files in one lane's job (``FileSystemLanes``), and waits for them.
-    private nonisolated(nonsending) mutating func makePrepared() async {
-        guard hasPrepared, let scratch else { return }
-        let batch = ownBatch()
-        swap(&scratch.core.prepared, &batch.files)
-        let started = timings != nil ? MonotonicClock.now : 0
-        // The job never throws: each file's failure is recorded as it happens.
-        _ = try? await context.lanes.run((context as any PreparedMaking, batch)) { values, core throws(DiskError) in
-            values.0.make(values.1, core: &core)
-        }
-        // The arena, emptied, back to the core: the batch's own is then never made.
-        swap(&scratch.core.prepared, &batch.files)
-        timings?.add(.wait, since: started)
-    }
-
-    /// Before a prepared file's source writes (which may wait, for anything): offers the files this writer holds
-    /// prepared to whatever may wait for one of them (``PreparedOffers``), or makes them now if something already does.
-    ///
-    /// - Returns: Whether they're offered (``FileOutput/reclaimPrepared()`` takes them back).
-    private nonisolated(nonsending) mutating func offerPrepared() async -> Bool {
-        guard let offers = context.offers, let states = context.jobStates, hasPrepared, let scratch else { return false }
-        let batch = ownBatch()
-        swap(&scratch.core.prepared, &batch.files)
-        if offers.offer(batch, writer: index, isWaited: states.isWaited) { return true }
-        swap(&scratch.core.prepared, &batch.files)
-        await makePrepared()
-        return false
-    }
-
-    /// Makes `batch`'s files with `core` (a lane's); then finishes their states, counts them, and forgets them. After a
-    /// stop, the rest are skipped (not made); a file that fails is removed and its failure recorded with its own path
-    /// and tag, and the others go on as the settings say.
-    fileprivate static func make(_ batch: PreparedBatch, context: ExtractionContext<Source>, core: inout WriterCore) {
-        let slot = batch.slot
-        let count = batch.files.count
-        for index in 0..<count {
-            if context.isStopped { continue }
-            do throws(DiskError) {
-                var failure: DiskError?
-                let stored = try core.makePrepared(batch.files, index, identities: context.identities, failure: &failure)
-                batch.files.setStored(index, stored)
-                // Made all the same, without what couldn't be set.
-                if let failure { context.fail(.disk(failure), path: batch.files.path(index), tag: batch.files.items[index].tag) }
-            } catch {
-                context.fail(.disk(error), path: batch.files.path(index), tag: batch.files.items[index].tag)
-            }
-        }
-        for index in 0..<count {
-            let item = batch.files.items[index]
-            if let stored = item.stored {
-                context.counters.count(stored, bytes: item.size)
-                if stored != .skipped {
-                    slot?.addFile(bytes: item.size, size: item.size, stored: item.storedSize)
-                } else {
-                    // Something kept there: done all the same, its bytes with it; nothing stored.
-                    slot?.add(entries: 1, bytes: item.size)
-                }
-            }
-            let made = item.stored.map { $0 != .skipped } ?? false
-            if !made { context.noteNotMade(item.order) }
-            if item.sequence >= 0 { context.jobStates?.finish(item.sequence, made: made) }
-        }
-        batch.files.removeAll()
+    /// Completes the record of a file just prepared with its job's numbers and publishes it: its source is done with it.
+    private func publish(_ file: PreparedFile, _ job: WriteJob<Source.Contents>) {
+        guard let scratch, let block = scratch.core.block else { preconditionFailure("a prepared file without a block") }
+        var file = file
+        file.sequence = job.sequence
+        file.order = job.order
+        file.tag = job.tag
+        let offset = scratch.core.blockUsed
+        block.append(file, at: offset)
+        scratch.core.blockUsed = file.end
+        context.lanes.publish(block, at: offset)
     }
 
     /// A file that replaces an earlier one at the same item (`.keepLast`): waits for the earlier job (it was popped
@@ -1713,34 +1609,9 @@ private extension LargeFile {
 
 extension ExtractionContext {
     /// Waits for job `sequence`: an earlier file a later entry replaces (``DuplicatePolicy/keepLast``), on the planner or
-    /// a writer, never on a lane. A file a writer holds prepared while its source writes is taken from its offer
-    /// (``PreparedOffers``) and made here, on a lane: that source may be waiting for this very waiter.
+    /// a writer, never on a lane. One that's prepared is in the lanes' queue, and made whatever its writer waits for.
     nonisolated(nonsending) func waitForJob(_ sequence: Int) async -> JobStates.Outcome {
         guard let jobStates else { return .made }
-        while true {
-            var taken: PreparedBatch?
-            let outcome = await jobStates.wait(sequence) { sequence in
-                taken = offers?.take(holding: sequence)
-                return taken != nil
-            }
-            if let outcome { return outcome }
-            guard let batch = taken else { continue }
-            // The job never throws: each file's failure is recorded as it happens. Then the wait finds the job done.
-            _ = try? await lanes.run((self as any PreparedMaking, batch)) { values, core throws(DiskError) in
-                values.0.make(values.1, core: &core)
-            }
-        }
-    }
-}
-
-/// What makes a batch of prepared files on a lane: the extraction's context, without its source's type (a lane's job
-/// body captures nothing, and naming `Source` would capture its metadata).
-protocol PreparedMaking: AnyObject, Sendable {
-    func make(_ batch: PreparedBatch, core: inout WriterCore)
-}
-
-extension ExtractionContext: PreparedMaking {
-    func make(_ batch: PreparedBatch, core: inout WriterCore) {
-        Writer<Source>.make(batch, context: self, core: &core)
+        return await lanes.awaitingFile { await jobStates.wait(sequence) }
     }
 }

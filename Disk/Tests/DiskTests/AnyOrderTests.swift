@@ -76,6 +76,10 @@ import Testing
             #expect(try readItem(at: directory.path("out/f\(index)")).contents == file, "\(sizes[index])")
             #expect(source.taken.withLock { $0[index] } == (sizes[index] > 64 << 10), "\(sizes[index])")
         }
+        // What a source that has to choose first is told.
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        #expect(destination.leavesGaps)
     }
 
     /// A file that's short of a part, one with a part past its end, and one with a part twice: each fails, and isn't left behind.

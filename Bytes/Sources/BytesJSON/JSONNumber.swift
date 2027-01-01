@@ -9,6 +9,14 @@ public import Bytes
         10_000_000_000_000_000_000,
     ]
 
+    /// The leading 128 bits of five to the power of an exponent, as ``powersOfFive128`` has them, which has to have this one.
+    @unsafe @inline(__always)
+    static func powerOfFive(_ exponent: Int) -> (high: UInt64, low: UInt64) {
+        // Unsafe: an index without a check. Safe: the caller's exponent is one of the table's.
+        let power = unsafe powersOfFive128[unchecked: exponent &- tableExponents.lowerBound]
+        return (UInt64(truncatingIfNeeded: power &>> 64), UInt64(truncatingIfNeeded: power))
+    }
+
     /// The powers of ten a `Double` holds exactly.
     private static let exactPowers: InlineArray<23, Double> = [
         1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
@@ -46,11 +54,13 @@ public import Bytes
         // Halves of 10^-324 and less are nearer to 0 than to the least `Double` (2^-1074, 4.94e-324), and nothing from 10^309 on is finite.
         guard digits != 0, exponent >= tableExponents.lowerBound else { return 0 }
         guard exponent <= 308 else { return .infinity }
-        let shift = digits.leadingZeroBitCount, number = digits &<< UInt64(shift), index = 2 &* (exponent &- tableExponents.lowerBound)
-        var (high, low) = number.multipliedFullWidth(by: powersOfFive128[index])
+        let shift = digits.leadingZeroBitCount, number = digits &<< UInt64(shift)
+        // Unsafe and safe: the exponent was looked at.
+        let power = unsafe powerOfFive(exponent)
+        var (high, low) = number.multipliedFullWidth(by: power.high)
         if high & 0x1FF == 0x1FF {
             // The bits past those that are kept are all ones: what's left out could carry into them.
-            let (sum, isOver) = low.addingReportingOverflow(number.multipliedFullWidth(by: powersOfFive128[index &+ 1]).high)
+            let (sum, isOver) = low.addingReportingOverflow(number.multipliedFullWidth(by: power.low).high)
             low = sum
             if isOver { high &+= 1 }
         }

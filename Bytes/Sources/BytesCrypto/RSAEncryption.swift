@@ -155,7 +155,7 @@ public extension RSA.PrivateKey {
         guard ciphertext.byteCount == publicKey.modulusByteCount else { throw .invalidValue }
         let c: InlineArray<64, UInt64> = RSALimbs.read(bigEndian: ciphertext)
         guard RSAPrimeArithmetic.isBelow(c, publicKey.modulus, publicKey.limbCount) else { throw .invalidValue }
-        return try erasingDeadStack(depth: 48 << 10) { () throws(BytesError) in
+        return try erasingDeadStack(depth: 80 << 10) { () throws(BytesError) in
             // (The padding as well as the exponentiation: which bytes of it are what is what Bleichenbacher's attack asks.)
             try withDataIndependentTiming { () throws(BytesError) in
                 var block = InlineArray<512, UInt8>(repeating: 0)

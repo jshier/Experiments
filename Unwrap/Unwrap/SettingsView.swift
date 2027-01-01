@@ -42,6 +42,7 @@ struct GeneralSettingsView: View {
     @AppStorage(LiveWorkspace.openActionKey) private var openAction = OpenAction.expand.rawValue
     @AppStorage(LiveWorkspace.revealsExpandedItemsKey) private var revealsExpandedItems = false
     @AppStorage(LiveWorkspace.ignoresQuarantineKey) private var ignoresQuarantine = false
+    @AppStorage(LiveWorkspace.ignoresDatesKey) private var ignoresDates = false
     @AppStorage(MapPalette.usesHDRKey) private var mapUsesHDR = false
     @AppStorage(MapScrolling.actionKey) private var mapScrollAction = MapScrolling.Action.zoom
     @AppStorage(MapScrolling.modifierKey) private var mapScrollModifier = MapScrolling.Modifier.command
@@ -69,6 +70,10 @@ struct GeneralSettingsView: View {
                 Toggle(isOn: $ignoresQuarantine) {
                     Text(.settingsNoQuarantine)
                     Text(.settingsNoQuarantineExplanation)
+                }
+                Toggle(isOn: $ignoresDates) {
+                    Text(.settingsNoDates)
+                    Text(.settingsNoDatesExplanation)
                 }
             }
             Section {
@@ -131,6 +136,7 @@ struct CompressionSettingsView: View {
         switch mode {
         case .archived: .compressionAsArchived
         case .none: .compressionNone
+        case .compressed(.lz4, _): .compressionLz4
         case .compressed(.lzbitmap, _): .compressionLzbitmap
         case .compressed(.lzfse, _): .compressionLzfse
         case .compressed(.lzvn, _): .compressionLzvn

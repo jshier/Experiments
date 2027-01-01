@@ -10,8 +10,14 @@ import SwurlRequester
 protocol AsyncClient: AnyObject, Sendable {
     init(_ exchange: Exchange)
     func run() async -> Int
+    /// Where its tasks run; `nil` for the threads they have without asking.
+    var executor: any TaskExecutor? { get }
     /// Makes the request and says whether a 200 came by the exchange's protocol.
     func isAsked(_ exchange: Exchange) async -> Bool
+}
+
+extension AsyncClient {
+    var executor: any TaskExecutor? { nil }
 }
 
 /// URLSession: `data(for:)` and `upload(for:from:)`, and a data task with a delegate for large responses, which `data(for:)` would
@@ -136,12 +142,14 @@ final class NIOPosixClient: NIOClient, @unchecked Sendable {
 }
 
 /// swurl's, for tasks: one thread that moves everything, as `-Z`'s.
-final class SwurlTasks: AsyncClient {
-    private let requester: TaskRequester
+class SwurlTasks: AsyncClient, @unchecked Sendable {
+    fileprivate let requester: TaskRequester
 
-    init(_ exchange: Exchange) {
+    required init(_ exchange: Exchange) {
         requester = TaskRequester(exchange.url, width: exchange.width, isLarge: exchange.isLarge) { Swurl.configure(&$0, for: exchange) }
     }
+
+    var executor: any TaskExecutor? { nil }
 
     func run() async -> Int { await requester.run() }
 
@@ -149,4 +157,9 @@ final class SwurlTasks: AsyncClient {
         guard let answer = await requester.ask() else { return false }
         return answer.status == 200 && answer.version == (exchange.transport == .http2 ? .http2 : exchange.transport == .http3 ? .http3 : .http1_1)
     }
+}
+
+/// The same, with the tasks on that thread too: what the Rust clients' are that have one.
+final class SwurlTasksOnItsThread: SwurlTasks, @unchecked Sendable {
+    override var executor: any TaskExecutor? { requester.executor }
 }

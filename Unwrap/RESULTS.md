@@ -67,6 +67,50 @@ frame's 8.3 ms, but over a third of it: "Continuous zoom" below).
 - With several archives, `expand`'s published names (`X`, `X 2`) follow which finishes first, as in the app; tool rows
   count East Asian ambiguous characters as one column; off a terminal, notes come in the order archives finish.
 
+## 2027-01-01: 1.7.0 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+The tool alone, in turn with 1.6.0's: Xcode 27.3 RC `.aea` 9.03 → 6.98 s (`--no-quarantine` 8.03 → 5.49, xaea 6.16), one 2 GB `.xz` by `xz -9` 2.17 → 1.23 (7-Zip 1.65), one 2 GB file in a 7z 1.05 → 0.80 (7-Zip 1.26), archives of small files level. `../Writeups/Performance-Summary-2027-01-01.md`.
+
+The app has two new settings, both as before unless changed: General, "Don't keep the archive's dates" (`IgnoresDates`, `unwrap --no-dates`), and LZ4 among the ways to compress expanded files. Tests and the comparison: below and in `COMPARISONS.md`.
+
+### The app's `unwrap`, built by SwiftPM (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5)
+
+The app embeds the program that `Tools/build-cli` makes of NativeArchives, as swurl, swing, and swerf are made: Xcode's own link of it keeps what nothing uses. The `UnwrapTool` target compiles nothing now; its script runs `mise run tool` (`Scripts/build-tool`) when one of the
+packages changed, and signs what comes of it. 61 starts in turns by `posix_spawn`, without a shell; the least, and in brackets the median. Both programs stripped and signed with the hardened runtime. Old is 1.6.0's:
+
+| | 1.6.0 | now | |
+|---|--:|--:|--:|
+| `--version`: M instructions | 42.1 | **33.4** | −21% |
+| … ms | 3.59 (3.90) | **3.00** (3.16) | −16% |
+| `list one.zip`: M instructions | 43.5 | **35.1** | −19% |
+| … ms | 3.94 (4.26) | **3.36** (3.62) | −15% |
+| Symbols looked up | 1,649 | **1,128** | |
+| Size, MB | 14.2 | **11.5** | |
+
+- **The same program everywhere but in Debug**: by its UUID, the one in the Release app that the tests run, in the archive's Developer ID export, and from `mise run tool`. Its dSYM is the archive's. The notarization checks pass (`mise run archive`, nothing sent). It has no `__info_plist` section any more: nothing read it.
+- **1,249 command lines** beside 1.6.0's: 30 differ, by `--dates`, `--no-dates`, and `lz4` in help, messages, and completions, and one time.
+- **Debug apps have a debug build of it**, as the link takes 65 s on one core. Seconds for a Debug build of the app: 10 when nothing changed, 14 after a file of the app, 15 after a file of a codec (the tool 4 of them, beside the app's own compiling). The tool from nothing: 37 s in debug, 142 to 218 for Release, 71 after a change.
+- The unit tests (144) and those on real archives (40) pass.
+
+### 1.7.0's app (the same machine, load 4 to 6)
+
+`mise run bench --rounds 3` (Xcode two rounds), the expansion alone as the app logs it, archives read from the disk, the least (the README's app tables). `~/Scratch/unwrap-release.noindex/app-1.7.0*.tsv`.
+
+| Archive | 1.6.0, 2026-12-31 | 1.7.0 |
+|---|--:|--:|
+| Xcode 27.3 RC `.aea` (until the app quits) | 8.5 (9.9) | **6.6** (8.0) |
+| Xcode 27.3 RC `.xip` (until the app quits) | 9.9 (11.3) | 9.2 (11.0) |
+| The SDK tree in 17 formats | 0.153 to 0.242 | 0.156 to 0.246 |
+| `big.7z`, 4.8 GB | 0.749 | 0.726 |
+| One 2 GB file in a 7z, 7-Zip's settings | 1.467 | 1.474 |
+| `howfar.rar`, 29,210 files | 1.279 | 1.243 |
+| sg2, RAR5, 7 volumes | 0.713 | 0.733 |
+
+- `sdk.tar.xz`, `.bz2`, and `.gz` looked slower than the day before. Both apps in turn, six rounds: medians of 0.228 and 0.208 s, 0.178 and 0.185, 0.178 and 0.166. No difference.
+- The 2 GB file is read from the disk here, which is what it waits for; from memory the tool takes 0.85 s for 1.05.
+- The tool against 1.6.0 and everyone else: `COMPARISONS.md`, same date.
+- **Tests at the release**: 144 unit tests, 40 on real archives, 15 UI tests, the suites of the 13 packages in the tool, and `Tools/bulk-tests`. Not run on a Mac with ten cores.
+
 ## 2026-12-31: 1.6.0's app (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 7)
 
 The notarized 1.6.0 (13), `mise run bench --rounds 3`, the expansion alone as the app logs it, archives read from the disk, the fastest of three or more (the README's app tables). `~/Scratch/unwrap-release.noindex/app-1.6.0*.tsv`.

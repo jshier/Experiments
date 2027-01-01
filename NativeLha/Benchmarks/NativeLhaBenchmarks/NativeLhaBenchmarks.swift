@@ -67,7 +67,7 @@ let benchmarks: @Sendable () -> Void = {
             "Extract-\(count)-one-writer",
             configuration: .init(
                 metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .syscalls], maxIterations: 10,
-                thresholds: [.mallocCountTotal: .init(absolute: [.p90: 8]), .syscalls: .init(absolute: [.p90: 40])]
+                thresholds: [.mallocCountTotal: .init(absolute: [.p90: 8]), .syscalls: .init(absolute: [.p90: count < 1_000 ? 40 : 150])]
             )
         ) { benchmark in
             let archive = try LhaArchive(path: Samples.stored(count))

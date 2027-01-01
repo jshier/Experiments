@@ -1,10 +1,9 @@
 # swurl's actions. `mise run test` starts Firewalk (github:Alamofire/Firewalk) for the live tests, as Alamofire's does.
 
-# `-internalize-at-link`: without it the compiler marks every public function as used, the linker keeps them all, and what they import is
-# bound at every launch (RESULTS.md, "Launching"). For every module, the parser's too, which no manifest of ours could give it.
+# `Tools/build-cli` has what makes a launch quick, and says why (the numbers: RESULTS.md, "Launching"). `swift build -c release` gives the same program without it.
 [tasks.build]
 description = "Build the release program"
-run = "swift build -c release --product swurl -Xswiftc -Xfrontend -Xswiftc -internalize-at-link"
+run = "../Tools/build-cli . swurl --without swiftos"
 
 [tasks.test]
 description = "Run the tests, with a Firewalk of their own, and a Caddy (brew) in front of it for HTTP/3"

@@ -1,0 +1,77 @@
+#!/bin/bash
+# build-cli — build one of the command-line tools as it's released: everything that makes it launch quickly.
+#
+# usage: Tools/build-cli PACKAGE_DIR PRODUCT [--jobs N] [--without LIBRARY]... [-- SWIFT_BUILD_ARGS...]
+#
+# Before `main`, a launch is dyld looking up every symbol the program imports: about 11 K instructions for one of the Swift
+# standard library's, 28 to 74 K for one of libSystem's (LESSONS.md, "What a launch costs, symbol by symbol"). These options take out
+# what no code of the program uses. `swift build -c release` gives the same program without them, 7 to 10 M instructions slower to
+# launch: fine for working on it, and what the tests run.
+#
+#   -internalize-at-link            the linker may drop a public function that nothing uses (swiftc marks them all as used)
+#   -runtime-compatibility-version none
+#                                   no copy of Swift 5.6's concurrency fixes, which a module built for an older macOS asks for (the
+#                                   argument parser names none): every tool needs macOS 27
+#   -lto=llvm-full and -conditional-runtime-records
+#                                   the records of types and conformances that nothing asks for go, with what they name. Only the
+#                                   optimizer that sees the whole program can: without LTO the second option does nothing.
+#   -disable-autolink-library       libraries of the SDK's that a module of its asks for and nothing of ours uses (0.1 M each). When
+#                                   something does, linking fails and names it. --without adds one for this program.
+#
+# It's built with SwiftPM's older build system (`--build-system native`), which hands the linker each module as it was compiled. The
+# one that's the default since 6.4 links each module by itself first (`ld -r`), and that marks everything in it as used (Swift
+# 6.4.4). Should the older one be gone, the default is used, with a note: the program is right, and larger.
+#
+# It builds in PACKAGE_DIR/.build-cli and puts the program where `swift build` does, at PACKAGE_DIR/.build/release/PRODUCT.
+# PRODUCT-lto.o beside it in .build-cli is what `dsymutil` reads for the program's debug information.
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+jobs='' without=(swiftObjectiveC swiftXPC swift_Builtin_float) arguments=() positional=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --jobs) need_value "$@"; need_number "$1" "$2"; jobs="$2"; shift ;;
+        --without) need_value "$@"; without+=("$2"); shift ;;
+        --) shift; arguments=("$@"); break ;;
+        -h | --help) usage ;;
+        -*) die "unknown option $1" ;;
+        *) positional+=("$1") ;;
+    esac
+    shift
+done
+[[ ${#positional[@]} == 2 ]] || usage 2
+package="${positional[0]}" product="${positional[1]}"
+[[ -f "$package/Package.swift" ]] || die "no package in $package"
+cd "$package" || exit 2
+scratch="$PWD/.build-cli"
+mkdir -p "$scratch"
+
+options=(-c release --product "$product" --scratch-path "$scratch" --experimental-lto-mode full
+    -Xlinker -object_path_lto -Xlinker "$scratch/$product-lto.o"
+    -Xswiftc -Xfrontend -Xswiftc -internalize-at-link
+    -Xswiftc -Xfrontend -Xswiftc -conditional-runtime-records
+    -Xswiftc -runtime-compatibility-version -Xswiftc none)
+for library in "${without[@]}"; do
+    options+=(-Xswiftc -Xfrontend -Xswiftc -disable-autolink-library -Xswiftc -Xfrontend -Xswiftc "$library")
+done
+[[ -z "$jobs" ]] || options+=(--jobs "$jobs")
+# (Nothing when there is no swift-syntax built beforehand for this compiler.)
+while IFS= read -r option; do
+    [[ -z "$option" ]] || options+=("$option")
+done < <("$TOOLS_DIR/swift-syntax-prebuilt" flags 2> /dev/null | tr ' ' '\n')
+if [[ "$(swift build --help-hidden 2> /dev/null)" == *--build-system*native* ]]; then
+    options+=(--build-system native)
+else
+    note "build-cli: no --build-system native in this toolchain: the program keeps the records that nothing uses (see --help)"
+fi
+
+swift build "${options[@]}" ${arguments[@]+"${arguments[@]}"} || fail "$product doesn't build"
+built="$scratch/release/$product"
+[[ -x "$built" ]] || fail "no program at $built"
+# Where `swift build` has its products: a link that its first build makes.
+if [[ ! -e .build/release ]]; then
+    mkdir -p .build/out/Products/Release
+    ln -s out/Products/Release .build/release
+fi
+# (Another file, not the old one written over: macOS remembers a file's signature, and ends a program whose bytes changed under it.)
+cp "$built" ".build/release/$product.new"
+mv -f ".build/release/$product.new" ".build/release/$product"

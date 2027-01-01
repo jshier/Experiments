@@ -27,6 +27,13 @@ typedef uint8_t bytes_u8x16 __attribute__((ext_vector_type(16)));
 
 #define BYTES_INLINE static inline __attribute__((always_inline))
 
+/// A lookup in a 32-byte table: `vqtbl2q_u8`. Result byte i is `table[index[i]]` for the two concatenated registers, or 0
+/// when `index[i]` is 32 or more. On Apple's CPUs it costs what a lookup in one register does.
+BYTES_INLINE bytes_u8x16 bytes_table2(bytes_u8x16 a, bytes_u8x16 b, bytes_u8x16 index) {
+    uint8x16x2_t table = { { (uint8x16_t)a, (uint8x16_t)b } };
+    return (bytes_u8x16)vqtbl2q_u8(table, (uint8x16_t)index);
+}
+
 /// A lookup in a 48-byte table: `vqtbl3q_u8`. `tbl` is a table lookup done for all 16 lanes at once: result byte i is
 /// `table[index[i]]` (the table being the concatenated registers `a`, `b`, `c`), or 0 when `index[i]` is past the
 /// table's end. The library uses it to rearrange bytes and to map small values through a 16- to 64-entry table (Base64
@@ -147,6 +154,28 @@ BYTES_INLINE uint64_t bytes_opaque_u64(uint64_t v) {
     return v;
 }
 
+/// Waits a moment for another core (`wfe`: until an event, at most about 1.2 µs on Apple's CPUs, where a timer makes one; the core
+/// rests meanwhile): `pauseBriefly()`.
+BYTES_INLINE void bytes_pause(void) {
+#if defined(__APPLE__)
+    __builtin_arm_wfe();
+#else
+    __builtin_arm_yield();
+#endif
+}
+
+/// `condition ? a : b` as one conditional select (`csel`), whatever LLVM would guess about the condition:
+/// `unpredictableSelect(_:_:_:)`. No assembly: `__builtin_unpredictable` marks the `select` in LLVM's IR as
+/// `!unpredictable`, and the passes that turn selections back into branches (AArch64's select optimization, jump
+/// threading) leave a marked one alone.
+BYTES_INLINE uint32_t bytes_select_u32(_Bool condition, uint32_t a, uint32_t b) {
+    return __builtin_unpredictable(condition) ? a : b;
+}
+
+BYTES_INLINE uint64_t bytes_select_u64(_Bool condition, uint64_t a, uint64_t b) {
+    return __builtin_unpredictable(condition) ? a : b;
+}
+
 /// Four vectors, imported into Swift as a struct of four `SIMD16<UInt8>`s.
 typedef struct { bytes_u8x16 v0, v1, v2, v3; } bytes_u8x16x4;
 
@@ -203,8 +232,13 @@ BYTES_INLINE bytes_u8x16 bytes_zip2_words(bytes_u8x16 a, bytes_u8x16 b) { return
 BYTES_INLINE bytes_u8x16 bytes_zip1_doublewords(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vzip1q_u64((uint64x2_t)a, (uint64x2_t)b); }
 BYTES_INLINE bytes_u8x16 bytes_zip2_doublewords(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vzip2q_u64((uint64x2_t)a, (uint64x2_t)b); }
 
+// The upper half of twice the product of two signed numbers (`sqdmulh`): a division by a constant, for numbers far below the lanes' size.
+BYTES_INLINE bytes_u8x16 bytes_sqdmulh_halfwords(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vqdmulhq_s16((int16x8_t)a, (int16x8_t)b); }
+BYTES_INLINE bytes_u8x16 bytes_sqdmulh_words(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vqdmulhq_s32((int32x4_t)a, (int32x4_t)b); }
+
 // Shifts by a count for each lane, signed: to the left, or to the right if it's negative (`ushl`). Of wider lanes the lowest byte is the count.
 BYTES_INLINE bytes_u8x16 bytes_ushl(bytes_u8x16 a, bytes_u8x16 counts) { return (bytes_u8x16)vshlq_u8((uint8x16_t)a, (int8x16_t)counts); }
+BYTES_INLINE bytes_u8x16 bytes_ushl_halfwords(bytes_u8x16 a, bytes_u8x16 counts) { return (bytes_u8x16)vshlq_u16((uint16x8_t)a, (int16x8_t)counts); }
 BYTES_INLINE bytes_u8x16 bytes_ushl_words(bytes_u8x16 a, bytes_u8x16 counts) { return (bytes_u8x16)vshlq_u32((uint32x4_t)a, (int32x4_t)counts); }
 BYTES_INLINE bytes_u8x16 bytes_ushl_doublewords(bytes_u8x16 a, bytes_u8x16 counts) { return (bytes_u8x16)vshlq_u64((uint64x2_t)a, (int64x2_t)counts); }
 BYTES_INLINE bytes_u8x16 bytes_rbit(bytes_u8x16 a) { return (bytes_u8x16)vrbitq_u8((uint8x16_t)a); }

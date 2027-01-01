@@ -65,13 +65,15 @@ func register(_ name: String, _ type: any AsyncClient.Type, _ exchange: Exchange
     let made = Lazy<any AsyncClient>()
     Benchmark("\(exchange.fullName): \(name)", configuration: configuration) { benchmark in
         let client = made.value
-        if exchange.width == 1 {
-            for _ in benchmark.scaledIterations { for _ in 0..<exchange.count { await blackHole(client.run()) } }
-        } else {
-            for _ in benchmark.scaledIterations {
-                await withDiscardingTaskGroup { group in
-                    for _ in 0..<exchange.width {
-                        group.addTask { for _ in 0..<exchange.count / exchange.width { await blackHole(client.run()) } }
+        await withTaskExecutorPreference(client.executor) {
+            if exchange.width == 1 {
+                for _ in benchmark.scaledIterations { for _ in 0..<exchange.count { await blackHole(client.run()) } }
+            } else {
+                for _ in benchmark.scaledIterations {
+                    await withDiscardingTaskGroup { group in
+                        for _ in 0..<exchange.width {
+                            group.addTask { for _ in 0..<exchange.count / exchange.width { await blackHole(client.run()) } }
+                        }
                     }
                 }
             }
@@ -127,6 +129,7 @@ let benchmarks: @Sendable () -> Void = {
         // (These two keep their connections; ending the client to close one is more than a request's work.)
         if exchange.isFresh { continue }
         register(remembers ? "swurl (tasks, chain known)" : "swurl (tasks)", SwurlTasks.self, exchange, configuration)
+        if !remembers { register("swurl (tasks, one thread)", SwurlTasksOnItsThread.self, exchange, configuration) }
         register("URLSession", Session.self, exchange, configuration)
         if exchange.transport != .http3 {
             register("AsyncHTTPClient", NIOClient.self, exchange, configuration)

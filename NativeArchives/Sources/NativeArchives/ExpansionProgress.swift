@@ -94,6 +94,7 @@ public struct ExpansionProgress: Equatable, Sendable {
         switch codec {
         case .lzbitmap: "LZBITMAP"
         case .lzfse: "LZFSE"
+        case .lz4: "LZ4"
         case .lzvn: "LZVN"
         case .zlib: "zlib"
         }

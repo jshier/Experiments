@@ -3,6 +3,8 @@ public import Bytes
 // X25519 (RFC 7748): Diffie–Hellman on Curve25519's u coordinates, by the Montgomery ladder. A public key is Ed25519's
 // base point multiplied (Ed25519.swift), 2.7 times as fast.
 //
+// The ladder's steps are `ladderInLanes`'s (X25519Lanes.swift) in builds with the vector instructions, and `ladder`'s, here, in the others.
+//
 // Constant time in the private key: 255 equal steps, a bit's effect a mask that chooses which point is doubled, field
 // arithmetic without branches (Curve25519Field.swift), and a constant-time safegcd inversion (fixed rounds; SafeGCD.swift). `Tools/ct-check` counts the
 // same instructions for every key (Bytes/ct-gates.tsv).
@@ -143,7 +145,12 @@ public enum X25519 {
     static func multiply(_ u: InlineArray<4, UInt64>, by scalar: InlineArray<4, UInt64>) -> InlineArray<4, UInt64> {
         var u = u
         u[3] &= .max &>> 1
-        return ladder(scalar, Curve25519Field(words: u))
+        #if HardwareCrypto && arch(arm64) && !Portable
+        let (x, z) = ladderInLanes(scalar, Curve25519Field(words: u))
+        #else
+        let (x, z) = ladder(scalar, Curve25519Field(words: u))
+        #endif
+        return (x * z.inverted).canonicalWords
     }
 
     /// X25519(scalar, 9): a public key. The point with u = 9 is Ed25519's base point on the other form of the curve (RFC 7748,
@@ -164,14 +171,25 @@ public enum X25519 {
         return k
     }
 
-    /// RFC 7748's ladder (section 5) from u.
+    /// ``multiply(_:by:)`` as it is, and with the ladder of the general registers, which is all there is without the vector instructions: for the tests.
+    package static func multiplyAsBuilt(_ u: InlineArray<4, UInt64>, by scalar: InlineArray<4, UInt64>) -> InlineArray<4, UInt64> { multiply(u, by: scalar) }
+
+    @inline(never)
+    package static func multiplyInWords(_ u: InlineArray<4, UInt64>, by scalar: InlineArray<4, UInt64>) -> InlineArray<4, UInt64> {
+        var u = u
+        u[3] &= .max &>> 1
+        let (x, z) = ladder(scalar, Curve25519Field(words: u))
+        return (x * z.inverted).canonicalWords
+    }
+
+    /// RFC 7748's ladder (section 5) from u: the result's two coordinates.
     ///
     /// The two points aren't swapped: a step's sum, (x₂ + z₂)(x₃ − z₃) ± (x₂ − z₂)(x₃ + z₃), only changes sign when they
     /// are, before it's squared, so the bit just chooses which point is doubled (3% fewer cycles than swapping).
     /// After a step x₂:z₂ is the doubled one and x₃:z₃ the sum, so which of the scalar's two multiples x₂:z₂ holds is that
     /// step's bit; the last bits are 0 (the clamping), so it ends with the scalar's own.
     @inline(__always)
-    static func ladder(_ scalar: InlineArray<4, UInt64>, _ u: Curve25519Field) -> InlineArray<4, UInt64> {
+    static func ladder(_ scalar: InlineArray<4, UInt64>, _ u: Curve25519Field) -> (x: Curve25519Field, z: Curve25519Field) {
         let k = clamped(scalar)
         var x2 = Curve25519Field.one, z2 = Curve25519Field.zero, x3 = u, z3 = Curve25519Field.one
         var previous: UInt64 = 0
@@ -189,6 +207,6 @@ public enum X25519 {
             x2 = aa * bb
             z2 = e * aa.adding(e, times: 121_665)
         }
-        return (x2 * z2.inverted).canonicalWords
+        return (x2, z2)
     }
 }

@@ -140,6 +140,19 @@ package enum XZBlockIndex {
     }
 }
 
+package extension XZDecoder {
+    /// The most bytes a block's header takes.
+    static var maximumBlockHeaderSize: Int { 1_024 }
+
+    /// The dictionary of a block, by its `header` (as many of the block's first bytes as a header may take, or all it has); `nil` for one that can't be read.
+    static func dictionarySize(ofBlock header: RawSpan) -> Int? {
+        guard header.byteCount > 0 else { return nil }
+        let size = (Int(header.byte(at: 0)) &+ 1) &* 4
+        guard size > 4, size <= header.byteCount else { return nil }
+        return (try? XZ.blockHeader(header, headerSize: size))?.dictionarySize
+    }
+}
+
 package extension LZMA2Decoder {
     /// Decodes one `.xz` block on its own, as ``XZBlockIndex/locate(fileSize:maximumIndexSize:read:)`` located it:
     /// its header (CRC-32, flags, sizes, LZMA2 alone), its LZMA2 data straight into `output`, its padding, and its

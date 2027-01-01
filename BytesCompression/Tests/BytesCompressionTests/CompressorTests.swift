@@ -64,7 +64,8 @@ import Testing
     /// form gives the same bytes.
     @Test(arguments: [
         CompressionFormat.deflate(.raw, level: 0), .deflate(.gzip, level: 1), .deflate(.zlib, level: 9), .brotli(quality: 1),
-        .brotli(quality: 9, windowBits: 10), .zstd(level: 1), .zstd(level: 4), .lzfse, .lzvn, .lzbitmap,
+        .brotli(quality: 9, windowBits: 10), .zstd(level: 1), .zstd(level: 4), .lzfse, .lzvn, .lzbitmap, .lz4(framed: true),
+        .lz4(framed: false), .lz4Frame,
     ])
     func boundsHold(_ format: CompressionFormat) throws {
         var compressor = try Compressor(for: format)
@@ -91,7 +92,7 @@ import Testing
 
     /// After `releaseMemory()`, coding throws until a reset; `reset()` makes the same format's encoder again, and its
     /// output is a fresh encoder's (for a DEFLATE level change too, which reuses the encoder otherwise).
-    @Test(arguments: [CompressionFormat.deflate(.gzip, level: 6), .brotli(quality: 5), .zstd(level: 3), .lzfse])
+    @Test(arguments: [CompressionFormat.deflate(.gzip, level: 6), .brotli(quality: 5), .zstd(level: 3), .lzfse, .lz4(framed: true)])
     func releasingMemory(_ format: CompressionFormat) throws {
         var compressor = try Compressor(for: format)
         _ = try compressor.compressAll(Self.text.span.bytes)

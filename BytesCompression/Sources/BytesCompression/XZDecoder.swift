@@ -41,6 +41,8 @@ public struct XZDecoder: ~Copyable {
     private var sizeHint: Int?
     /// For raw LZMA2 (``reset(rawDictionarySize:sizeHint:)``): the dictionary size. `nil` for xz files.
     private var rawDictionarySize: Int?
+    /// For one block of a file on its own (``reset(block:)``): what the file's index says of it. `nil` for xz files.
+    private var record: XZBlockLocation?
 
     private var workspace = LZMAWorkspace(count: LZMAProbabilities.count(lc: 4, lp: 0))
     var window = LZMAWindow()
@@ -74,8 +76,8 @@ public struct XZDecoder: ~Copyable {
         case footer
         /// After a stream: padding, another stream, or the end.
         case streamPadding
-        /// After raw LZMA2's end marker: the end (bytes after it are left alone).
-        case rawEnd
+        /// After raw LZMA2's end marker, or a block decoded on its own: the end (bytes after it are left alone).
+        case ended
     }
 
     /// The current block's header and progress.
@@ -83,6 +85,8 @@ public struct XZDecoder: ~Copyable {
         var headerSize = 0
         var compressedSize: Int?
         var uncompressedSize: Int?
+        /// The most it may decode to: its stated size; for a block on its own, at most its record's.
+        var limit = Int.max
         var dictionarySize = 0
         /// LZMA2 bytes so far.
         var compressed = 0
@@ -114,6 +118,10 @@ public struct XZDecoder: ~Copyable {
         if let rawDictionarySize {
             check = .none
             startBlock(headerSize: 0, compressedSize: nil, uncompressedSize: nil, dictionarySize: rawDictionarySize)
+        } else if let record {
+            check = record.check
+            blocks = XZIndexSummary()
+            stage = .blockStart
         }
     }
 
@@ -126,6 +134,19 @@ public struct XZDecoder: ~Copyable {
     public mutating func reset(sizeHint: Int?) {
         self.sizeHint = sizeHint.map { max($0, 0) }
         rawDictionarySize = nil
+        record = nil
+        reset()
+    }
+
+    /// Prepares to decode one block of an `.xz` file on its own, as ``XZBlockIndex/locate(fileSize:maximumIndexSize:read:)`` located it: its bytes from its header through
+    /// its check, discarding output not yet delivered. ``reset()`` then starts the same block again.
+    ///
+    /// Its check is verified, and its sizes against `block`'s, as ``LZMA2Decoder/decodeXZBlock(_:unpaddedSize:check:into:)`` does, but only once its output has been
+    /// delivered. What's damaged fails in both, and nearly always with the same error: they look at a chunk's data, its sizes, and the input's end in another order. Its window is its dictionary and room, or its size where that's less.
+    package mutating func reset(block: XZBlockLocation) {
+        sizeHint = block.uncompressedSize
+        rawDictionarySize = nil
+        record = block
         reset()
     }
 
@@ -140,6 +161,7 @@ public struct XZDecoder: ~Copyable {
         precondition((0...Int(UInt32.max)).contains(rawDictionarySize), "an LZMA2 dictionary size out of range")
         self.sizeHint = sizeHint.map { max($0, 0) }
         self.rawDictionarySize = rawDictionarySize
+        record = nil
         reset()
     }
 
@@ -147,7 +169,7 @@ public struct XZDecoder: ~Copyable {
     private mutating func startBlock(headerSize: Int, compressedSize: Int?, uncompressedSize: Int?, dictionarySize: Int) {
         block = Block(
             headerSize: headerSize, compressedSize: compressedSize, uncompressedSize: uncompressedSize,
-            dictionarySize: dictionarySize
+            limit: min(uncompressedSize ?? .max, record?.uncompressedSize ?? .max), dictionarySize: dictionarySize
         )
         registers.position = 0
         let knownSize = switch (uncompressedSize, sizeHint) {
@@ -165,7 +187,7 @@ public struct XZDecoder: ~Copyable {
 
     /// Whether the decoder is after a stream's end, with all its output delivered: the file may end here, or
     /// stream padding or another stream may follow.
-    package var isFinished: Bool { (stage == .streamPadding || stage == .rawEnd) && window.delivered == registers.position }
+    package var isFinished: Bool { (stage == .streamPadding || stage == .ended) && window.delivered == registers.position }
 
     /// The window's size in bytes: what streaming has allocated (tests check a size hint bounds it, and that it grows).
     package var windowCapacity: Int { window.capacity }
@@ -215,8 +237,9 @@ public struct XZDecoder: ~Copyable {
             }
             let available = count &- position
             let needsInput = TransformProgress(consumed: position, produced: produced, status: .needsInput)
-            if available == 0 || stage == .rawEnd {
-                let status: TransformStatus = stage == .streamPadding || stage == .rawEnd ? .finished : .needsInput
+            // (A block on its own may end with its data: no padding, no check, and no more input to come.)
+            if available == 0 && !(stage == .blockEnd && record != nil) || stage == .ended {
+                let status: TransformStatus = stage == .streamPadding || stage == .ended ? .finished : .needsInput
                 return TransformProgress(consumed: position, produced: produced, status: status)
             }
             let bytes = input.extracting(droppingFirst: position)
@@ -234,7 +257,8 @@ public struct XZDecoder: ~Copyable {
             case .blockStart:
                 let sizeByte = Int(bytes.byte(at: 0))
                 if sizeByte == 0 {
-                    // The index's indicator.
+                    // The index's indicator (where a block's record says the block is).
+                    guard record == nil else { throw .mismatch }
                     indexCRC = CRC32()
                     indexCRC.update(bytes.extracting(first: 1))
                     indexSize = 1
@@ -256,7 +280,7 @@ public struct XZDecoder: ~Copyable {
                 if control == 0 {
                     position &+= 1
                     if rawDictionarySize != nil {
-                        stage = .rawEnd
+                        stage = .ended
                         continue
                     }
                     block.compressed &+= 1
@@ -274,8 +298,11 @@ public struct XZDecoder: ~Copyable {
                 let packed = chunk.packed
                 let unpacked = chunk.unpacked
                 guard packed <= available &- headerSize else { return needsInput }
-                if let size = block.compressedSize, headerSize &+ packed > size &- block.compressed { throw .mismatch }
-                if let size = block.uncompressedSize, unpacked > size &- block.uncompressed { throw .mismatch }
+                if let size = block.compressedSize, headerSize &+ packed > size &- block.compressed {
+                    // (A block on its own is its caller's whole input, which then ends too soon.)
+                    throw record == nil ? .mismatch : .insufficientData
+                }
+                if unpacked > block.limit &- block.uncompressed { throw .mismatch }
 
                 // The whole chunk is here: apply its resets, then decode it.
                 if chunk.resetsDictionary {
@@ -340,10 +367,14 @@ public struct XZDecoder: ~Copyable {
                 case .none, .sha256:
                     break // Not verified.
                 }
-                blocks.add(XZIndexRecord(
-                    unpadded: UInt64(block.headerSize &+ block.compressed &+ check.size), uncompressed: UInt64(block.uncompressed)
-                ))
+                let unpadded = block.headerSize &+ block.compressed &+ check.size
                 position &+= padding &+ check.size
+                if let record {
+                    guard unpadded == record.unpaddedSize, block.uncompressed == record.uncompressedSize else { throw .mismatch }
+                    stage = .ended
+                    continue
+                }
+                blocks.add(XZIndexRecord(unpadded: UInt64(unpadded), uncompressed: UInt64(block.uncompressed)))
                 stage = .blockStart
 
             case .indexCount:
@@ -406,7 +437,7 @@ public struct XZDecoder: ~Copyable {
                 }
                 if stage == .streamPadding { return needsInput } // Part of a group of zeros.
 
-            case .rawEnd:
+            case .ended:
                 preconditionFailure("returned above")
             }
         }
@@ -428,12 +459,12 @@ extension XZDecoder: ResettableByteTransform {
 
     /// Decodes as ``decompress(_:into:)`` does. At `.finish`, input that ends inside a stream throws
     /// ``BytesError/insufficientData``; otherwise the end of an xz stream reads as ``TransformStatus/needsInput``,
-    /// since another may follow (raw LZMA2's end is final: ``TransformStatus/finished``).
+    /// since another may follow (raw LZMA2's end and a block's are final: ``TransformStatus/finished``).
     public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
         var progress = try decompress(input, into: &output)
         if flush == .finish {
             if progress.status == .needsInput { throw .insufficientData } // The input ended inside a stream.
-        } else if progress.status == .finished && rawDictionarySize == nil {
+        } else if progress.status == .finished && stage != .ended {
             progress.status = .needsInput
         }
         return progress

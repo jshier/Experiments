@@ -52,6 +52,33 @@ package struct LZ4FrameDescriptor: Sendable {
         7 &+ (flags[Flags.hasContentSize] ? 8 : 0) &+ (flags[Flags.hasDictionaryID] ? 4 : 0)
     }
 
+    /// The header's size with the content's size and no dictionary, as ``write(contentSize:sizeCode:to:)`` writes it.
+    static var sizeWithContentSize: Int { 15 }
+
+    /// The code of the smallest block size that holds `count` bytes, or of the largest, 4 MiB.
+    static func sizeCode(forByteCount count: Int) -> Int {
+        count <= 64 &<< 10 ? 4 : count <= 256 &<< 10 ? 5 : count <= 1 &<< 20 ? 6 : 7
+    }
+
+    /// Writes a frame's header, magic included: independent blocks, the content's size, and a checksum of the content at the end, as the `lz4` tool's with
+    /// `-BI --content-size`.
+    static func write(contentSize: Int, sizeCode: Int, to output: UnsafeMutableRawPointer) {
+        var flags: UInt8 = 0
+        flags[Flags.version] = 1
+        flags[Flags.independentBlocks] = true
+        flags[Flags.hasContentSize] = true
+        flags[Flags.contentChecksum] = true
+        var blockDescriptor: UInt8 = 0
+        blockDescriptor[Flags.sizeCode] = sizeCode
+        // Unsafe: stores, and a span over the descriptor just written. Safe: the caller has room for `sizeWithContentSize` bytes.
+        unsafe output.storeBytes(of: magic.littleEndian, as: UInt32.self)
+        unsafe output.storeBytes(of: flags, toByteOffset: 4, as: UInt8.self)
+        unsafe output.storeBytes(of: blockDescriptor, toByteOffset: 5, as: UInt8.self)
+        unsafe output.storeBytes(of: UInt64(contentSize).littleEndian, toByteOffset: 6, as: UInt64.self)
+        let descriptor = unsafe RawSpan(_unsafeStart: output + 4, byteCount: 10)
+        unsafe output.storeBytes(of: UInt8(truncatingIfNeeded: XXHash32.hash(descriptor) &>> 8), toByteOffset: 14, as: UInt8.self)
+    }
+
     /// Parses the frame header at `bytes`' start (its magic is the frame's; not checked here).
     ///
     /// - Throws: ``BytesError/insufficientData`` if `bytes` ends inside the header; ``BytesError/checksumMismatch`` if

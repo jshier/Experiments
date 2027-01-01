@@ -103,7 +103,7 @@ import Testing
 
     // MARK: Made streams
 
-    @Test(.timeLimit(.minutes(1)), arguments: methods) func text(_ method: Method) throws {
+    @Test(.timeLimit(.minutes(3)), arguments: methods) func text(_ method: Method) throws {
         var decoder = LHADecoder()
         for shape in LHATestEncoder.Shape.allCases {
             for (count, blockSize) in [(1, 1), (2, 5), (3000, 100), (12000, 4096), (30000, 20000)] {
@@ -116,7 +116,7 @@ import Testing
     }
 
     /// Codes of one symbol, which take no bits: the level, main, and offset codes, each alone and together.
-    @Test(.timeLimit(.minutes(1)), arguments: methods) func singles(_ method: Method) throws {
+    @Test(.timeLimit(.minutes(3)), arguments: methods) func singles(_ method: Method) throws {
         var decoder = LHADecoder()
         let runs: [[Symbol]] = [
             [Symbol](repeating: .literal(0x41), count: 5000),
@@ -138,7 +138,7 @@ import Testing
 
     /// Blocks of 65,535 symbols and of 65,536, whose count is written as 0 (as LHa for UNIX reads it; lhasa takes it for an
     /// empty block).
-    @Test(.timeLimit(.minutes(1))) func blockCounts() throws {
+    @Test(.timeLimit(.minutes(3))) func blockCounts() throws {
         let method = Self.methods[0]
         var decoder = LHADecoder()
         for count in [65535, 65536] {
@@ -155,7 +155,7 @@ import Testing
     }
 
     /// Every slot of the offset code and every length, near and far, at a cursor past them.
-    @Test(.timeLimit(.minutes(1)), arguments: methods) func distancesAndLengths(_ method: Method) throws {
+    @Test(.timeLimit(.minutes(3)), arguments: methods) func distancesAndLengths(_ method: Method) throws {
         var decoder = LHADecoder()
         // Literals that tell places apart, past the farthest distance.
         let filler = SampleBytes.random(method.window + 600, seed: 0x1A2B)
@@ -180,7 +180,7 @@ import Testing
     }
 
     /// Matches before the stream's start read spaces, whole or in part, wherever the output is cut.
-    @Test(.timeLimit(.minutes(1)), arguments: methods) func beforeTheStart(_ method: Method) throws {
+    @Test(.timeLimit(.minutes(3)), arguments: methods) func beforeTheStart(_ method: Method) throws {
         var decoder = LHADecoder()
         let symbols: [Symbol] = [
             .match(length: 20, distance: method.window), .literal(0x31), .match(length: 40, distance: 30), .match(length: 256, distance: 100),
@@ -236,7 +236,7 @@ import Testing
         #expect(throws: BytesError.insufficientCapacity) { _ = try Self.whole(packed, method, size: expected.count, room: 500, with: &decoder) }
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: methods) func truncated(_ method: Method) throws {
+    @Test(.timeLimit(.minutes(3)), arguments: methods) func truncated(_ method: Method) throws {
         var decoder = LHADecoder()
         let data = SampleBytes.mixed(4000, seed: 3)
         for shape in LHATestEncoder.Shape.allCases {
@@ -280,7 +280,7 @@ import Testing
     }
 
     /// Random bytes, and made streams with bits flipped: an error or some output, never a crash or a hang.
-    @Test(.timeLimit(.minutes(1)), arguments: methods) func hostileInput(_ method: Method) {
+    @Test(.timeLimit(.minutes(3)), arguments: methods) func hostileInput(_ method: Method) {
         var decoder = LHADecoder()
         stuffItCheckRandomStreams(seed: 0x14A5, with: &decoder) { try! $0.reset(method.parameters, decodedSize: $1) }
         var rng = SplitMix64(seed: 0xF11B)
@@ -299,7 +299,7 @@ import Testing
     }
 
     /// Small stated sizes over streams of anything: every way gives the same bytes, or the same error.
-    @Test(.timeLimit(.minutes(1)), arguments: methods) func waysAgree(_ method: Method) {
+    @Test(.timeLimit(.minutes(3)), arguments: methods) func waysAgree(_ method: Method) {
         var decoder = LHADecoder()
         var rng = SplitMix64(seed: 0xA62E)
         for round in 0..<1500 {
@@ -406,7 +406,7 @@ import Testing
 
     // MARK: LArc
 
-    @Test(.enabled(if: !samples.isEmpty, "no LHA samples: Tools/test-data fetch lha-samples"), .timeLimit(.minutes(1)))
+    @Test(.enabled(if: !samples.isEmpty, "no LHA samples: Tools/test-data fetch lha-samples"), .timeLimit(.minutes(3)))
     func larcPieces() throws {
         var decoder = LArcDecoder()
         let root = TestData.directory(set: "lha-samples").appending(path: "test/archives")

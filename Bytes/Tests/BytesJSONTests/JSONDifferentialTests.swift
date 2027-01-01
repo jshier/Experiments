@@ -304,6 +304,23 @@ struct Documents {
         }
     }
 
+    /// A text of several chunks of the index, whose characters are only checked from the first chunk on that isn't ASCII: one that isn't, whole or damaged, at every place.
+    @Test func `characters in long texts`() throws {
+        let plain = Array(("[" + Array(repeating: "\"" + String(repeating: "x", count: 30) + "\"", count: 80).joined(separator: ",") + "]").utf8)
+        var reader = JSONReader()
+        for place in stride(from: 2, to: plain.count - 1, by: 3) where plain[place] == UInt8(ascii: "x") && plain[place - 1] == UInt8(ascii: "x") {
+            for character in [[0xC3, 0xA9], [0xF0, 0x9F, 0x98, 0x80], [0xC3], [0xA9], [0xED, 0xA0, 0x80], [0xFF]] as [[UInt8]] {
+                let text = Array(plain[..<place]) + character + plain[place...], isRight = String(validating: text, as: UTF8.self) != nil
+                do throws(BytesError) {
+                    let view = try reader.read(text.span.bytes)
+                    #expect(isRight && view.value.json() == text, "\(character) at \(place)")
+                } catch {
+                    #expect(!isRight && error == .invalidValue, "\(character) at \(place)")
+                }
+            }
+        }
+    }
+
     @Test func `both limits, together with other errors`() throws {
         let texts = ["[[1,2],[3,[4]],{\"a\":[5]}]", "[[1,2],[3,[4]],{\"a\":[5]}", "[1,2,3,]", "[1,2,\"\\x\",3]", "[1,2,\"\u{1}\",3]", "7", "[]", "{}", "[1,2]]"]
         for text in texts {

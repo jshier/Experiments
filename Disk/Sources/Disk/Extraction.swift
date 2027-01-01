@@ -14,6 +14,7 @@ public struct ExtractionSettings: Sendable {
         writers = DiskDefaults.writers(on: resources)
         fileSystemWidth = DiskDefaults.fileSystemWidth(on: resources)
         passWidth = DiskDefaults.passWidth(on: resources)
+        waitingBytes = DiskDefaults.waitingBytes(on: resources)
     }
 
     /// Writer tasks: each takes jobs, compresses (and decodes, in its source's ``ContentSource/write(_:to:)``), then
@@ -38,13 +39,10 @@ public struct ExtractionSettings: Sendable {
     public var queueCapacity = 16_384
     /// Bytes of queued jobs' paths.
     package var queuePathBytes = 4 << 20
-    /// Small whole files a writer prepares at most before it makes them, in one file system lane's job
-    /// (``PreparedFiles``).
-    package var preparedFiles = 16
-    /// Bytes of prepared files (their stored forms and paths) from which a writer makes them at once. Each writer has
-    /// an arena of this and the largest prepared file (1 MiB): with 512 KiB, 1.5 MiB a writer (another when a wait took
-    /// the first with its files, ``PreparedOffers``).
-    package var preparedBytes = 512 << 10
+    /// Bytes of small files that may be finished but for their making, waiting for a file system lane, in the form they're stored in
+    /// (``PreparedFile``): while the file system is the limit, decoding and compressing go on. Default: a 64th of the memory, 1 GiB at
+    /// most (``DiskDefaults/waitingBytes``). However small, there are two blocks of 1 MiB more than writers.
+    public var waitingBytes: Int
     /// The largest file a writer gathers from several writes before writing it (bigger ones stream): its staging
     /// buffer's size. Pages past 2 MiB are given back after each use.
     public var stagingCapacity = 1 << 20
@@ -58,6 +56,9 @@ public struct ExtractionSettings: Sendable {
     /// What to do when two entries are one item on the destination's volume (one path twice, or names the volume
     /// folds together: case, normalization). See ``DuplicatePolicy``.
     public var duplicates = DuplicatePolicy.keepLast
+    /// Whether what's extracted gets the times its archive has for it, folders and links included. Without, everything has the time it's
+    /// made at, and a plain file costs a system call less: about 5% of the time for an archive of small files (`Disk/RESULTS.md`, 2027-01-01).
+    public var restoresTimestamps = true
     /// Leading components every entry's path loses, as `tar --strip-components` drops them: items deep in an archive
     /// re-rooted, as Finder extracts a selection (0, the default, keeps every path; less than 0 is 0). Hard-link and
     /// file-copy targets that name an archive's path lose them too, and so do attachments given by path (an AppleDouble
@@ -78,6 +79,8 @@ public struct ExtractionSettings: Sendable {
     /// suspends, so a test can release the earlier job then. It runs under the job states' lock: it may resume tasks
     /// but must not call back into the extraction. `nil` (the default) costs one check on the waiting path only.
     package var onJobWait: (@Sendable (Int) -> Void)?
+    /// Called when a writer waits for memory for its next prepared file (``waitingBytes``), once it's queued: tests wait on it.
+    package var onBlockWait: (@Sendable () -> Void)?
 
     /// The settings as ``Extraction/run(into:source:settings:_:)`` will start them, for a format to size its source
     /// by before building it: `expected` (when given) as ``expectedWork``, ``writers`` at least one and at most one per
@@ -424,13 +427,20 @@ public enum Extraction {
                 context.noteNotMade(job.order)
                 context.fail(.disk(.deferred), path: String(decoding: job.path, as: UTF8.self), tag: job.tag)
             }
+            // Files they prepared may wait for a lane still: every one is made (or skipped, after a stop) before anything else.
+            if context.isStopped { context.lanes.dropFiles() }
+            await context.lanes.finishFiles()
             context.lanes.close()
         } onCancel: {
             context.fail(.disk(.cancelled), path: "", tag: -1, stopping: true)
         }
         defer {
-            // After a failure: directories that were there, lent their owner's permissions, get their own back.
-            if !planner.directoriesDone { planner.restoreLentDirectories() }
+            // After a failure: folders made get their quarantine, and directories that were there, lent their owner's permissions, get
+            // their own back.
+            if !planner.directoriesDone {
+                planner.quarantineFoldersLeft()
+                planner.restoreLentDirectories()
+            }
             planner.closeDirectories()
             // After a failure: the passes that remove it didn't run.
             context.probe.remove(from: destination)
@@ -681,8 +691,10 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     /// What makes the writers' file system calls (up to ``ExtractionSettings/fileSystemWidth`` at once), closed once the
     /// writers are done.
     let lanes: FileSystemLanes
-    /// Writers' prepared files a wait for one of them may take (``DuplicatePolicy/keepLast``; `nil` otherwise).
-    let offers: PreparedOffers?
+    /// Folders that couldn't be given the quarantine by their path (their claims), for the directory pass; and whether there are any, which
+    /// stops the planner from asking for more.
+    let foldersLeft = Mutex<[Int]>([])
+    let leavesFolders = Atomic<Bool>(false)
     /// Failures recorded without stopping (duplicates under ``DuplicatePolicy/fail``, and kinds that can't replace each
     /// other): the first, thrown at the end with ``ExtractionSettings/stopsOnFirstFailure``.
     private let firstUnstopping = Mutex<EntryError<Source.Failure>?>(nil)
@@ -706,11 +718,14 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         let lanes = max(1, options.fileSystemWidth)
         writerPaths = RawStorage(byteCount: (writers + lanes) * WriterCore.pathCapacity, alignment: RawStorage.small)
         jobStates = options.duplicates == .keepLast ? JobStates(waiters: writers + 1, onWait: options.onJobWait) : nil
-        offers = jobStates != nil ? PreparedOffers(writers: writers) : nil
         self.lanes = FileSystemLanes(
             count: lanes, submitters: writers, destination: destination,
-            slots: options.volumeSlots ?? VolumeSlots.shared(for: destination.root), paths: writerPaths, from: writers
+            slots: options.volumeSlots ?? VolumeSlots.shared(for: destination.root), paths: writerPaths, from: writers,
+            waitingBytes: options.waitingBytes, onBlockWait: options.onBlockWait
         )
+        // Unsafe: an unowned reference that isn't checked. Safe: this context owns the lanes, and waits for every file published
+        // before it goes (`finishFiles`, in `Extraction.run`).
+        unsafe self.lanes.maker = self
     }
 
     deinit {
@@ -755,8 +770,9 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         if force || options.stopsOnFirstFailure {
             stopping.withLock { if $0 == nil { $0 = error } }
             stopped.store(true, ordering: .relaxed)
-            // Whoever waits for a job (a replacement) stops waiting.
+            // Whoever waits for a job (a replacement) stops waiting, and a writer that waits for memory gets some.
             jobStates?.stop()
+            lanes.dropFiles()
         } else {
             let failure = EntryFailure(path: path(), tag: tag, error: error)
             failures.withLock { $0.append(failure) }

@@ -4,7 +4,7 @@
 /// project's settings and fails when the two disagree, as archiving does.
 public enum UnwrapVersion {
     /// MAJOR.MINOR.PATCH.
-    public static let version = "1.6.0"
+    public static let version = "1.7.0"
     /// The build number, rising with every release.
-    public static let build = "13"
+    public static let build = "14"
 }

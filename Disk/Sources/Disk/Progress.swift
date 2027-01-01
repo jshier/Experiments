@@ -409,6 +409,10 @@ public enum DiskDefaults {
     /// is inferred from one machine; set ``ExtractionSettings/passWidth`` to tune.
     static func passWidth(on system: SystemResources) -> Int { system.clusterCores.map { max(2, $0) } ?? fileSystemWidth(on: system) }
 
+    /// Bytes of finished small files that may wait for a lane (``ExtractionSettings/waitingBytes``): a 64th of the memory, from 64 MiB to
+    /// 1 GiB. Only a machine whose cores outrun the file system uses them: extracting Xcode, an M3 Ultra has up to 420 MB waiting.
+    static func waitingBytes(on system: SystemResources) -> Int { max(64 << 20, min(1 << 30, system.memory / 64)) }
+
     /// These for this machine.
     public static var writers: Int { writers(on: .current) }
     public static var fileSystemWidth: Int { fileSystemWidth(on: .current) }

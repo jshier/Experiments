@@ -1494,3 +1494,24 @@ behind in 9**, of which only the X25519 shared secret by more than 3%, and only 
 | RSA-3072 sign PKCS #1 v1.5 SHA-256 | 1.01 | 1.01 (level) | BoringSSL |
 
 The hashes of 64 bytes and 1 MB that are level (SHA-1, SHA-224, SHA-256) are bound by the same instructions of the CPU. RSA signing and the two HMACs were left at that before (`../Writeups/Comparisons-Plan-2026-12-30.md`).
+
+## 2027-01-01: X25519 and RSA signing on both sets of multipliers (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`Tools/bench-rivals --rounds 3 CryptoComparison CryptoComparisonBenchmarks`, others building: thousands of cycles of one core. "Before" is our ratio in the section before this one, measured the same way.
+
+| | Bytes | AWS-LC | BoringSSL | CryptoKit or Security | Bytes ÷ the best other | Before |
+|---|---:|---:|---:|---:|---:|---:|
+| X25519 shared secret | **46.3** | 57.2 | 88.7 | 99.9 | **0.81** | 1.10 |
+| RSA-2048 sign PKCS #1 v1.5 SHA-256 | **1,296** | 1,327 | 1,443 | 3,289 | **0.98** | 1.03 |
+| RSA-2048 sign PSS SHA-256 | **1,300** | 1,340 | 1,446 | 3,310 | **0.97** | 1.03 |
+| RSA-3072 sign PKCS #1 v1.5 SHA-256 | **3,832** | 4,354 | 4,276 | 9,208 | **0.90** | 1.01 |
+| RSA-3072 sign PSS SHA-256 | **4,182** | 4,379 | 4,284 | 9,241 | **0.98** | |
+| RSA-4096 sign PKCS #1 v1.5 SHA-256 | **8,421** | 9,355 | 9,568 | 20,677 | **0.90** | 1.02 |
+| RSA-4096 sign PSS SHA-256 | **8,823** | 9,388 | 9,568 | 20,660 | **0.94** | 1.02 |
+
+Ahead in all seven by cycles. By time too but for RSA-2048 (0.96 and 0.97) and RSA-3072 PSS (0.97), where the difference is within the runs' spread: level. Still behind: HMAC-SHA-384 and HMAC-SHA-512 of 64 bytes (1.03) and P-256's public key (1.02), not looked at this time.
+
+PSS takes 350,000 to 400,000 cycles more than PKCS #1 v1.5 with the longer keys, for the same exponentiations and as many instructions. Where the workspace lies on the stack is the likely reason; it wasn't looked into.
+
+
+How it's done, and what was tried: `Bytes/Benchmarks/RESULTS-ecc.md` and `RESULTS-rsa.md`, the sections of the same day.

@@ -1,0 +1,79 @@
+#!/bin/bash
+# shape — how busy the cores are over a program's run: a line a period with the cores in user code and in the kernel, its memory, and
+# what it has written. For programs that should use the whole machine: a run whose halves wait for each other (the cores for the file
+# system, then the file system for the cores) has the same CPU time as one that overlaps them, and only its shape shows it.
+#
+# usage: Tools/shape [--period MS] [--summary] [--keep-output] -- PROGRAM [ARGS...]
+#
+#   --period MS    milliseconds a line covers (default 100; at least 5)
+#   --summary      only the last table
+#   --keep-output  the program's output goes to stderr (default: it's discarded, but shown when the program fails)
+#
+# Output, tab-separated: a header and a line a period
+#   ms      since the start, at the line's end
+#   user    cores busy in the program's own code
+#   system  cores busy in the kernel for it
+#   MiB     its memory footprint then
+#   written MiB written to files in the period (through the page cache: not what the disk has done)
+# then an empty line and a summary, name and value:
+#   cores            of this Mac
+#   wall             seconds
+#   user, system     mean cores busy
+#   one core or less percent of the time with at most one core busy: nobody works, all wait
+#   under a quarter  percent of the time with fewer than a quarter of the cores busy, user and system together
+#   over three quarters  percent of the time with more than three quarters of them busy
+#   peak             MiB
+#
+# Read `under a quarter` beside `over three quarters`: a program with much of both does one after the other what it could do at once.
+# Only the program's own process is counted, not ones it starts. The counts come from proc_pid_rusage, so nothing attaches and nothing
+# is slowed. Exit status: the program's own when it fails; 0 otherwise.
+#
+# examples:
+#   Tools/shape -- unwrap extract -d /tmp/out Xcode.aea | column -t -s $'\t'
+#   Tools/shape --summary --period 20 -- unwrap extract -d /tmp/out sdk.zip
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+period=100 summary='' keep=''
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --period) need_value "$@"; need_number "$1" "$2"; period="$2"; shift ;;
+        --summary) summary=1 ;;
+        --keep-output) keep=1 ;;
+        -h|--help) usage ;;
+        --) shift; break ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+    shift
+done
+[[ $# -gt 0 ]] || usage 2
+(( period >= 5 )) || die "--period must be at least 5"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/shape.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+binary="$(compiled_tool shape "$TOOLS_DIR/lib/shape.c" -O2)"
+if [[ -n "$keep" ]]; then
+    "$binary" "$period" "$@" 3> "$work/lines" >&2 && rc=0 || rc=$?
+else
+    "$binary" "$period" "$@" 3> "$work/lines" > "$work/output" 2>&1 && rc=0 || rc=$?
+fi
+if [[ "$rc" != 0 ]]; then
+    [[ -n "$keep" ]] || cat "$work/output" >&2
+    note "$1 exited $rc"
+    exit "$rc"
+fi
+cores="$(sysctl -n hw.ncpu)"
+SUMMARY="$summary" CORES="$cores" perl -F'\t' -lane '
+    BEGIN { $, = "\t"; print qw(ms user system MiB written) unless $ENV{SUMMARY} }
+    print @F unless $ENV{SUMMARY};
+    my $time = $F[0] - ($last // 0); $last = $F[0];
+    $user += $F[1] * $time; $system += $F[2] * $time; $peak = $F[3] if $F[3] > ($peak // 0);
+    my $busy = $F[1] + $F[2];
+    $none += $time if $busy <= 1; $few += $time if $busy < $ENV{CORES} / 4; $most += $time if $busy > $ENV{CORES} * 3 / 4;
+    END {
+        $last ||= 1;
+        print "" unless $ENV{SUMMARY};
+        print "cores", $ENV{CORES}; print "wall", sprintf("%.2f s", $last / 1000); print "user", sprintf("%.1f", $user / $last); print "system", sprintf("%.1f", $system / $last);
+        print "one core or less", sprintf("%.0f%%", 100 * ($none // 0) / $last); print "under a quarter", sprintf("%.0f%%", 100 * ($few // 0) / $last);
+        print "over three quarters", sprintf("%.0f%%", 100 * ($most // 0) / $last); print "peak", ($peak // 0) . " MiB";
+    }' "$work/lines"

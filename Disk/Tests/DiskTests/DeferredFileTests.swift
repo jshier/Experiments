@@ -202,4 +202,21 @@ final class DeferringSource: ContentSource, @unchecked Sendable {
         #expect(tree.keys.sorted() == ["g"] && tree["g"] == Self.files[1])
         #expect(report.failures.map(\.tag) == [0] && report.failures.first?.error == .source(DecodingFailure(file: 0)), "\(report.failures)")
     }
+
+    /// A deferred file whose contents can't be made again (the second pass fails before it) is that file's failure, as its source said it;
+    /// the others are written.
+    @Test func contentsThatCantBeMadeAgain() async throws {
+        let (tree, report, _) = try await Self.run(writers: 2, deferring: [0, 1]) { planner, source throws(DiskError) in
+            _ = try await planFile(&planner, "f", index: 0, size: nil, tag: 0)
+            _ = try await planFile(&planner, "g", index: 1, size: nil, tag: 1)
+            await source.firstAttemptsReleased([0, 1])
+            #expect(planner.deferredTags() == [0, 1])
+            try await planner.requeueDeferred { tag throws(EntryError<DecodingFailure>) in
+                if tag == 0 { throw .source(DecodingFailure(file: 0)) }
+                return tag + DeferringSource.again
+            }
+        }
+        #expect(tree == ["g": Self.files[1]], "\(tree.keys)")
+        #expect(report.failures.map(\.tag) == [0] && report.failures.first?.error == .source(DecodingFailure(file: 0)), "\(report.failures)")
+    }
 }

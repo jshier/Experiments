@@ -72,7 +72,7 @@ public struct VolumeTraits: Sendable {
 
     #if canImport(Darwin)
     /// The volume's capabilities, by path (`getattrlist`: no read permission needed).
-    private var capabilities: (format: UInt32, interfaces: UInt32)? {
+    private var capabilities: Sys.VolumeCapabilities? {
         // Unsafe: the path as a C string, valid for the call.
         unsafe Sys.readVolumeCapabilities(atPath: path)
     }

@@ -1,5 +1,5 @@
 {
-  "originHash" : "6b906e385c5c3e4401ce7b2deee4de5487e1de1bd107d9ea22358edd9a200349",
+  "originHash" : "1ca3ca94ed3412d979e356506d7a5d711b0a5e3b5a85a35af1c51f21f1f834b7",
   "pins" : [
     {
       "identity" : "benchmark",
@@ -34,7 +34,7 @@
       "location" : "https://github.com/apple/swift-argument-parser",
       "state" : {
         "branch" : "combined",
-        "revision" : "f07909c1cc2afb2a286f3b2f2eff704b93d883f5"
+        "revision" : "2b80ddbf09dd0647db49b35430195a4c007f8f7f"
       }
     },
     {

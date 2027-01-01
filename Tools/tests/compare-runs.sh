@@ -24,3 +24,14 @@ check "an argument without NAME= is bad usage" "$?" 2
 check "zero rounds is bad usage" "$?" 2
 "$tool" > /dev/null 2>&1
 check "no commands is bad usage" "$?" 2
+
+# A folder made anew for every run, which is gone afterwards; never one that was there.
+"$tool" --rounds 2 --settle 0 --fresh "$work/tree" "a=ls $work/tree >> $work/seen; mkdir -p $work/tree/a/b/c/d; touch $work/tree/a/b/c/d/f; chmod 500 $work/tree/a/b/c/d; touch $work/tree/locked; chflags uchg $work/tree/locked" \
+    "b=ls $work/tree >> $work/seen; touch $work/tree/x" > /dev/null 2>&1
+check "--fresh runs" "$?" 0
+check "every run found the folder empty" "$(wc -c < "$work/seen" | tr -d ' ')" 0
+check "and it's gone at the end" "$([[ -e "$work/tree" ]] && echo there || echo gone)" gone
+mkdir "$work/mine"; touch "$work/mine/keep"
+"$tool" --fresh "$work/mine" "a=true" > /dev/null 2>&1
+check "a folder that was there is refused" "$?" 2
+check "and left alone" "$(ls "$work/mine")" keep

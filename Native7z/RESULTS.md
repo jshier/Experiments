@@ -8,6 +8,18 @@ its experimental ones, and extraction through Disk. M1 Max, macOS 27.2, Xcode 27
 cores), so walls moved 2x between identical runs. Instructions, CPU time, mallocs, and the comparisons with 7-Zip's
 output are what this record stands on; the times are to be taken again on an idle machine.
 
+## 2027-01-01: chunks of 8 MiB for large files (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load about 20, other builds beside it)
+
+A file of 32 MiB and more is written in any order, a chunk where it belongs as soon as it's decoded. Chunks were 4 MiB, and macOS leaves most of such pieces, in many places at once, for `close`, when nothing else is left to do meanwhile; whole pieces of 8 MiB go to the disk as they're written
+(`BytesCompression/RESULTS.md`, "in no order"). Five rounds in turn, the least (the most memory):
+
+| | 4 MiB | 8 MiB |
+|---|---:|---:|
+| One 2 GB file (`one-file.7z`) | 1.054 s, 642 MiB | **0.794 s**, 746 MiB |
+| `big.7z`, 4.8 GB | 0.979 s, 813 MiB | 0.916 s, 810 MiB |
+
+CPU time and instructions are the same. Archives without such a file keep 4 MiB: their files would wait for larger chunks to fill. So do those read with less than 256 MiB for decoded data.
+
 ## 2026-12-31, evening: every archive against 7-Zip, all three ways (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2 to 6)
 
 `./compare --mode extract`, `test`, and `one`, the 64 archives of `native7z-speed` against `7zz` 26.07. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. Taken before the last change to files in any order ("Later the same day", below). 7-Zip's time divided by ours:

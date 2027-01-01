@@ -1,5 +1,5 @@
 {
-  "originHash" : "9ef009a371510dc0d81881a8603d2003ad7329f92c0c9eaff9c84009f6bdcfde",
+  "originHash" : "b07fd08c32e86527b18d8814179a8b242103d947a29a09ac8ad50f43e5fde3b5",
   "pins" : [
     {
       "identity" : "benchmark",
@@ -31,10 +31,10 @@
     {
       "identity" : "swift-argument-parser",
       "kind" : "localSourceControl",
-      "location" : "https://github.com/apple/swift-argument-parser.git",
+      "location" : "https://github.com/apple/swift-argument-parser",
       "state" : {
         "branch" : "combined",
-        "revision" : "f07909c1cc2afb2a286f3b2f2eff704b93d883f5"
+        "revision" : "2b80ddbf09dd0647db49b35430195a4c007f8f7f"
       }
     },
     {

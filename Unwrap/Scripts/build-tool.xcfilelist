@@ -1,0 +1,34 @@
+# What the UnwrapTool target watches: Xcode runs Scripts/build-tool when one of these changed, folders with all that's in
+# them (USE_RECURSIVE_SCRIPT_INPUTS_IN_SCRIPT_PHASES). NativeArchives, every local package it depends on (Scripts/build-tool
+# fails if one is missing), and what builds them.
+$(SRCROOT)/Scripts/build-tool
+$(SRCROOT)/Scripts/build-tool.xcfilelist
+$(SRCROOT)/UnwrapTool/UnwrapTool.entitlements
+$(SRCROOT)/../Tools/build-cli
+$(SRCROOT)/../NativeArchives/Package.resolved
+$(SRCROOT)/../NativeArchives/Package.swift
+$(SRCROOT)/../NativeArchives/Sources
+$(SRCROOT)/../Bytes/Package.swift
+$(SRCROOT)/../Bytes/Sources
+$(SRCROOT)/../BytesCompression/Package.swift
+$(SRCROOT)/../BytesCompression/Sources
+$(SRCROOT)/../Disk/Package.swift
+$(SRCROOT)/../Disk/Sources
+$(SRCROOT)/../Native7z/Package.swift
+$(SRCROOT)/../Native7z/Sources
+$(SRCROOT)/../NativeAEA/Package.swift
+$(SRCROOT)/../NativeAEA/Sources
+$(SRCROOT)/../NativeCab/Package.swift
+$(SRCROOT)/../NativeCab/Sources
+$(SRCROOT)/../NativeLha/Package.swift
+$(SRCROOT)/../NativeLha/Sources
+$(SRCROOT)/../NativeMacEncodings/Package.swift
+$(SRCROOT)/../NativeMacEncodings/Sources
+$(SRCROOT)/../NativeRar/Package.swift
+$(SRCROOT)/../NativeRar/Sources
+$(SRCROOT)/../NativeStuffIt/Package.swift
+$(SRCROOT)/../NativeStuffIt/Sources
+$(SRCROOT)/../NativeTNEF/Package.swift
+$(SRCROOT)/../NativeTNEF/Sources
+$(SRCROOT)/../NativeZipArchive/Package.swift
+$(SRCROOT)/../NativeZipArchive/Sources

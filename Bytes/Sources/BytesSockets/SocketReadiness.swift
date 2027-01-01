@@ -113,6 +113,13 @@ public final class SocketReadiness: Sendable {
         }
     }
 
+    /// Has tasks run on the thread that waits for all sockets, between what it does for them: `Task(executorPreference: SocketReadiness.executor) { … }`, `withTaskExecutorPreference(_:operation:)`.
+    ///
+    /// For many tasks that do little but send and receive: none of them has a thread woken for it, and they never wait for each other's locks. Whatever they do holds up everybody else's sockets
+    /// for that long, so anything that computes for more than some microseconds belongs elsewhere, and so does a call that
+    /// blocks: one that waits for this very thread never ends.
+    public static var executor: any TaskExecutor { SocketPoller.shared }
+
     /// Says that something came, as a socket would. From any thread, and it does nothing at once but wake tasks: a call that's due comes from the shared thread, after whatever it's doing.
     public func tell() {
         let isCallDue = state.withLock { state in
@@ -293,8 +300,8 @@ public final class SocketReadiness: Sendable {
     }
 }
 
-/// The thread that waits for all.
-package final class SocketPoller: Sendable {
+/// The thread that waits for all, and runs the tasks that prefer it.
+package final class SocketPoller: TaskExecutor {
     package static let shared = SocketPoller()
 
     private struct State {
@@ -326,6 +333,7 @@ package final class SocketPoller: Sendable {
     private let queue = Atomic<Int32>(-1)
     /// The thread that waits, once there is one.
     private let thread = Atomic<UInt>(0)
+    private let jobs = LoopJobs()
     private let makeQueue: @Sendable () -> Int32
     private let clock: @Sendable () -> UInt64
 
@@ -335,6 +343,12 @@ package final class SocketPoller: Sendable {
     package init(makingQueue makeQueue: @escaping @Sendable () -> Int32 = { kqueue() }, clock: @escaping @Sendable () -> UInt64 = now) {
         self.makeQueue = makeQueue
         self.clock = clock
+    }
+
+    package func enqueue(_ job: consuming ExecutorJob) {
+        // (Without a thread to be had it's done all the same.)
+        guard queue.load(ordering: .acquiring) >= 0 || start() else { return globalConcurrentExecutor.enqueue(job) }
+        jobs.leave(UnownedJob(job))
     }
 
     /// How many descriptors have a time to be looked at.
@@ -421,9 +435,13 @@ package final class SocketPoller: Sendable {
 
     private func run(_ queue: Int32) {
         thread.store(Self.currentThread, ordering: .relaxed)
+        jobs.open { [self] in lookAgain() }
+        // Unsafe: a reference that isn't counted. Safe: this thread keeps the poller, for good.
+        let executor = unsafe asUnownedTaskExecutor()
         var events = unsafe Array(repeating: Self.event(0, 0, 0, 0, 0), count: 256), late: [SocketReadiness] = []
         while true {
-            let next = state.withLock { $0.due.next }
+            // (They may want to be looked at soon.)
+            let isBusy = unsafe jobs.run(on: executor), next = isBusy ? 0 : state.withLock { $0.due.next }
             let current = clock(), left = next > current ? min(next - current, 86400 * 1_000_000_000) : 0
             var time = timespec(tv_sec: Int(left / 1_000_000_000), tv_nsec: Int(left % 1_000_000_000))
             // Unsafe: `kevent` writes as many events as it's told there's room for, and reads the time. Safe: both stay for the call.

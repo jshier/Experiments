@@ -162,15 +162,18 @@ struct Storage: ParsableArguments, Sendable {
         help: ArgumentHelp(
             "How files are stored: as the archive asks, uncompressed, or APFS-compressed with a codec.",
             discussion: """
-            archived (the default): APFS-compressed as the archive asks, as aa extract and xip --expand write them. \
-            none: uncompressed, the fastest. Or every file compressed where it saves space, from the fastest to the \
-            smallest: lzbitmap, lzfse, zlib (Xcode: 7.4 s and 4.2 GB, 7.6 s and 3.9 GB, 8.5 s and 3.86 GB, against \
-            4.9 s and 10.7 GB uncompressed). Also lzvn, and zlib1 through zlib9 (zlib is zlib6; 9 is slower for no \
-            more space).
+            archived (the default): APFS-compressed as the archive asks, where that saves space. \
+            none: uncompressed, the least work. Or every file compressed where it saves space, from the least work to \
+            the smallest: lz4 (only macOS 27 and later read its files), lzbitmap, lzfse, zlib. Xcode takes 5.0, 4.3, \
+            4.0, and 3.9 GB so, for 82, 96, 120, and 136 s of all cores' time together, and 10.7 GB and 73 s \
+            uncompressed. Also lzvn, and zlib1 through zlib9 (zlib is zlib6; 9 is slower for no more space).
             """
         )
     )
     var diskCompression = DiskCompressionMode.archived
+
+    @Flag(inversion: .prefixedNo, help: "Give what's written the dates the archive has for it. Without, everything is dated now, which makes archives of many small files a little faster.")
+    var dates = true
 
     @Flag(inversion: .prefixedNo, help: "Show progress on standard error, a row per archive (default: when it's a terminal, unless -q).")
     var progress: Bool?

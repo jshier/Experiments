@@ -51,7 +51,7 @@ struct ExtractionTests {
         var options = SevenZipExtractionOptions()
         options.chunkSize = 64 << 10
         options.minimumSegment = 0
-        options.decodingMemory = chunks * options.chunkSize
+        options.decodingMemory = chunks * options.chunkSize!
         options.maxDecoders = decoders
         options.disk.writers = 2
         for name in ["lzma2-blocks", "solid-blocks", "lzma2"] {
@@ -264,7 +264,7 @@ struct ExtractionTests {
         var options = SevenZipExtractionOptions()
         options.chunkSize = 64 << 10
         options.minimumSegment = 0
-        options.decodingMemory = 4 * options.chunkSize
+        options.decodingMemory = 4 * options.chunkSize!
         options.maxDecoders = 4
         options.disk.writers = 3
         options.keptMemory = 0

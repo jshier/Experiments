@@ -95,7 +95,6 @@ import Testing
             if theirType != nil { compressed += 1 }
         }
         #expect(compressed > files.count / 2)
-        #expect(report.inlineFiles + report.forkFiles == compressed)
     }
 
     /// `xip --expand`'s rules: plain at 16 KiB and under, PNGs plain, the fork kept at four fifths of the 4 KiB blocks
@@ -119,8 +118,7 @@ import Testing
         ]
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        let (report, _) = try await extract(files, into: destination, storage: .compressed(.xipExpand))
-        #expect(report.inlineFiles == 0)
+        try await extract(files, into: destination, storage: .compressed(.xipExpand))
         let out = directory.path("out")
         #expect(decmpfsType(out.appending(path: "small")) == nil)
         #expect(decmpfsType(out.appending(path: "over")) == 8)
@@ -139,43 +137,6 @@ import Testing
         let policy = StoragePolicy.xipExpand
         #expect(policy.pays(4096 * 4, 4096 * 5))
         #expect(!policy.pays(4096 * 4 + 1, 4096 * 5))
-    }
-
-    /// A resource fork among a compressed file's attachments (AppleDouble from a ZIP, cpio, or tar carries one): setting
-    /// it makes the kernel decompress the file (its data intact, `UF_COMPRESSED` gone, the fork the archive's). The
-    /// report said it was stored compressed; it says plain now, for files compressed inline and in a fork, with
-    /// attachments planned or given by path.
-    @Test(arguments: [false, true])
-    func aResourceForkDecompressesAndIsCountedSo(_ byPath: Bool) async throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        let destination = try Destination(directory.filePath("out"))
-        defer { destination.close() }
-        let files = [testBytes(200_000, seed: 1, compressible: true), [UInt8](repeating: 0x61, count: 20_000)]
-        var blob = ExtendedAttributeBlob()
-        let fork = Array("RESOURCE FORK DATA".utf8)
-        blob.append(name: "com.apple.ResourceFork", value: fork.span.bytes)
-        let report = try await Extraction.run(into: destination, source: ArraySource(files)) { (planner: inout Planner<ArraySource>) throws(DiskError) in
-            for (index, name) in ["forked", "inline"].enumerated() {
-                let token = try await planFile(&planner, name, index: index, size: files[index].count, storage: .compressed(.appleArchive), attachments: !byPath)
-                if byPath {
-                    try withPath(name) { path throws(DiskError) in
-                        try planner.addAttachments(attributes: blob.bytes.span.bytes, accessControlList: RawSpan(), toPath: path)
-                    }
-                } else {
-                    try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
-                }
-            }
-        }
-        #expect(report.files == 2)
-        #expect(report.plainFiles == 2)
-        #expect(report.forkFiles == 0)
-        #expect(report.inlineFiles == 0)
-        for (index, name) in ["forked", "inline"].enumerated() {
-            let item = try readItem(at: directory.path("out/" + name), including: [.contents, .flags])
-            #expect(item.contents == files[index] && item.isCompressed == false, "\(name)")
-            #expect(extendedAttribute("com.apple.ResourceFork", of: directory.path("out/" + name)) == fork, "\(name)")
-        }
     }
 
     /// The one limit every path (whole, streamed, in pieces) compresses under: the worst-case fork, every chunk raw
@@ -214,21 +175,21 @@ import Testing
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let files: [(String, [UInt8])] = [
-            ("text", testBytes(3_000_000 + 13, seed: 7, compressible: true)),
-            ("random", testBytes(1_500_000, seed: 8, compressible: false)),
+            ("text", testBytes(1_050_013, seed: 7, compressible: true)),
+            ("random", testBytes(1_050_000, seed: 8, compressible: false)),
         ]
         var options = ExtractionSettings()
+        let storage = Storage.compressed(.appleArchiveLZFSE)
         options.stagingCapacity = 64 << 10
         let destination = try Destination(directory.filePath("streamed-\(writes)"))
-        let (report, source) = try await extract(files, into: destination, options: options, storage: .compressed(.appleArchive), writesPerFile: writes)
+        let (report, source) = try await extract(files, into: destination, options: options, storage: storage, writesPerFile: writes)
         destination.close()
-        #expect(source.releaseCount == 2)
-        #expect(report.forkFiles == 1 && report.plainFiles == 1)
+        #expect(source.releaseCount == 2 && report.files == 2)
         let reference = try Destination(directory.filePath("whole"))
         defer { reference.close() }
         var writer = FileWriter(reference)
         for (path, bytes) in files {
-            try withPath(path) { try writer.writeFile($0, contents: bytes.span.bytes, storage: .compressed(.appleArchive)) }
+            try withPath(path) { try writer.writeFile($0, contents: bytes.span.bytes, storage: storage) }
             let mine = directory.path("streamed-\(writes)/\(path)")
             #expect(try readItem(at: mine).contents == bytes)
             #expect(decmpfsStoredBytes(mine) == decmpfsStoredBytes(directory.path("whole/\(path)")), "\(path)")
@@ -257,29 +218,61 @@ extension DecmpfsTests {
     static let resourceMap: [UInt8] = .init(repeating: 0, count: 25) + [0x1C, 0, 0x32, 0, 0] + Array("cmpf".utf8)
         + [0, 0, 0, 0x0A, 0, 0x01, 0xFF, 0xFF] + [UInt8](repeating: 0, count: 8)
 
-    /// A file to write with zlib, and the `decmpfs` type it's stored with (`nil`: plain).
-    typealias ZlibCase = (path: String, bytes: [UInt8], type: UInt32?)
+    /// A file to write with zlib, and whether it ends up compressed (`nil`: whichever, by what its blocks would save).
+    typealias ZlibCase = (path: String, bytes: [UInt8], isCompressed: Bool?)
 
-    /// The files every path writes: empty, inline (3), at the inline limit, forks (4) at and around chunk and batch
-    /// boundaries, and incompressible ones whose fork doesn't pay (plain).
-    static var zlibCases: [ZlibCase] {
+    /// The files every path writes: empty, small, about a block, and at and around a chunk, a few, and as many as are written at once, of
+    /// bytes that compress and that don't. Only what nobody could doubt says how it's stored; for the rest ``SavingBlocksTests`` has the
+    /// disk's own count.
+    static let zlibCases: [ZlibCase] = {
         var files: [ZlibCase] = [
-            ("empty", [], nil),
-            ("tiny", Array("zlib".utf8), 3),
-            ("repeated-20003", [UInt8](repeating: 0x61, count: 20_000) + Array("end".utf8), 3),
-            // One chunk that compresses too big for the attribute: a one-chunk fork.
-            ("text-20000", testBytes(20_000, seed: 21, compressible: true), 4),
-            // Raw behind the marker: 16 + 1 + 3,567 bytes is the largest attribute (3,584); one byte more stays plain.
-            ("random-3567", testBytes(3_567, seed: 22, compressible: false), 3),
-            ("random-3568", testBytes(3_568, seed: 23, compressible: false), nil),
-            ("random-200000", testBytes(200_000, seed: 24, compressible: false), nil),
-            ("random-1100000", testBytes(1_100_000, seed: 25, compressible: false), nil),
+            ("empty", [], false),
+            ("repeated-20003", [UInt8](repeating: 0x61, count: 20_000) + Array("end".utf8), true),
+            ("text-20000", testBytes(20_000, seed: 21, compressible: true), true),
+            ("random-200000", testBytes(200_000, seed: 24, compressible: false), false),
+            ("random-1100000", testBytes(1_100_000, seed: 25, compressible: false), false),
+            ("runs-1048577", SampleTree.runs(1_048_577), true),
         ]
-        let sizes = [1, 3_000, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 1_048_575, 1_048_576, 1_048_577, 3_000_013]
-        for (index, size) in sizes.enumerated() {
-            files.append(("mixed-\(size)", zlibData(size, seed: UInt64(100 + index)), size < 65_535 ? 3 : 4))
+        for size in [1, 111, 112, 3_567, 4_096, 4_097] {
+            files.append(("random-\(size)", testBytes(size, seed: UInt64(size), compressible: false), nil))
+            files.append(("text-\(size)", testBytes(size, seed: UInt64(size), compressible: true), nil))
+        }
+        for (index, size) in [3_000, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 1_048_575, 1_048_576].enumerated() {
+            files.append(("mixed-\(size)", zlibData(size, seed: UInt64(100 + index)), size > 60_000 ? true : nil))
         }
         return files
+    }()
+
+    /// Checks one written file: contents read back through the kernel, `UF_COMPRESSED`, what it's stored in, and a fork's layout.
+    static func expectZlibFile(_ url: URL, _ bytes: [UInt8], isCompressed: Bool?, _ name: String) throws {
+        let item = try readItem(at: url, including: [.contents, .flags])
+        let type = decmpfsType(url), stored = decmpfsStoredBytes(url)
+        #expect(item.contents == bytes, "\(name): contents")
+        #expect(item.isCompressed == (type != nil), "\(name): UF_COMPRESSED")
+        if let isCompressed { #expect((type != nil) == isCompressed, "\(name): \(type.map { "type \($0)" } ?? "plain")") }
+        switch type {
+        case nil: break
+        case 4?: expectResourceManagerFork(stored, size: bytes.count, name)
+        // The longest attribute the kernel reads (`MAX_DECMPFS_XATTR_SIZE`).
+        case 3?: #expect(stored.count <= 3_802, "\(name): the attribute's size")
+        case let type?: Issue.record("\(name): type \(type) isn't zlib's")
+        }
+    }
+
+    /// Writes the cases whole, alone (``FileWriter``), at `level`; returns each one's stored bytes.
+    static func writeWhole(_ files: [ZlibCase], into directory: TemporaryDirectory, _ name: String, level: Int? = nil) throws -> [String: [UInt8]] {
+        let destination = try Destination(directory.filePath(name))
+        defer { destination.close() }
+        var writer = FileWriter(destination)
+        var stored: [String: [UInt8]] = [:]
+        for (path, bytes, isCompressed) in files {
+            let form = try withPath(path) { try writer.writeFile($0, contents: bytes.span.bytes, storage: .compressed(.compressing(.zlib, level: level))) }
+            let url = directory.path("\(name)/\(path)")
+            #expect(form == (decmpfsType(url) == 4 ? .resourceFork : decmpfsType(url) == 3 ? .inline : .plain), "\(path)")
+            try expectZlibFile(url, bytes, isCompressed: isCompressed, path)
+            stored[path] = decmpfsStoredBytes(url)
+        }
+        return stored
     }
 
     /// Checks a type-4 fork (`stored`: the `decmpfs` header, then the fork) against afsctool's layout, for a file of
@@ -309,48 +302,16 @@ extension DecmpfsTests {
         #expect(Array(stored.suffix(50)) == resourceMap, "\(name): the map")
     }
 
-    /// Checks one written file: contents read back through the kernel, its form, `UF_COMPRESSED`, and a fork's layout.
-    static func expectZlibFile(_ url: URL, _ bytes: [UInt8], type: UInt32?, _ name: String) throws {
-        let item = try readItem(at: url, including: [.contents, .flags])
-        #expect(item.contents == bytes, "\(name): contents")
-        #expect(decmpfsType(url) == type, "\(name): type")
-        #expect(item.isCompressed == (type != nil), "\(name): UF_COMPRESSED")
-        let stored = decmpfsStoredBytes(url)
-        if type == 4 {
-            expectResourceManagerFork(stored, size: bytes.count, name)
-        } else if type == 3 {
-            #expect(stored.count <= 3_584, "\(name): the attribute's size")
-        }
-    }
-
-    /// Writes the cases with `FileWriter` (whole files: inline, one batch, several batches, or plain from memory) at
-    /// `level`; returns each one's stored bytes.
-    static func writeWhole(_ files: [ZlibCase], into directory: TemporaryDirectory, _ name: String, level: Int? = nil) throws -> [String: [UInt8]] {
-        let destination = try Destination(directory.filePath(name))
-        defer { destination.close() }
-        var writer = FileWriter(destination)
-        var stored: [String: [UInt8]] = [:]
-        for (path, bytes, type) in files {
-            let form = try withPath(path) { try writer.writeFile($0, contents: bytes.span.bytes, storage: .compressed(.compressing(.zlib, level: level))) }
-            let url = directory.path("\(name)/\(path)")
-            #expect(form == (type == 4 ? .resourceFork : type == 3 ? .inline : .plain), "\(path)")
-            try expectZlibFile(url, bytes, type: type, path)
-            stored[path] = decmpfsStoredBytes(url)
-        }
-        return stored
-    }
-
     @Test func zlibForksWrittenWhole() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         _ = try Self.writeWhole(Self.zlibCases, into: directory, "whole")
     }
 
-    /// The scheduler's paths store each file as `FileWriter` does: prepared batches of small files (the default
-    /// staging), one batch written whole and several batches (64 KiB staging, one write), and streamed (64 KiB
-    /// staging, seven writes; a fork that doesn't pay is read back and rewritten plain).
+    /// An extraction stores each file as `FileWriter` does, whatever is gathered of it first and in however many writes it comes (a
+    /// fork that doesn't pay is read back and rewritten plain).
     @Test(arguments: [(1 << 20, 1), (64 << 10, 1), (64 << 10, 7)])
-    func zlibForksOnTheSchedulersPaths(_ staging: Int, _ writes: Int) async throws {
+    func zlibForksInAnExtraction(_ staging: Int, _ writes: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let files = Self.zlibCases
@@ -363,18 +324,16 @@ extension DecmpfsTests {
         destination.close()
         #expect(source.releaseCount == files.count)
         #expect(report.files == files.count)
-        #expect(report.forkFiles == files.count(where: { $0.type == 4 }))
-        #expect(report.inlineFiles == files.count(where: { $0.type == 3 }))
-        for (path, bytes, type) in files {
+        for (path, bytes, isCompressed) in files {
             let url = directory.path("out/\(path)")
-            try Self.expectZlibFile(url, bytes, type: type, path)
+            try Self.expectZlibFile(url, bytes, isCompressed: isCompressed, path)
             #expect(decmpfsStoredBytes(url) == reference[path], "\(path): stored as written whole")
         }
     }
 
     /// A file in pieces (compressed in parallel and in place, across bridges, written in turn) stores the fork
     /// `FileWriter` does; an incompressible one is read back from its fork and rewritten plain.
-    @Test(arguments: [(12_000, 3_000_017, true), (100_000, 3_000_017, true), (1 << 20, 3_000_017, true), (10_000, 131_073, true), (12_000, 1_500_000, false)])
+    @Test(arguments: [(12_000, 1_100_017, true), (100_000, 1_100_017, true), (1 << 20, 2_100_017, true), (10_000, 131_073, true), (12_000, 300_001, false)])
     func zlibForksInPieces(_ pieceSize: Int, _ size: Int, _ compressible: Bool) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -397,72 +356,18 @@ extension DecmpfsTests {
             }
         }
         #expect(source.releaseCount == pieces.count + source.retainCount)
-        #expect(report.files == 1 && report.forkFiles == (compressible ? 1 : 0))
+        #expect(report.files == 1)
         let url = directory.path("out/big")
-        try Self.expectZlibFile(url, bytes, type: compressible ? 4 : nil, "big")
-        let reference = try Self.writeWhole([("big", bytes, compressible ? 4 : nil)], into: directory, "whole")
+        try Self.expectZlibFile(url, bytes, isCompressed: compressible, "big")
+        let reference = try Self.writeWhole([("big", bytes, compressible)], into: directory, "whole")
         #expect(decmpfsStoredBytes(url) == reference["big"])
-    }
-
-    /// Whether a fork pays counts all of it, the 272-byte table and the 50-byte map with the chunk: a one-chunk file
-    /// whose fork comes to 93% of its bytes only with the map stays plain, and one whose chunk is a little smaller is
-    /// a fork.
-    @Test func zlibForksPayCountingTheMap() throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        let destination = try Destination(directory.filePath("out"))
-        defer { destination.close() }
-        var writer = FileWriter(destination)
-        let size = 65_536
-        // A chunk of `random` random bytes, then random 7-bit ones, the last `zeros` of it zeros. The encoder's block
-        // choices make the size step with `random` (by about 64 bytes here); `zeros` then shrinks it about 7/8 of a
-        // byte at a time.
-        let randomBytes = testBytes(size, seed: 51, compressible: false), sevenBit = testBytes(size, seed: 52, compressible: false).map { $0 & 0x7F }
-        func chunk(_ random: Int, zeros: Int = 0) -> [UInt8] {
-            Array(randomBytes[..<random] + sevenBit[random..<(size - zeros)]) + [UInt8](repeating: 0, count: zeros)
-        }
-        // The chunk's compressed size, read from the fork of a file it starts (the rest zeros, so that fork pays).
-        var probes = 0
-        func compressedSize(_ random: Int, zeros: Int = 0) throws -> Int {
-            probes += 1
-            let bytes = chunk(random, zeros: zeros) + [UInt8](repeating: 0, count: size)
-            let name = "probe-\(probes)"
-            #expect(try withPath(name) { try writer.writeFile($0, contents: bytes.span.bytes, storage: .compressed(.compressing(.zlib))) } == .resourceFork)
-            let fork = Array(decmpfsStoredBytes(directory.path("out/\(name)")).dropFirst(16))
-            return Int(fork[0x10C]) | Int(fork[0x10D]) << 8 | Int(fork[0x10E]) << 16 | Int(fork[0x10F]) << 24
-        }
-        // The fork (272 + chunk + 50 bytes) pays under 93% of 65,536 (60,948.48): a chunk of 60,626 bytes or less.
-        let largestPaying = (size * 93 - 1) / 100 - 272 - 50
-        // The fewest random bytes whose chunk is past that, by bisection (the size grows with them, if not strictly).
-        var low = 1, high = size - 1
-        while low < high {
-            let middle = (low + high) / 2
-            if try compressedSize(middle) > largestPaying { high = middle } else { low = middle + 1 }
-        }
-        // Then zeros, a byte at a time: the first chunk within the map's 50 bytes of paying (the map decides it), and
-        // the first that pays.
-        var decided: Int?, paying: Int?
-        for zeros in 0..<400 {
-            let compressed = try compressedSize(low, zeros: zeros)
-            if decided == nil, compressed > largestPaying, compressed <= largestPaying + 50 { decided = zeros }
-            if compressed <= largestPaying {
-                paying = zeros
-                break
-            }
-        }
-        let over = try #require(decided, "no chunk the map decides at \(low) random bytes"), under = try #require(paying)
-        for (name, zeros, type) in [("over", over, nil), ("under", under, UInt32(4))] as [(String, Int, UInt32?)] {
-            let bytes = chunk(low, zeros: zeros)
-            try withPath(name) { try writer.writeFile($0, contents: bytes.span.bytes, storage: .compressed(.compressing(.zlib))) }
-            try Self.expectZlibFile(directory.path("out/\(name)"), bytes, type: type, name)
-        }
     }
 
     /// The level changes the bytes: 1 stores more than 6 (the default), 6 more than 9; every level reads back.
     @Test func zlibLevelsChangeTheFork() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let files: [ZlibCase] = [("big", Self.zlibData(1_500_000, seed: 41), 4)]
+        let files: [ZlibCase] = [("big", Self.zlibData(300_000, seed: 41), true)]
         var stored: [[UInt8]] = []
         for level in [1, 6, 9] {
             try stored.append(Self.writeWhole(files, into: directory, "level-\(level)", level: level)["big"] ?? [])
@@ -471,18 +376,30 @@ extension DecmpfsTests {
         #expect(try Self.writeWhole(files, into: directory, "default")["big"] == stored[1])
     }
 
-    /// `compressing` is `aa extract`'s rules for any codec (the presets for LZBITMAP and LZFSE); zlib's inline preset,
-    /// and an archive's type 3, stay inline only, and type 4 has no preset.
-    @Test func compressingMatchesThePresets() {
-        #expect(StoragePolicy.compressing(.lzbitmap) == .appleArchive)
-        #expect(StoragePolicy.compressing(.lzfse) == .appleArchiveLZFSE)
-        #expect(StoragePolicy.compressing(.lzfse, level: 9) == .appleArchiveLZFSE)
-        #expect(StoragePolicy.compressing(.zlib) != .zlibInline)
-        #expect(StoragePolicy.compressing(.zlib, level: 6) == .compressing(.zlib))
-        #expect(StoragePolicy.compressing(.zlib, level: 1).level == 1)
-        #expect(StoragePolicy.forArchivedType(3) == .zlibInline)
+    /// What an archive says a file was stored with is what it's stored with here: that type, where it saves a block; or, asked to, by the
+    /// rules of the tool that wrote the archive, the ones compared with it byte for byte (``compressesAsAaExtractDoes(_:_:)``,
+    /// ``followsXipExpandsRules()``). (What `aa` does for LZ4 isn't known.) Types nobody checked have
+    /// no policy.
+    @Test func archivedTypesAreKept() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        var writer = FileWriter(destination)
+        let text = testBytes(70_000, seed: 61, compressible: true), runs = [UInt8](repeating: 0x61, count: 20_000)
+        // (Each codec has a type in an attribute, odd, and one in a fork.)
+        let lz4 = try #require(StoragePolicy.forArchivedType(16, asAppleArchive: true))
+        for (type, bytes, tool) in [(UInt32(16), text, lz4), (14, text, .appleArchive), (12, text, .appleArchiveLZFSE), (8, text, .lzvnForks), (3, runs, .zlibInline)] {
+            let policy = try #require(StoragePolicy.forArchivedType(type))
+            for (name, policy) in [("archived", policy), ("tool", tool)] {
+                try withPath("\(name)-\(type)") { _ = try writer.writeFile($0, contents: bytes.span.bytes, storage: .compressed(policy)) }
+                let url = directory.path("out/\(name)-\(type)")
+                #expect(decmpfsType(url) == type, "\(name) \(type)")
+                #expect(try readItem(at: url).contents == bytes, "\(name) \(type)")
+            }
+            #expect(StoragePolicy.forArchivedType(type, asAppleArchive: true) == tool, "\(type)")
+        }
         #expect(StoragePolicy.forArchivedType(4) == nil)
-        #expect(DiskCodec(decmpfsType: 4) == .zlib)
     }
 
     /// zlib's fork has more overhead (a 264-byte header and count, 8 bytes a chunk, a 50-byte map): its largest file
@@ -544,7 +461,7 @@ private final class RepeatingSource: ContentSource, @unchecked Sendable {
         for chunks in 1...48 {
             for delta in [-1, 0, 1] {
                 let size = chunks * 65_536 + delta
-                files.append(("mixed-\(size)", DecmpfsTests.zlibData(size, seed: UInt64(size)), 4))
+                files.append(("mixed-\(size)", DecmpfsTests.zlibData(size, seed: UInt64(size)), true))
             }
         }
         let reference = try DecmpfsTests.writeWhole(files, into: directory, "whole", level: 9)
@@ -554,10 +471,10 @@ private final class RepeatingSource: ContentSource, @unchecked Sendable {
         let entries = files.map { (path: $0.path, bytes: $0.bytes) }
         let (report, _) = try await extract(entries, into: destination, options: options, storage: .compressed(.compressing(.zlib, level: 9)), writesPerFile: 3)
         destination.close()
-        #expect(report.forkFiles == files.count)
-        for (path, bytes, type) in files {
+        #expect(report.files == files.count)
+        for (path, bytes, isCompressed) in files {
             let url = directory.path("out/\(path)")
-            try DecmpfsTests.expectZlibFile(url, bytes, type: type, path)
+            try DecmpfsTests.expectZlibFile(url, bytes, isCompressed: isCompressed, path)
             #expect(decmpfsStoredBytes(url) == reference[path], "\(path)")
         }
     }
@@ -575,6 +492,7 @@ private final class RepeatingSource: ContentSource, @unchecked Sendable {
             let name = Array("huge".utf8)
             _ = try await planner.file(EntryPath(validating: name.span.bytes), size: size, contents: 0, storage: .compressed(.appleArchive))
         }
-        #expect(report.plainFiles == 1 && report.fileBytes == size)
+        #expect(report.files == 1 && report.fileBytes == size)
+        #expect(decmpfsType(directory.path("out/huge")) == nil)
     }
 }

@@ -258,7 +258,7 @@ public struct LZMA2Decoder: ~Copyable {
                     guard unsafe bytes[0] == 0 else { throw .invalidValue }
                     let code = unsafe UInt32(bytes[1]) &<< 24 | UInt32(bytes[2]) &<< 16 | UInt32(bytes[3]) &<< 8 | UInt32(bytes[4])
                     let end = unsafe bytes + inputBuffer.count
-                    var decoder = unsafe LZMARangeDecoder(range: 0xFFFF_FFFF, code: code, input: bytes + 5, end: end, probabilities: workspace.base, careful: true)
+                    var decoder = unsafe LZMARangeDecoder(range: 0xFFFF_FFFF, code: code, input: bytes + 5, end: end, probabilities: workspace.base)
                     _ = try unsafe LZMALoop.careful(
                         &registers, &decoder, dictionary: outputBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self),
                         limit: min(header.unpacked, count &+ Self.startSlack), stop: min(header.unpacked, count), inputLimit: end, model: model, allowsEndMarker: false,
@@ -420,7 +420,7 @@ public struct LZMA2Decoder: ~Copyable {
         guard unsafe input[0] == 0 else { throw .invalidValue }
         let code = unsafe UInt32(input[1]) &<< 24 | UInt32(input[2]) &<< 16 | UInt32(input[3]) &<< 8 | UInt32(input[4])
         var decoder = unsafe LZMARangeDecoder(
-            range: 0xFFFF_FFFF, code: code, input: input + 5, end: input + count, probabilities: workspace.base, careful: true
+            range: 0xFFFF_FFFF, code: code, input: input + 5, end: input + count, probabilities: workspace.base
         )
         // Without an exact size, the output's room or a marker-ended stream's size ends it, whichever is first: past the
         // room, the output is too small; past the size, the stream is larger than its container states.

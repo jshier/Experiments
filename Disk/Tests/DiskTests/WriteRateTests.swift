@@ -11,29 +11,32 @@ import Testing
     private static let window = 1 << 30
     private static let half = window / 2
 
-    /// Every performance core counts, whatever its level (an M5 Max's 6 "Super" and 12 "Performance").
-    @Test func widthsForDescribedMachines() {
-        let m1 = SystemResources(coreLevels: [.init(.performance, count: 4, clusterCores: 4), .init(.efficiency, count: 4, clusterCores: 4)], memory: 8 << 30)
-        let m5Max = SystemResources(
-            coreLevels: [.init(.performance, count: 6, clusterCores: 6), .init(.performance, count: 12, clusterCores: 6, speed: 0.7)], memory: 64 << 30
-        )
-        let m3Ultra = SystemResources(
-            coreLevels: [.init(.performance, count: 24, clusterCores: 6), .init(.efficiency, count: 8, clusterCores: 4)], memory: 256 << 30
-        )
-        let m1Max = SystemResources(coreLevels: [.init(.performance, count: 8, clusterCores: 4), .init(.efficiency, count: 2, clusterCores: 2)], memory: 64 << 30)
-        // Six performance cores in one cluster (an M3 Pro), and a virtual machine that calls each core a
-        // cluster of its own.
-        let six = SystemResources(coreLevels: [.init(.performance, count: 6, clusterCores: 6), .init(.efficiency, count: 6, clusterCores: 6)], memory: 18 << 30)
-        let virtual = SystemResources(coreLevels: [.init(.performance, count: 8, clusterCores: 1)], memory: 8 << 30)
-        // Clusters the system doesn't tell (Linux): half of the cores, and the passes as wide as the lanes.
-        let eight = SystemResources(coreLevels: [.init(.performance, count: 8)], memory: 16 << 30)
-        // One core of no known cluster still gets a writer.
-        let one = SystemResources(coreLevels: [.init(.performance, count: 1)], memory: 1 << 30)
-        for (system, writers, lanes, passes) in [
-            (m1, 4, 2, 4), (m1Max, 8, 4, 4), (six, 6, 3, 6), (m5Max, 18, 5, 6), (m3Ultra, 24, 5, 6), (virtual, 8, 2, 2), (eight, 8, 4, 4), (one, 1, 2, 2),
-        ] {
-            let settings = ExtractionSettings(resources: system)
-            #expect(settings.writers == writers && settings.fileSystemWidth == lanes && settings.passWidth == passes, "\(system.coreLevels)")
+    /// What a described machine is given to work with: a writer for each core that's for work, of whatever level (an M5 Max's 6 "Super" and
+    /// 12 "Performance"), and no more; lanes and passes enough to go on beside each other, and no more than there are cores, or than a cluster has;
+    /// memory for what waits that leaves nearly all of the machine's. Which numbers are fastest is measured (`DiskDefaults`, RESULTS.md),
+    /// and nobody's business here.
+    @Test func settingsForDescribedMachines() {
+        let machines = [
+            // Of one core; an M1; an M1 Max; six cores in one cluster (an M3 Pro); a virtual machine that calls each core a cluster; clusters
+            // the system doesn't tell (Linux); an M5 Max; an M3 Ultra; and one nobody has made.
+            SystemResources(coreLevels: [.init(.performance, count: 1)], memory: 1 << 30),
+            SystemResources(coreLevels: [.init(.performance, count: 4, clusterCores: 4), .init(.efficiency, count: 4, clusterCores: 4)], memory: 8 << 30),
+            SystemResources(coreLevels: [.init(.performance, count: 8, clusterCores: 4), .init(.efficiency, count: 2, clusterCores: 2)], memory: 64 << 30),
+            SystemResources(coreLevels: [.init(.performance, count: 6, clusterCores: 6), .init(.efficiency, count: 6, clusterCores: 6)], memory: 18 << 30),
+            SystemResources(coreLevels: [.init(.performance, count: 8, clusterCores: 1)], memory: 8 << 30),
+            SystemResources(coreLevels: [.init(.performance, count: 8)], memory: 16 << 30),
+            SystemResources(coreLevels: [.init(.performance, count: 6, clusterCores: 6), .init(.performance, count: 12, clusterCores: 6, speed: 0.7)], memory: 64 << 30),
+            SystemResources(coreLevels: [.init(.performance, count: 24, clusterCores: 6), .init(.efficiency, count: 8, clusterCores: 4)], memory: 256 << 30),
+            SystemResources(coreLevels: [.init(.performance, count: 512, clusterCores: 16)], memory: 4 << 40),
+        ]
+        for machine in machines {
+            let settings = ExtractionSettings(resources: machine), cores = machine.coreLevels.filter { $0.kind == .performance }.reduce(0) { $0 + $1.count }
+            #expect(settings.writers == cores, "\(machine.coreLevels)")
+            for width in [settings.fileSystemWidth, settings.passWidth] {
+                #expect(width >= 2 && width <= max(2, cores), "\(width): \(machine.coreLevels)")
+                if let cluster = machine.coreLevels[0].clusterCores { #expect(width <= max(2, cluster), "\(width): \(machine.coreLevels)") }
+            }
+            #expect(settings.waitingBytes > 0 && settings.waitingBytes <= machine.memory / 16, "\(settings.waitingBytes) of \(machine.memory)")
         }
     }
 

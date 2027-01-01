@@ -289,7 +289,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
     /// `Compressor` writes what each format's own encoder writes, and starts every whole stream anew.
     @Test(arguments: [
         CompressionFormat.deflate(.raw, level: 1), .deflate(.zlib, level: 6), .deflate(.gzip, level: 9), .brotli(quality: 5),
-        .zstd(level: 3), .lzfse, .lzvn, .lzbitmap,
+        .zstd(level: 3), .lzfse, .lzvn, .lzbitmap, .lz4(framed: true), .lz4(framed: false), .lz4Frame,
     ])
     func compressorMatchesEachEncoder(_ format: CompressionFormat) throws {
         let input = Array(Self.text.prefix(60_000))
@@ -314,6 +314,12 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
             case .lzbitmap:
                 var encoder = LZBitmapEncoder()
                 try encoder.compressAll(input.span.bytes, into: &span)
+            case let .lz4(framed):
+                var encoder = LZ4Encoder()
+                try encoder.compressAll(input.span.bytes, into: &span, framing: framed ? .apple : .raw)
+            case .lz4Frame:
+                var encoder = LZ4Encoder()
+                try encoder.compressAll(input.span.bytes, into: &span, framing: .frame)
             }
             return span.byteCount
         }
@@ -880,7 +886,7 @@ extension DecompressionFormat {
         case let .deflate(container, _): self = .deflate(container)
         case .brotli: self = .brotli
         case .zstd: self = .zstd()
-        case .lzfse, .lzvn, .lzbitmap: return nil
+        case .lzfse, .lzvn, .lzbitmap, .lz4, .lz4Frame: return nil
         }
     }
 }

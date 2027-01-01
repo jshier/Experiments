@@ -35,6 +35,21 @@ public struct Shared<Value: Sendable>: Sendable {
     }
 }
 
+/// The same for what's nearly always `nil`, and has no object then.
+@propertyWrapper
+public struct SharedOptional<Value: Sendable>: Sendable {
+    @usableFromInline var storage: Shared<Value>.Storage?
+
+    @inlinable public init(wrappedValue: Value?) { storage = wrappedValue.map { Shared<Value>.Storage($0) } }
+
+    /// (Given as a copy, and set as a whole: who has one reads it a few times a request.)
+    public var wrappedValue: Value? {
+        // Safe: reading borrows this structure, whose storage is never changed.
+        @inlinable get { unsafe storage?.value }
+        @inlinable set { self = Self(wrappedValue: newValue) }
+    }
+}
+
 extension Shared: Equatable where Value: Equatable {
     /// (One object is equal to itself: nearly always all there is to compare.)
     @inlinable

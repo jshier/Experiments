@@ -74,6 +74,8 @@ public final class ParallelClient {
     package var unsharedRouteCount: Int { unsharedRoutes.count }
     /// Whether the supply said there may be a transfer later (``ParallelNext/wait``).
     private var isWaitingForSupply = false
+    /// Whether the last turn didn't look at the sockets.
+    private var hasPassedOver = false
     /// Connections with something to send at the turn's end.
     private var senders: [ParallelConnection] = []
     /// Transfers that were given something from the receive buffer.
@@ -222,6 +224,15 @@ public final class ParallelClient {
 
     /// Waits for something to happen, and sees to it.
     private func turn() {
+        // (Before all that depends on what's under way: tasks on this thread leave their next requests here. Those need no look at the sockets before they're made; but every other time
+        // there's one, whatever they leave.)
+        // (From here to the wait nothing may resume a task, or let go of what's a task's: what that leaves is looked for here, and wakes nobody.)
+        var isWoken = limits.bodyWindow > 0 && supply.willWait()
+        if isWoken, !hasPassedOver {
+            hasPassedOver = true
+            return askSupply()
+        }
+        hasPassedOver = false
         turnNumber &+= 1
         if !undecidedConnections.isEmpty {
             for connection in undecidedConnections { gatherResponses(on: connection) }
@@ -253,12 +264,8 @@ public final class ParallelClient {
                 if case let .awaitingContinue(time) = transfer.sending { deadline = deadline.earlier(Deadline(time: time)) }
             }
         }
-        if limits.bodyWindow > 0 {
-            supply.willWait()
-            if !released.isEmpty { deadline = Deadline(time: 0) }
-        }
+        if isWoken || limits.bodyWindow > 0 && !released.isEmpty { deadline = Deadline(time: 0) }
         let count = queue.wait(until: deadline)
-        var isWoken = false
         for index in 0..<count {
             switch queue.event(at: index) {
             case .woken: isWoken = true
@@ -287,11 +294,7 @@ public final class ParallelClient {
         // New connections last: one of theirs may have the descriptor of one closed above, which events may still have named.
         if isWoken {
             for job in maker.takeMade() { finish(job) }
-            supply.didWake()
-            if isWaitingForSupply {
-                isWaitingForSupply = false
-                prepareNext()
-            }
+            askSupply()
             guard !isStopped else { return }
             if let wakes { didWake(wakes.take()) }
         }
@@ -299,6 +302,15 @@ public final class ParallelClient {
         if hasPacing { checkSpeeds() }
         if slownessTime != .max { checkSlowness() }
         if let silence = limits.silence, silenceTime != .max { lookAtSilence(silence) }
+    }
+
+    /// The supply may have something new, and did have nothing if it was asked for the next.
+    private func askSupply() {
+        supply.didWake()
+        if isWaitingForSupply {
+            isWaitingForSupply = false
+            prepareNext()
+        }
     }
 
     /// Something came from a connection's server.
@@ -335,7 +347,7 @@ public final class ParallelClient {
     func isHeldBack(_ transfer: ParallelTransfer?) -> Bool { limits.bodyWindow > 0 && transfer?.isHeldBack == true }
 
     /// Whether nothing on a connection ends unless somebody reads.
-    @inline(never) func isAllHeldBack(_ connection: ParallelConnection) -> Bool { limits.bodyWindow > 0 && !connection.isIdle && connection.transfers.allSatisfy(\.isHeldBack) }
+    @inline(never) func isAllHeldBack(_ connection: ParallelConnection) -> Bool { limits.bodyWindow > 0 && !connection.isIdle && !connection.hasOneNotHeldBack }
 
     /// Notes that a connection's transfer is held back now: its host may have another, over HTTP/1.1, and over HTTP/3, with all of them held back, those that waited for a stream.
     @inline(never) func didHoldBack(on connection: ParallelConnection) {

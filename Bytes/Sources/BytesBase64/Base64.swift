@@ -11,15 +11,12 @@ public import Bytes
 /// try Base64.encode(&reader, into: &writer)
 /// ```
 ///
-/// Input is read as typed spans of fixed-size blocks (`AlignedBytesReader.read(viewing:count:)`) and output written the same
-/// way (`AlignedBytesWriter.write(_:count:filling:)`), so each kernel is a loop from one span to another, with its
-/// bounds checks folded out of the loop. Two kernels:
-/// - **ARM64** (`ByteLanes.isLookupVectorized`): 48-byte blocks, 29–32 instructions each, with Bytes' NEON
-///   helpers. `deinterleave` splits a block into its groups' first, second, and third bytes (3 `tbl`), as
-///   `ld3` would. Shifts and masks make the four 6-bit values per group. `lookup(in:)` maps them to the
-///   alphabet (4 `tbl`). `interleave` puts the characters in order, as `st4` would (`zip`s). The last 0 to
-///   47 bytes are one more block, zero-padded. About 21 GB/s on an M3 Ultra, 93% of a hand-written C kernel
-///   that uses `ld3` and `st4`.
+/// Two kernels:
+/// - **ARM64** (`ByteLanes.isLookupVectorized`): 48-byte blocks, 33 instructions each, with Bytes' NEON
+///   helpers, then 12 bytes at a time, the last 12 perhaps some that are encoded already. Lookups pair each
+///   group's bytes as numbers of 16 bits, shifts and masks make the four 6-bit values of a group, one more
+///   lookup maps them to the alphabet, and a last one puts them in order. About 23 GB/s on an M3 Ultra, a little
+///   more than a C kernel that uses `ld3` and `st4`.
 /// - **Elsewhere**: 3-byte groups to 4-character groups, mapped with arithmetic, which LLVM vectorizes
 ///   (on ARM64, to `ld3`, compares, and `st4`; 9 GB/s there). It's arithmetic, not a table: a table lookup
 ///   would be a gather, which stops the vectorizer.
@@ -54,16 +51,14 @@ public enum Base64 {
         /// The 64 characters as four vectors, for `ByteLanes.lookup(in:)`.
         @inlinable
         var table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>) {
-            // The last vector is a `Byte16` constant with its last two bytes set: integer operations, then one
-            // move to a vector (`Byte16.vector`). (As `SIMD16(119, …, character62, character63)` it compiled
-            // to 16 lane inserts with Swift 6.4.2, as did an array literal changed lane by lane.)
-            var last: Byte16 = 0x77_78_79_7A_30_31_32_33_34_35_36_37_38_39_00_00 // "w"–"z", "0"–"9"
-            last[14] = character62
-            last[15] = character63
+            // The last two characters come in one move to a vector register. (As `SIMD16(119, …, character62, character63)` this compiled to 16 lane inserts with Swift 6.4.2.)
+            let last: Byte16 = 0x77_78_79_7A_30_31_32_33_34_35_36_37_38_39_00_00 // "w"–"z", "0"–"9"
+            let lastLane: Byte16 = 0x00_00_00_00_00_00_00_00_00_00_00_00_00_00_FF_FF
+            let pair = SIMD8<UInt16>(repeating: UInt16(character62) | UInt16(character63) &<< 8)
             return ([65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80], // "A"–"P"
                     [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102], // "Q"–"Z", "a"–"f"
                     [103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118], // "g"–"v"
-                    last.vector)
+                    last.vector | bitCast(pair, to: SIMD16<UInt8>.self) & lastLane.vector)
         }
 
         /// What to add from 62 on top of the digits' offset to get `character62`, then from 63 on top of that to
@@ -106,42 +101,19 @@ public enum Base64 {
         _ reader: inout AlignedBytesReader, into writer: inout AlignedBytesWriter, alphabet: Alphabet = .standard, padding: Bool = true
     ) throws(BytesError) {
         let byteCount = reader.remainingByteCount
-        guard writer.remainingByteCount >= encodedByteCount(of: byteCount, padding: padding) else {
-            throw .insufficientCapacity
-        }
-        // Where table lookups are single instructions (ARM64): 48-byte blocks, then the last 0 to 47 bytes as
-        // one more block, zero-padded. (Zeros after the last byte are what its group's last characters
-        // encode; the characters past the end are dropped or replaced with "=".)
+        let total = encodedByteCount(of: byteCount, padding: padding)
+        guard writer.remainingByteCount >= total else { throw .insufficientCapacity }
+        // Where table lookups are single instructions (ARM64): 48-byte blocks, then 12 bytes at a time.
         if ByteLanes.isLookupVectorized {
-            let table = alphabet.table
-            let blocks = try reader.read(viewing: InlineArray<48, UInt8>.self, count: byteCount / 48)
-            try writer.write(InlineArray<64, UInt8>.self, count: blocks.count, filling: { characters in
-                encodeBlocks(blocks, into: &characters, table: table)
+            guard byteCount > 0 else { return }
+            let bytes = reader.readRemainingBytes()
+            try writer.write(UInt8.self, count: total, filling: { characters in
+                if byteCount >= 16 {
+                    encodeBlocks(bytes, into: &characters, alphabet: alphabet, padding: padding)
+                } else {
+                    encodeShort(bytes, into: &characters, alphabet: alphabet, padding: padding)
+                }
             })
-            let rest = reader.remainingByteCount
-            guard rest > 0 else { return }
-            let block: InlineArray<48, UInt8>
-            if blocks.isEmpty {
-                var bytes = InlineArray<48, UInt8>(repeating: 0)
-                var blockBytes = bytes.mutableSpan
-                var blockWriter = AlignedBytesWriter(&blockBytes)
-                try blockWriter.write(reader.read(byteCount: rest))
-                block = bytes
-            } else {
-                // After a block, the last 48 bytes overlap it: load them, and move the last `rest` to the
-                // front with zeros after, in registers, with no copy through memory (1,000 bytes: 6% faster).
-                // `seek` is inlined and clears the bit offset, so the unaligned path of `load` folds away.
-                try reader.seek(toByteOffset: reader.byteOffset &- (48 &- rest))
-                let last = try reader.load(InlineArray<3, SIMD16<UInt8>>.self)
-                block = bitCast(shiftedDown(last, by: 48 &- rest), to: InlineArray<48, UInt8>.self)
-            }
-            let characters = encodeBlock(block, table: table)
-            try writer.write(characters.span.bytes.extracting(first: encodedByteCount(of: rest, padding: false)))
-            switch padding ? rest % 3 : 0 {
-            case 1: try writer.write("==")
-            case 2: try writer.write("=")
-            default: break
-            }
             return
         }
         // Elsewhere: 3-byte groups with arithmetic, then the last 1 or 2 bytes.
@@ -201,74 +173,141 @@ public enum Base64 {
 
     // MARK: - The kernels
 
-    /// Encodes 48-byte blocks into 64 characters each, with Bytes' NEON helpers:
-    /// - `ByteLanes.deinterleave` splits each block into its groups' first, second, and third bytes, as
-    ///   `ld3` does when loading (three `tbl` lookups);
-    /// - shifts and masks make each group's four 6-bit values;
-    /// - `ByteLanes.lookup(in:)` maps them to characters in the 64-byte alphabet (four `tbl` lookups);
-    /// - `ByteLanes.interleave` puts the characters in output order, as `st4` does when storing (eight
-    ///   `zip`s).
+    /// Encodes 16 bytes or more with table lookups: blocks of 48 bytes, then the rest, 12 bytes at a time, of which the last may be some that are encoded already.
+    /// Everything stays in registers, without copies of what doesn't fill a vector. Compiled once, here.
     ///
-    /// Blocks are elements of typed spans, a block of input and a block of output each, so a loop over the
-    /// indices has one bounds check per span, which folds: offsets into raw spans (a check per load and
-    /// store) took a third of the loop. Each block is bit-cast to and from vectors. Compiled once, here.
+    /// Counted in a core's vector instructions, of which it starts four a cycle (a lookup in four registers is three of them, in three registers two, in two or
+    /// one a single one), 48 bytes take 30: 4 lookups that pair each group's bytes, 10 shifts and masks, 12 for the alphabet, and 4 lookups for the order. `ld3` and
+    /// `st4`, or the lookups and `zip`s that do the same, take 32 to 34.
     ///
     /// - Parameters:
-    ///   - blocks: The input, 48 bytes per element.
-    ///   - output: Receives 64 characters per element.
-    ///   - table: The alphabet's 64 characters (``Alphabet/table``).
-    /// - Precondition: `output` and `blocks` have the same count.
+    ///   - bytes: The input.
+    ///   - characters: Receives the text, padding included: as many characters as it takes.
+    ///   - alphabet: The characters for 62 and 63.
+    ///   - padding: Whether the last group is padded with `=`.
+    /// - Precondition: `bytes` has 16 bytes or more, and `characters` is as long as the text.
     @usableFromInline @inline(never)
-    static func encodeBlocks(
-        _ blocks: Span<InlineArray<48, UInt8>>, into output: inout MutableSpan<InlineArray<64, UInt8>>,
-        table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)
-    ) {
-        precondition(output.count == blocks.count)
-        for block in blocks.indices {
-            output[block] = encodeBlock(blocks[block], table: table)
+    static func encodeBlocks(_ bytes: RawSpan, into characters: inout MutableSpan<UInt8>, alphabet: Alphabet, padding: Bool) {
+        let count = bytes.byteCount, total = encodedByteCount(of: count, padding: padding)
+        precondition(count >= 16 && characters.count == total)
+        let table = alphabet.table
+        var output = characters.mutableBytes
+        // Unsafe, all of the loads and stores here: they aren't checked. Safe: every load is of 16 bytes that end at `count` at the latest and start at 0 at the earliest, and every
+        // store of 16 (or 8) characters that end at `total` at the latest, as said at each.
+        func load(_ offset: Int) -> SIMD16<UInt8> { unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self) }
+        var offset = 0, place = 0
+        while count &- offset >= 48 {
+            // (48 bytes are left, and 64 characters at least.)
+            let text = encodeBlock(load(offset), load(offset &+ 16), load(offset &+ 32), table: table)
+            unsafe output.storeBytes(of: text.0, toUncheckedByteOffset: place, as: SIMD16<UInt8>.self)
+            unsafe output.storeBytes(of: text.1, toUncheckedByteOffset: place &+ 16, as: SIMD16<UInt8>.self)
+            unsafe output.storeBytes(of: text.2, toUncheckedByteOffset: place &+ 32, as: SIMD16<UInt8>.self)
+            unsafe output.storeBytes(of: text.3, toUncheckedByteOffset: place &+ 48, as: SIMD16<UInt8>.self)
+            offset &+= 48
+            place &+= 64
+        }
+        guard offset < count else { return }
+        // Each group's bytes in the order of `encodeGroups(_:table:)`, if they're the first 12 of 16.
+        let pairs: Byte16 = 0x01_00_02_01_04_03_05_04_07_06_08_07_0A_09_0B_0A
+        let order = pairs.vector, orderAfter4 = order &+ SIMD16(repeating: 4)
+        if count &- offset > 12 {
+            // The first 12: from a load that starts with them, or 4 bytes earlier where there are any. (More than 12 are left, which are more than 16 characters. At 0 there are 16 bytes.)
+            let first = offset == 0 ? ByteLanes(order).lookup(in: load(0)) : ByteLanes(orderAfter4).lookup(in: load(offset &- 4))
+            unsafe output.storeBytes(of: encodeGroups(first, table: table), toUncheckedByteOffset: place, as: SIMD16<UInt8>.self)
+            offset &+= 12
+            place &+= 16
+            while count &- offset > 12 {
+                // (The load ends after the 12 bytes.)
+                let next = ByteLanes(orderAfter4).lookup(in: load(offset &- 4))
+                unsafe output.storeBytes(of: encodeGroups(next, table: table), toUncheckedByteOffset: place, as: SIMD16<UInt8>.self)
+                offset &+= 12
+                place &+= 16
+            }
+        }
+        // The last four groups, the last one with zeros for the bytes that it doesn't have: what's past the 16 bytes of a lookup is 0.
+        let missing = (count &- offset) % 3 == 0 ? 0 : 3 &- (count &- offset) % 3
+        let last = ByteLanes(orderAfter4 &+ SIMD16(repeating: UInt8(truncatingIfNeeded: missing))).lookup(in: load(count &- 16))
+        var text = encodeGroups(last, table: table)
+        if padding || missing == 0 {
+            // (16 bytes are 24 characters, or 22 without padding.)
+            let lanes: Byte16 = 0x00_01_02_03_04_05_06_07_08_09_0A_0B_0C_0D_0E_0F
+            text.replace(with: SIMD16(repeating: UInt8(ascii: "=")), where: lanes.vector .>= SIMD16(repeating: UInt8(truncatingIfNeeded: 16 &- missing)))
+            unsafe output.storeBytes(of: text, toUncheckedByteOffset: total &- 16, as: SIMD16<UInt8>.self)
+        } else {
+            // All but the last one or two characters, in two halves, of which the second takes some of the first's.
+            let halves = bitCast(text, to: SIMD2<UInt64>.self), bits = UInt64(truncatingIfNeeded: missing &* 8)
+            unsafe output.storeBytes(of: halves.x, toUncheckedByteOffset: total &+ missing &- 16, as: UInt64.self)
+            unsafe output.storeBytes(of: halves.y &<< bits | halves.x &>> (64 &- bits), toUncheckedByteOffset: total &- 8, as: UInt64.self)
         }
     }
 
-    /// One block's 64 characters.
+    /// Encodes 1 to 15 bytes with table lookups.
     ///
-    /// - Parameters:
-    ///   - block: 48 bytes.
-    ///   - table: The alphabet's 64 characters (``Alphabet/table``).
-    /// - Returns: The 64 characters, in order.
-    @inlinable @inline(__always)
-    static func encodeBlock(
-        _ block: InlineArray<48, UInt8>, table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)
-    ) -> InlineArray<64, UInt8> {
-        // Tried (2026-11-18): reshuffling each 3-byte group into its 4 output bytes (one-register `tbl`s, then
-        // shifts and masks in 32-bit lanes, no interleave), as SSE/AVX encoders do. 75 instructions per block
-        // against this one's 32: the field extraction alone is 44 vector operations, where deinterleaved bytes take
-        // 10, and LLVM folds this kernel's `zip`s into `st2` stores. Per-lane shift amounts on 16-bit lanes were
-        // worse (143), and lane picks from two vectors became byte inserts until written as `ext`.
-        let source = bitCast(block, to: InlineArray<3, SIMD16<UInt8>>.self)
-        let (first, second, third) = ByteLanes.deinterleave(source[0], source[1], source[2])
-        let (c0, c1, c2, c3) = ByteLanes.interleave(
-            ByteLanes(first &>> 2).lookup(in: table),
-            ByteLanes((first &<< 4 | second &>> 4) & 0b11_1111).lookup(in: table),
-            ByteLanes((second &<< 2 | third &>> 6) & 0b11_1111).lookup(in: table),
-            ByteLanes(third & 0b11_1111).lookup(in: table)
-        )
-        return bitCast([c0, c1, c2, c3] as InlineArray<4, SIMD16<UInt8>>, to: InlineArray<64, UInt8>.self)
+    /// - Parameters: As ``encodeBlocks(_:into:alphabet:padding:)``'s.
+    @usableFromInline @inline(never)
+    static func encodeShort(_ bytes: RawSpan, into characters: inout MutableSpan<UInt8>, alphabet: Alphabet, padding: Bool) {
+        let count = bytes.byteCount, table = alphabet.table
+        precondition(count > 0 && count < 16)
+        let pairs: Byte16 = 0x01_00_02_01_04_03_05_04_07_06_08_07_0A_09_0B_0A
+        // (Bytes past the last one are 0, as its group needs them.)
+        let block = bytes.byteBlock(at: 0, padding: 0).lanes0.vector
+        let first = encodeGroups(ByteLanes(pairs.vector).lookup(in: block), table: table)
+        let second = encodeGroups(ByteLanes(pairs.vector &+ SIMD16(repeating: 12)).lookup(in: block), table: table)
+        let text = bitCast([first, second] as InlineArray<2, SIMD16<UInt8>>, to: InlineArray<32, UInt8>.self)
+        let dataCount = encodedByteCount(of: count, padding: false)
+        for index in characters.indices { characters[index] = index < dataCount ? text[index] : UInt8(ascii: "=") }
     }
 
-    /// 48 bytes moved down by `count` (1 through 47), with zeros after: three lookups in the 48 bytes, whose
-    /// indices past the end give zero.
+    /// The 64 characters of 48 bytes.
+    ///
+    /// A group's bytes `a`, `b`, `c` are taken as two numbers of 16 bits: in `ab` the first two values are the highest 12 bits, and in `bc` the others the lowest 12. A
+    /// shift by 2 leaves one value of each pair in a byte of its own, done, and the other in the other byte, 2 bits too high.
     ///
     /// - Parameters:
-    ///   - bytes: The 48 bytes.
-    ///   - count: How far to move them toward the front.
-    /// - Returns: `bytes` without its first `count`, zero-filled to 48.
-    @inlinable @inline(__always)
-    static func shiftedDown(_ bytes: InlineArray<3, SIMD16<UInt8>>, by count: Int) -> InlineArray<3, SIMD16<UInt8>> {
-        let table = (bytes[0], bytes[1], bytes[2])
-        let indices = SIMD16<UInt8>(repeating: UInt8(truncatingIfNeeded: count))
-            &+ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-        return [ByteLanes(indices).lookup(in: table), ByteLanes(indices &+ 16).lookup(in: table),
-                ByteLanes(indices &+ 32).lookup(in: table)]
+    ///   - bytes0: Bytes 0 through 15, and the next ones.
+    ///   - table: The alphabet's 64 characters (``Alphabet/table``).
+    /// - Returns: The 64 characters, in order.
+    @inline(__always)
+    static func encodeBlock(
+        _ bytes0: SIMD16<UInt8>, _ bytes1: SIMD16<UInt8>, _ bytes2: SIMD16<UInt8>, table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)
+    ) -> (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>) {
+        // Groups 0 to 7 from the first 32 bytes, 8 to 15 from the last. (Memory order: the lower byte of each number first.)
+        let order0: Byte16 = 0x01_00_04_03_07_06_0A_09_0D_0C_10_0F_13_12_16_15, order1: Byte16 = 0x09_08_0C_0B_0F_0E_12_11_15_14_18_17_1B_1A_1E_1D
+        let one = SIMD16<UInt8>(repeating: 1), low = (bytes0, bytes1), high = (bytes1, bytes2)
+        let first = firstTwo(ByteLanes(order0.vector).lookup(in: low)), second = lastTwo(ByteLanes(order0.vector &+ one).lookup(in: low))
+        let third = firstTwo(ByteLanes(order1.vector).lookup(in: high)), fourth = lastTwo(ByteLanes(order1.vector &+ one).lookup(in: high))
+        let lower = (ByteLanes(first).lookup(in: table), ByteLanes(second).lookup(in: table))
+        let upper = (ByteLanes(third).lookup(in: table), ByteLanes(fourth).lookup(in: table))
+        // The pairs in turn, each the other way round.
+        let even: Byte16 = 0x01_00_11_10_03_02_13_12_05_04_15_14_07_06_17_16, odd: Byte16 = 0x09_08_19_18_0B_0A_1B_1A_0D_0C_1D_1C_0F_0E_1F_1E
+        return (ByteLanes(even.vector).lookup(in: lower), ByteLanes(odd.vector).lookup(in: lower), ByteLanes(even.vector).lookup(in: upper), ByteLanes(odd.vector).lookup(in: upper))
+    }
+
+    /// What the lower byte of each 16 bits still has to be shifted by: 2 to the right.
+    @inline(__always)
+    private static var lowerBytesDown2: ByteLanes { ByteLanes((0xFE_00_FE_00_FE_00_FE_00_FE_00_FE_00_FE_00_FE_00 as Byte16).vector) }
+
+    /// The values of each group's first 12 bits, the second one first, from its first two bytes as a number.
+    @inline(__always)
+    private static func firstTwo(_ numbers: SIMD16<UInt8>) -> SIMD16<UInt8> {
+        let shifted = bitCast(numbers, to: SIMD8<UInt16>.self) &>> SIMD8(repeating: 2)
+        return ByteLanes(bitCast(shifted, to: SIMD16<UInt8>.self)).shifted(by: lowerBytesDown2).vector
+    }
+
+    /// The values of each group's last 12 bits, the last one first, from its last two bytes as a number.
+    @inline(__always)
+    private static func lastTwo(_ numbers: SIMD16<UInt8>) -> SIMD16<UInt8> {
+        let shifted = bitCast(numbers, to: SIMD8<UInt16>.self) &<< SIMD8(repeating: 2)
+        return ByteLanes(bitCast(shifted, to: SIMD16<UInt8>.self)).shifted(by: lowerBytesDown2).vector & SIMD16(repeating: 0b11_1111)
+    }
+
+    /// The 16 characters of four groups, each as `ab` and `bc`, numbers of 16 bits as in ``encodeBlock(_:_:_:table:)``.
+    @inline(__always)
+    static func encodeGroups(_ pairs: SIMD16<UInt8>, table: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)) -> SIMD16<UInt8> {
+        // As there, with both shifts at once, and then each pair the other way round.
+        let by2: Byte16 = 0xFE_FF_02_00_FE_FF_02_00_FE_FF_02_00_FE_FF_02_00, swapped: Byte16 = 0x01_00_03_02_05_04_07_06_09_08_0B_0A_0D_0C_0F_0E
+        let values = ByteLanes(pairs).shiftedHalfWords(by: ByteLanes(by2.vector)).shifted(by: lowerBytesDown2).vector & SIMD16(repeating: 0b11_1111)
+        return ByteLanes(swapped.vector).lookup(in: ByteLanes(values).lookup(in: table))
     }
 
     /// Encodes each 3-byte group into 4 characters. Compiled once, here, and checked to vectorize: a

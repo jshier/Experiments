@@ -290,8 +290,7 @@ it's in, except where attributes are files (`._NAME`: exFAT, FAT), where all of 
 
 ## 4. APFS compression
 
-`Storage.compressed(StoragePolicy)` stores a file as `decmpfs`: inline in the attribute (one 64 KiB chunk whose
-attribute fits 3,584 bytes) or in the resource fork (each chunk compressed on its own, or a raw marker and the bytes,
+`Storage.compressed(StoragePolicy)` stores a file as `decmpfs`: inline in the attribute (one 64 KiB chunk that fits it) or in the resource fork (each chunk compressed on its own, or a raw marker and the bytes,
 behind a table). Codecs: LZBITMAP (13/14), LZFSE (11/12), LZVN (7/8), all BytesCompression's and byte for byte
 Compression's; zlib (3/4), BytesCompression's DEFLATE at the policy's `level` (1–9, 6 by default).
 
@@ -308,14 +307,20 @@ nothing, or the header and map). `ForkUnpacker` reads either table back. Whether
 
 | Policy | Inline | Pays when | Room per chunk | Skips | Matches |
 |---|---|---|---|---|---|
-| `.appleArchive` | yes | fork < 93% of the bytes | 64 KiB | — | `aa extract`, byte for byte (tests compare with `aa`) |
+| `.appleArchive.savingBlocks`, `.appleArchiveLZFSE.savingBlocks` | up to 128 bytes for a file of one block, 3,802 for a larger one | fork < 93% of the bytes, and a block less than the file | 64 KiB | — | what an archive asks for (`forArchivedType`); the codec is `aa`'s, the choice of files isn't |
+| `.appleArchive` | up to 3,584 bytes | fork < 93% of the bytes | 64 KiB | — | `aa extract`, byte for byte (tests compare with `aa`) |
 | `.appleArchiveLZFSE` | yes | same | 64 KiB | — | `aa`'s forms and contents |
 | `.xipExpand` | no | fork's 4 KiB blocks ≤ 4/5 of the file's | the chunk's size | ≤ 16 KiB, PNGs | `xip --expand`, byte for byte (NativeAEA) |
 | `.lzvnForks` | no | same | same | PNGs | an archive's own `AFT` 7/8 |
 | `.zlibInline` | yes, never a fork | < 93% | 64 KiB | — | an archive's own `AFT` 3 |
-| `.compressing(codec, level:)` | yes (not LZVN) | < 93% | 64 KiB | — | `aa`'s rules for a codec the caller chooses; zlib forks are type 4 |
+| `.compressing(codec, level:)` | as `savingBlocks` (not LZVN) | as `savingBlocks` | 64 KiB | — | a codec the caller chooses; zlib forks are type 4 |
 
-`.compressing(.lzbitmap)` and `.compressing(.lzfse)` are `.appleArchive` and `.appleArchiveLZFSE`. An archive's type
+**Where compressing saves a block** (`savingBlocks`, 2027-01-01). APFS keeps an extended attribute of up to 128 bytes in the file's own record (`com.apple.decmpfs`, whatever the name's length and the other attributes); a longer one takes blocks of its own. So a file of up to one
+block (4 KiB) with a longer attribute takes as much space as plain, for two system calls more, and is slower to read: that was half of Xcode's files and a sixth of its extraction's time. `aa extract` stores them so all the same; its rules stay as policies of their own, for the tests that compare stored bytes
+with it. 3,802 bytes is the longest attribute the kernel reads (`MAX_DECMPFS_XATTR_SIZE`): a longer one can be set, and the file then reads as nonsense, in silence. The volume says how large its blocks are and whether attributes take any (`VolumeBlocks`, from the call that reads its capabilities): HFS+ keeps
+them in a tree, so a short file goes in one whatever its length. `SavingBlocksTests` checks the rule against the volume's own counts.
+
+`.compressing(.lzbitmap)` and `.compressing(.lzfse)` are `.appleArchive.savingBlocks` and `.appleArchiveLZFSE.savingBlocks`. An archive's type
 4 has no preset (`forArchivedType(4)` is `nil`): `aa extract`'s handling of it isn't checked.
 
 A fork's offsets (its table's entries, `fsetxattr`'s position) are 32-bit: a file is compressed into one only while
@@ -347,17 +352,17 @@ sequenceDiagram
     S->>W: output.write(span) — in place, or gathered, or streamed
     W->>W: compress (on the writer)
     S->>W: write returns (or throws: the file is removed)
-    W->>W: a small file: prepared (kept with others, up to 16)
-    W->>L: await run(make the prepared files, or one file)
-    L->>K: openat, pwrite / fsetxattr, fsetattrlist (or fchflags), close
+    W->>L: a small file: publish(its record), and on with the next job
     W->>S: release(contents)
-    P->>P: plan ends: close queue, await writers
+    W->>L: a large one: await run(make it, or a part of it)
+    L->>K: openat, pwrite / fsetxattr, fsetattrlist (or fchflags), close
+    P->>P: plan ends: close queue, await writers, await the last record
     P->>K: file copies, hard links, special files, symbolic links, deferred metadata, refused links' copies, directories (lanes of width)
 ```
 
 `Extraction.run(into:source:settings:_:)` is `@concurrent`; everything inside is `nonisolated(nonsending)`. It starts the
 first writer in a `DiscardingTaskGroup`, runs the plan closure on the calling task, closes the queue, waits for the writers,
-then runs the passes after them. **Writers start as files need them**: a writer that takes a job while none waits for the
+waits until the lanes have made every file they published, then runs the passes after them. **Writers start as files need them**: a writer that takes a job while none waits for the
 next starts one for each job still queued, and at least one, as child tasks in a group of its own, before it works on the
 job (`JobQueue.Taken.starts`, decided under the queue's lock), up to `ExtractionSettings.writers`. So a job never waits
 behind busy writers while another could start (a source's write may wait for a later file's), and one stream's pieces
@@ -465,21 +470,29 @@ on the container waited for a lane, which NativeArchives' `ExpansionAdmission` r
 ran Xcode-sized expansions in turn): inline jobs, post passes, removal. The design and its measurements: Unwrap's
 `DESIGN.md`, "Archives together", and `RESULTS.md`, "many archives at once".
 
-**Prepared files** (`PreparedFiles`): a whole file of up to one batch of chunks (1 MiB) is compressed on the writer and
-copied, with its path, into the writer's arena; up to 16 files or 512 KiB are made together in one lane job (create,
-write, attributes, close each), so a lane's wake-up serves many small files. A prepared file's job state finishes when
-it's made, and its failure is its own (its path, its tag). The writer makes them when it holds as many as it keeps,
-when the queue has no job ready, and before any job that isn't prepared (which may wait). While a prepared file's
-source writes (which may wait for anything: the planner, a decoder), the files held are offered (`PreparedOffers`,
-`.keepLast` only): a wait for one of them (`ExtractionContext.waitForJob`) takes the batch and makes it on a lane, so a
-replacement never waits for a writer whose source waits for the replacement's planner. After a failure or cancellation writers still take every job,
-skipping the work, so every content is released and the planner's pushes land.
+**Prepared files** (`PreparedFile`, `PreparedBlock`; 2027-01-01): a whole file of up to one batch of chunks (1 MiB) is compressed on the writer and copied, with its path and all that its making needs, into the writer's **block**, as a record. When its source has returned without an error the
+writer **publishes** the record and goes on with the next job. It never waits for the file to be made, nor holds a finished one back.
+
+Why: an archive of many small files and then large ones is limited by the file system first and by the cores afterwards. Writers that waited for the files they had prepared left three quarters of an M3 Ultra's cores idle for the first two thirds of Xcode's extraction, and the lanes idle for the rest. Now the cores run
+ahead, and finished files wait in the form they're stored in: up to 420 MB of Xcode's.
+
+- **Lanes take records** from the block that has had some the longest, after the jobs somebody waits for; the two in turns while somebody waits for a file (`awaitingFile`: a replacement's planner or writer). One at a time, or up to 8 or 128 KiB where many wait, so that they come to the lock less often; a record's job state is finished, and it's
+  counted, by the lane that makes it, and its failure is its own (its path, its tag).
+- **A block** (1 MiB and a page) is filled by one writer from its start. The writer starts again at the beginning when everything in it is made, and gives it up when the next file doesn't fit; the last record made then frees it for whoever needs one. There are as many as `ExtractionSettings.waitingBytes` (a 64th of the memory, 64 MiB to 1 GiB) holds and
+  at least two more than writers, in slabs that double (`PreparedSlab`: a dozen allocations for a gigabyte; pages nobody writes to take no memory, and a block given back is used before one that's new); past that a writer waits for a free one. That wait ends: whoever waits has given its block up, the others have one open each at most, and lanes wait for nothing but the file system.
+- **After a stop** (`dropFiles`) what no lane has taken is dropped at once, by whoever stops the extraction: it needs no lane, nor a slot that another extraction may hold for long. Blocks get free, so a writer that waits for one goes on, to its end.
+- **The first 16 files** are made by their writers, one at a time: an archive of a few costs no lane's start.
+- **A folder's quarantine** is a record too: the planner makes each folder itself (what goes in it needs it) but leaves its mark to the lanes, or everybody waits for the planner (30,000 of Xcode's folders: 1.5 s). These come before all files: files are going into the folder. One that fails is left to the directory pass, which says what fails then; after a stop, when no pass comes, those that no lane has
+  set are set at the end (`quarantineFoldersLeft`): what a stopped extraction leaves is quarantined, a bundle's folder too (`StoppedQuarantineTests`).
+
+Who runs out of work lingers before it sleeps: the last lane before it ends, and the first writer that finds the queue empty, look again for about 30 µs, resting between the looks (Bytes' `pauseBriefly()`, `wfe`). Waking either costs its waker about 5 µs, and for writers that's the planner, for whom everybody waits.
 
 **The queue** (`JobQueue`) is a ring of jobs plus a ring of path bytes: the planner's path is copied in by `push` and
 out by `pop`, into the writer's NUL-terminated buffer (two paths for a file that replaces an earlier one, §6: its own,
 a NUL, and the earlier item's; the writer's buffer holds both). Jobs leave in order, so the path ring's tail is always the oldest
 path; nothing is allocated per job. The job ring is allocated uninitialized (a slot is initialized by `push` and moved
-out by `pop`), so its pages are touched only as far as jobs fill it. A planner waiting for room is woken at a low-water
+out by `pop`), so its pages are touched only as far as jobs fill it. Writers that sleep are woken one after another: a push wakes one unless one is on its way (a few jobs for each that is), and a writer that takes a job while more are queued wakes the next before it works. So no job waits behind a busy
+writer, whose source may wait for a later file's. A planner waiting for room is woken at a low-water
 mark, once the queue is down to half its jobs and half its path bytes (an empty queue always is), not by every pop: it
 then refills the queue in one run. For 20,000 small files that's 1 wait instead of about 2,000 with the default queue,
 and a 64-job queue behaves like the default one (RESULTS.md).
@@ -514,7 +527,7 @@ size from what it wrote (`StoredSize`): a plain file's size; an inline attribute
 | Site | Stored size from |
 |---|---|
 | `FileOutput.complete()`: whole (`writeWhole`), one batch or several (`writeBatches`), streamed (`finishStream`) | `Form.stored(count:)`; the batches' or stream's fork end; plain when the fork didn't pay (rewritten or unpacked) |
-| Prepared files (`Writer.make`, also when a wait makes an offered batch) | `PreparedFiles.Item.storedSize`: the arena copy's count (the attribute, or the fork plus the header) |
+| Prepared files (`ExtractionContext.make`) | `PreparedFile.storedSize`: the record's count (the attribute, or the fork plus the header) |
 | Large files in pieces (`finishLargeFile`) | the last piece's fork end, plus the map; the size when the fork was unpacked |
 | The deferred pass, when a resource fork among a compressed file's attachments makes the kernel decompress it | two `fgetxattr` size queries before the attachments (that file only), then `st_size − before` on slot 0 |
 
@@ -608,10 +621,8 @@ compare-and-exchange from queued (superseded: skipped, counted done, `unmade` st
 `made` or `unmade`; if the old value has the waited bit, it takes the lock and resumes the job's waiters. A waiter
 takes the lock, sets the waited bit by compare-and-exchange (returning at once if the job is done), and appends its
 continuation before unlocking: no lost wake-up. Waits are on the planner or a writer, never on a lane; jobs are popped
-in push order, so the job waited for was popped earlier and a writer has it or is done with it. A writer holding it
-prepared while its source writes another file has offered it: the waiter, having set the bit, takes the batch from
-the offers and makes it; a writer offers only if none of its files has the bit set, under the offers' lock, so one
-of the two sees the other (the writer then makes the batch itself). Jobs skipped after a stop
+in push order, so the job waited for was popped earlier and a writer has it, has published it, or is done with it. A published file is
+made by a lane, which waits for nothing but the file system and takes records first while somebody waits for a file. Jobs skipped after a stop
 store their end too, and a stop (a failure, cancellation) resumes every waiter (`ExtractionContext.fail`), so a
 replacement never outlives its extraction. A file planned while a large file is still open can't replace it (its
 pieces come later): it fails (a link or special file can: it sets the file aside after the writers).

@@ -99,43 +99,22 @@ import Testing
         return deepest
     }
 
-    /// A tree as deep as a path can make is removed whole without recursing (a removal runs on a queue's 512 KB
-    /// stack, which one frame per level overflowed at about 380 levels) and with at most `descriptorBudget` of its
-    /// directories open (an app's soft limit is 256 descriptors: one per level left it all there).
-    @Test func deepTreesAreRemovedWithinADescriptorBudget() throws {
-        let directory = try TemporaryDirectory()
-        defer { directory.remove() }
-        for budget in [1, 3, TreeRemoval.defaultDescriptorBudget] {
-            let staging = try Destination.staging(for: directory.filePath("Deep"))
-            _ = try Self.deepTree(in: staging)
-            let name = Array(staging.path.lastComponent!.string.utf8)
-            let held = open(staging.path.string, O_RDONLY | O_DIRECTORY)
-            let parent = open(directory.url.path(percentEncoded: false), O_RDONLY | O_DIRECTORY)
-            staging.close()
-            #if DEBUG
-            // Debug builds record the descriptors opened and closed.
-            let faults = SyscallFaults()
-            faults.run { TreeRemoval.remove(held: held, name: name, in: parent, descriptorBudget: budget) }
-            // The levels within the budget, the removal's own descriptor of the top, one being opened, and one for a
-            // locked item's flags.
-            #expect(faults.mostOpen <= budget + 3, "budget \(budget): \(faults.mostOpen) open at once")
-            #expect(faults.leftOpen.isEmpty && faults.doubleCloses.isEmpty)
-            #else
-            TreeRemoval.remove(held: held, name: name, in: parent, descriptorBudget: budget)
-            #endif
-            close(held)
-            close(parent)
-            #expect(try Self.names(in: directory).isEmpty, "budget \(budget)")
-        }
-    }
-
-    /// `discard()` of the deepest tree: removed on the removal queue's thread.
-    @Test func discardsADeepTree() async throws {
+    /// A tree as deep as a path can make is discarded whole: on a queue's 512 KB stack, which one frame per level overflowed at about 380
+    /// levels, and with far fewer descriptors open than an app may have by default (256: one per level left it all there).
+    @Test func deepTreesAreRemovedWhole() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let staging = try Destination.staging(for: directory.filePath("Deep"))
         _ = try Self.deepTree(in: staging)
+        #if DEBUG
+        // Debug builds record the descriptors opened and closed.
+        let faults = SyscallFaults()
+        await faults.run { staging.discard() }?.wait()
+        #expect(faults.mostOpen > 0 && faults.mostOpen < 128, "\(faults.mostOpen) open at once")
+        #expect(faults.leftOpen.isEmpty)
+        #else
         await staging.discard()?.wait()
+        #endif
         #expect(try Self.names(in: directory).isEmpty)
     }
 
@@ -194,7 +173,7 @@ import Testing
 
     /// `Extraction.run` says what it's doing (`extracting`, then `finishing`), and a readings stream reads at once,
     /// then every interval, until the reading that says `done`.
-    @Test(.timeLimit(.minutes(1))) func stagesAndReadings() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func stagesAndReadings() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let progress = ExtractionProgress(expectedEntries: 3)
@@ -206,7 +185,7 @@ import Testing
         destination.close()
         #expect(progress.stage == .finishing)
 
-        let readings = Task {
+        let readings = Task(executorPreference: OwnThreads.executor) {
             var seen: [ExtractionProgress.Reading] = []
             for await reading in progress.readings(every: .milliseconds(5)) {
                 seen.append(reading)

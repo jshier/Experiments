@@ -203,7 +203,14 @@ mca.
 
 ### Dynamic: what the program did
 
-**`Tools/compare-runs [--rounds N] [--keep-output] NAME=COMMAND...`** — whole programs against each other, interleaved
+**`Tools/shape [--period MS] [--summary] [--keep-output] -- PROGRAM [ARGS...]`** — how busy the cores are over a run: a line
+a period (100 ms) with the cores in user code and in the kernel, the memory footprint, and the MiB written, then a summary
+(mean cores, and the shares of the time with one core or less, under a quarter, and over three quarters of them busy). It
+reads `proc_pid_rusage`, so nothing attaches and nothing is slowed; only the program's own process counts. It's how Xcode's
+extraction was seen to use a quarter of an M3 Ultra for two thirds of its time and the file system not at all for the rest
+(2027-01-01): CPU time, instructions, and profiles were those of a program that overlaps the two.
+
+**`Tools/compare-runs [--rounds N] [--keep-output] [--fresh DIR [--settle S]] NAME=COMMAND...`** — whole programs against each other, interleaved
 (the order rotated each round), from `/usr/bin/time -l` and, for wall time, a clock around it (`time` has 10 ms steps): wall time (min and max), CPU time, instructions retired,
 cycles, and peak memory footprint per process, no attaching. For a driver against reference tools that
 package-benchmark can't run (RAR5: `rar5drive` against `7zz t -mmt1` and `unrar t -mt1`). Each COMMAND runs under
@@ -441,6 +448,13 @@ is shown too.
 value and end at its largest, with every bin keeping its bounds (one with zeros beside other values keeps its start). Run it
 after every `baseline update`. Which files need it is checked in batches, four at once (all 1,132 in 10–20 s); one that jq
 can't read is named and skipped.
+
+**`Tools/build-cli PACKAGE_DIR PRODUCT [--jobs N] [--without LIBRARY]... [-- SWIFT_BUILD_ARGS...]`** — a command-line tool as it's released, at `PACKAGE_DIR/.build/release/PRODUCT`:
+what `mise run build` runs in swurl, swing, and swerf. A plain `swift build -c release` gives the same program, 7 to 10 M instructions (0.6 to 1 ms) slower to launch, because dyld looks up every
+symbol a program imports and a plain build imports those of everything that's linked. It turns on link-time optimization with Swift's conditional
+records, and leaves out the libraries nothing uses;
+`--without` names another one (linking fails and says so if something did use it). The options and why: its `--help`. It uses SwiftPM's older build system, as the default one marks everything as used (Swift
+6.4.4); `Tools/tests/run build-cli` shows when a toolchain changes that.
 
 **`Tools/release-cli swurl|swing|swerf version [--bump PART | --set X.Y.Z] [--build N] | build [--jobs N] | notarize [--identity NAME] [--profile NAME] | cask | publish [--notes FILE]`**
 (the last four with `--output DIR`, `--tap DIR`; all but `version` and `build` with `--dry-run`, which sends nothing and asks nobody) — a

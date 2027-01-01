@@ -26,6 +26,11 @@ public enum CompressionFormat: Hashable, Sendable {
     case lzvn
     /// Apple's LZBITMAP (Compression's bytes). Whole buffers only.
     case lzbitmap
+    /// LZ4, one fast level: a raw block, or Compression's `bv41` stream (`framed`: what APFS's compressed files hold, 64 KiB a chunk). ``DecompressionFormat/lz4(framed:)``,
+    /// the other way. Whole buffers only.
+    case lz4(framed: Bool)
+    /// The `lz4` tool's frame (`.lz4` files), of independent blocks with the content's size and checksum. Whole buffers only.
+    case lz4Frame
 
     /// Zstandard for HTTP's `zstd` content coding (RFC 9659): a 512 KiB window
     /// (``ZstdEncoder/Parameters/httpWindowLog``), whatever the level's own, well within the 8 MiB a recipient must
@@ -36,12 +41,12 @@ public enum CompressionFormat: Hashable, Sendable {
         .zstd(level: level, windowLog: ZstdEncoder.Parameters.httpWindowLog)
     }
 
-    /// Whether ``Compressor/compress(_:into:flush:)`` encodes it in pieces: everything but Apple's LZ formats, which
+    /// Whether ``Compressor/compress(_:into:flush:)`` encodes it in pieces: everything but Apple's LZ formats and LZ4, which
     /// encode only whole buffers (``Compressor/compressAll(_:into:)``).
     public var isStreamable: Bool {
         switch self {
         case .deflate, .brotli, .zstd: true
-        case .lzfse, .lzvn, .lzbitmap: false
+        case .lzfse, .lzvn, .lzbitmap, .lz4, .lz4Frame: false
         }
     }
 
@@ -61,6 +66,8 @@ public enum CompressionFormat: Hashable, Sendable {
         case .lzfse: LZFSEEncoder.maximumCompressedSize(forByteCount: byteCount)
         case .lzvn: LZVNEncoder.maximumCompressedSize(forByteCount: byteCount)
         case .lzbitmap: LZBitmapEncoder.maximumCompressedSize(forByteCount: byteCount)
+        case let .lz4(framed): LZ4Encoder.maximumCompressedSize(forByteCount: byteCount, framing: framed ? .apple : .raw)
+        case .lz4Frame: LZ4Encoder.maximumCompressedSize(forByteCount: byteCount, framing: .frame)
         }
     }
 
@@ -74,7 +81,7 @@ public enum CompressionFormat: Hashable, Sendable {
         case let .brotli(quality, windowBits): quality >= 0 && (10...24).contains(windowBits) ? nil : .invalidValue
         case let .zstd(level, windowLog):
             if let windowLog, !(10...27).contains(windowLog) { .invalidValue } else if level < 0 { .unsupported } else { nil }
-        case .lzfse, .lzvn, .lzbitmap: nil
+        case .lzfse, .lzvn, .lzbitmap, .lz4, .lz4Frame: nil
         }
     }
 }
@@ -94,7 +101,7 @@ public enum CompressionFormat: Hashable, Sendable {
 /// ```
 ///
 /// Each call goes to the format's own encoder (``DeflateEncoder``, ``BrotliEncoder``, ``ZstdEncoder``,
-/// `LZFSEEncoder`, `LZVNEncoder`, `LZBitmapEncoder`) after one `switch`: their loops are unchanged. An encoder is
+/// `LZFSEEncoder`, `LZVNEncoder`, `LZBitmapEncoder`, ``LZ4Encoder``) after one `switch`: their loops are unchanged. An encoder is
 /// made again only when its parameters change (a quality, a window, a DEFLATE container: a DEFLATE level changes in
 /// place, keeping the encoder's memory). It's `~Copyable` because it owns the
 /// encoders' memory.
@@ -117,6 +124,7 @@ public struct Compressor: ~Copyable {
     private var lzfse: LZFSEEncoder?
     private var lzvn: LZVNEncoder?
     private var lzbitmap: LZBitmapEncoder?
+    private var lz4: LZ4Encoder?
 
     /// Creates an encoder with no state: ``reset(for:)`` makes each format's on its first use.
     public init() {}
@@ -154,13 +162,15 @@ public struct Compressor: ~Copyable {
         case let .zstd(level, windowLog):
             if zstdFormat == format { zstd!.reset() } else { zstd = ZstdEncoder(level: level, windowLog: windowLog) }
             zstdFormat = format
-        // Apple's encoders start a new stream on every call: nothing to reset.
+        // Apple's encoders and LZ4's start a new stream on every call: nothing to reset.
         case .lzfse:
             if lzfse == nil { lzfse = LZFSEEncoder() }
         case .lzvn:
             if lzvn == nil { lzvn = LZVNEncoder() }
         case .lzbitmap:
             if lzbitmap == nil { lzbitmap = LZBitmapEncoder() }
+        case .lz4, .lz4Frame:
+            if lz4 == nil { lz4 = LZ4Encoder() }
         }
         self.format = format
         isReady = true
@@ -191,6 +201,7 @@ public struct Compressor: ~Copyable {
         lzfse = nil
         lzvn = nil
         lzbitmap = nil
+        lz4 = nil
     }
 
     /// Encodes as much of `input` as fits into `output`, continuing the current stream: the format's encoder's
@@ -205,7 +216,7 @@ public struct Compressor: ~Copyable {
         case .deflate?: return try deflate!.compress(input, into: &output, flush: flush)
         case .brotli?: return try brotli!.compress(input, into: &output, flush: flush)
         case .zstd?: return try zstd!.compress(input, into: &output, flush: flush)
-        case .lzfse?, .lzvn?, .lzbitmap?: throw .unsupported
+        case .lzfse?, .lzvn?, .lzbitmap?, .lz4?, .lz4Frame?: throw .unsupported
         case nil: throw .invalidValue
         }
     }
@@ -226,6 +237,8 @@ public struct Compressor: ~Copyable {
         case .lzfse?: try lzfse!.compressAll(input, into: &output)
         case .lzvn?: try lzvn!.compressAll(input, into: &output)
         case .lzbitmap?: try lzbitmap!.compressAll(input, into: &output)
+        case let .lz4(framed)?: try lz4!.compressAll(input, into: &output, framing: framed ? .apple : .raw)
+        case .lz4Frame?: try lz4!.compressAll(input, into: &output, framing: .frame)
         case nil: throw .invalidValue
         }
     }

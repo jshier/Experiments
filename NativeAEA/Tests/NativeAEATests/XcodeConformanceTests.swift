@@ -69,7 +69,7 @@ import Testing
         return manifest
     }
 
-    /// NativeAEA's manifest of `archive`, with its default options (Apple's tools' behaviour).
+    /// NativeAEA's manifest of `archive`, with its default options, but for which files are stored compressed: those `aa` compresses.
     static func nativeManifest(of archive: URL) async throws -> TreeManifest {
         try requireSpace()
         let directory = try TemporaryDirectory(prefix: "XcodeNative")
@@ -83,7 +83,9 @@ import Testing
         } else {
             let opened = try AEAArchive(url: archive)
             defer { opened.close() }
-            try await opened.extract(to: FilePath(root.path))
+            var options = AEAExtractionOptions()
+            options.storesAsAppleArchive = true
+            try await opened.extract(to: FilePath(root.path), options: options)
         }
         return try TreeManifest(of: root, nowAfter: started)
     }
@@ -101,7 +103,7 @@ import Testing
         #expect(native.items.count == reference.items.count)
     }
 
-    /// Against `aa extract`: no differences.
+    /// Against `aa extract`, with its own rules for what's stored compressed: no differences.
     @Test(.enabled(if: isEnabled, "set NATIVEAEA_CONFORMANCE=1: local and opt-in (several GB, minutes)"),
           .enabled(if: exists(aea), "no ~/Scratch/Xcode_27.3_beta_2.aea"))
     func matchesAaExtract() async throws {

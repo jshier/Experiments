@@ -28,6 +28,9 @@ public import Bytes
 @safe
 public struct LZBitmapEncoder: ~Copyable {
     private var workspace = LZBitmapEncoderWorkspace()
+    /// Whether the hash table is empty: after a small input, whose buckets were emptied one by one (``LZBitmapEncoding/emptyBuckets(_:count:)``). Otherwise the
+    /// next call clears it whole.
+    private var isTableEmpty = false
 
     /// Creates an encoder, allocating its tables.
     public init() {}
@@ -63,20 +66,32 @@ public struct LZBitmapEncoder: ~Copyable {
         let capacity = min(output.freeCapacity, Int(UInt32.max))
         guard capacity >= LZBitmapEncoding.minimumCapacity else { throw .insufficientCapacity }
         // Every bucket empty: Compression's initial position 8, biased to 0, so one `memset` (the review measured
-        // 12.3 K cycles against 18.5 K for storing 8s, 64 bytes at a time; RESULTS.md, 2026-11-24).
-        self.workspace.clearTable()
+        // 12.3 K cycles against 18.5 K for storing 8s, 64 bytes at a time; RESULTS.md, 2026-11-24). More than encoding 1.5 KB takes: not after a small input.
+        if !isTableEmpty { self.workspace.clearTable() }
+        let isSmall = input.byteCount <= LZBitmapEncoding.smallInput
+        defer { isTableEmpty = isSmall }
         let workspace = unsafe self.workspace.base
         try output.withFreeCapacity(byteCount: capacity) { span, written throws(BytesError) in
             let produced = span.withUnsafeMutableBytes { outputBuffer in
                 input.withUnsafeBytes { inputBuffer in
                     // Unsafe: the buffers' base addresses (the output's is non-nil: its capacity is at least 35;
                     // an empty input's is a placeholder, never read).
-                    unsafe LZBitmapEncoding.encode(
-                        (inputBuffer.baseAddress ?? UnsafeRawPointer(bitPattern: 16)!).assumingMemoryBound(to: UInt8.self),
-                        count: inputBuffer.count,
+                    var source = unsafe (inputBuffer.baseAddress ?? UnsafeRawPointer(bitPattern: 16)!).assumingMemoryBound(to: UInt8.self)
+                    if isSmall {
+                        // From a copy: its bytes say which buckets to empty, and have to be those that were encoded. (An input in a mapped file can change
+                        // meanwhile, and a position left in the table would be believed by the next call.)
+                        // Unsafe: a copy into the workspace. Safe: the region holds `smallInput` bytes, and nothing else writes it during the call.
+                        let copy = unsafe (workspace + LZBitmapEncoderWorkspace.inputOffset).assumingMemoryBound(to: UInt8.self)
+                        unsafe copy.update(from: source, count: inputBuffer.count)
+                        unsafe source = UnsafePointer(copy)
+                    }
+                    let produced = unsafe LZBitmapEncoding.encode(
+                        source, count: inputBuffer.count,
                         into: outputBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity: capacity,
                         workspace: workspace
                     )
+                    if isSmall { unsafe LZBitmapEncoding.emptyBuckets(workspace, count: inputBuffer.count) }
+                    return produced
                 }
             }
             guard produced > 0 else { throw .insufficientCapacity }
@@ -89,7 +104,7 @@ public struct LZBitmapEncoder: ~Copyable {
 extension LZBitmapEncoder: @unchecked Sendable {}
 
 /// The encoder's tables, allocated once: the hash table, then lists, constants, and scratch. Uninitialized but for the
-/// constants and the scratch: the table is cleared at each call's start, and every list is written before it's read.
+/// constants and the scratch: the encoder clears the table before it's used, and every list is written before it's read.
 @safe @usableFromInline // Exported for clients' destroys, as `LZBitmapWorkspace`.
 struct LZBitmapEncoderWorkspace: ~Copyable {
     /// The hash table: 2^18 buckets of `UInt16` positions less 8 (``LZBitmapEncoding/positionBias``), read and
@@ -129,7 +144,10 @@ struct LZBitmapEncoderWorkspace: ~Copyable {
     static var currentWeights: Int { 272 }
     /// 1, 2, 4, … 128: each lane's bit in a bitmap.
     static var laneBits: Int { 288 }
-    static var byteCount: Int { scratchOffset &+ 304 }
+    static var scratchByteCount: Int { 304 }
+    /// A small input's copy (``LZBitmapEncoding/smallInput`` bytes).
+    static var inputOffset: Int { scratchOffset &+ scratchByteCount }
+    static var byteCount: Int { inputOffset &+ LZBitmapEncoding.smallInput }
 
     /// One allocation, typed by the hash table's store stride (whole 64-byte groups at a 64-byte boundary): the
     /// table's groups first, then the other regions, which the loops address as raw memory by their offsets. One
@@ -148,7 +166,7 @@ struct LZBitmapEncoderWorkspace: ~Copyable {
     init() {
         // Unsafe: stores into the allocation. Safe: the offsets are within `byteCount`. The scratch is zeroed first:
         // the constants below leave bytes of it (the key choices' other three bytes) as zeros the loops read.
-        unsafe (base + Self.scratchOffset).initializeMemory(as: UInt8.self, repeating: 0, count: Self.byteCount &- Self.scratchOffset)
+        unsafe (base + Self.scratchOffset).initializeMemory(as: UInt8.self, repeating: 0, count: Self.scratchByteCount)
         for bitmap in 0..<256 {
             var literal = 0
             for lane in 0..<8 where bitmap >> lane & 1 != 0 {
@@ -195,6 +213,51 @@ enum LZBitmapEncoding {
     /// A group subtracts it once from its position, then inserts at the lanes' offsets from that and takes candidates
     /// from it, so every candidate period is the same as unbiased.
     static var positionBias: Int { 8 }
+
+    /// The most bytes of an input whose buckets are emptied one by one: about a cycle a byte, against 12,000 for the whole table.
+    static var smallInput: Int { 1 << 13 }
+
+    /// Empties the buckets that encoding the `count` bytes of the workspace's copied input filled: every entry 0 again (position 8, ``positionBias``).
+    @inline(never)
+    static func emptyBuckets(_ workspace: UnsafeMutableRawPointer, count: Int) {
+        // Unsafe: the workspace's table and input. Safe: the input's region holds at least `count` bytes (the caller's check).
+        let table = unsafe workspace + LZBitmapEncoderWorkspace.tableOffset
+        let input = unsafe UnsafeRawPointer(workspace + LZBitmapEncoderWorkspace.inputOffset)
+        // Every group that `groupPass` searches starts at a multiple of 8 with 16 bytes of input from it.
+        var position = 0
+        while position &+ 16 <= count {
+            // Unsafe: 16 bytes of input, checked; the buckets of 18-bit hashes, two entries each, within the table.
+            let bytes = unsafe input.loadUnaligned(fromByteOffset: position, as: SIMD16<UInt8>.self)
+            let (low, high) = bucketOffsets(bytes)
+            unsafe (table + Int(low[0])).storeBytes(of: 0, as: UInt32.self)
+            unsafe (table + Int(low[1])).storeBytes(of: 0, as: UInt32.self)
+            unsafe (table + Int(low[2])).storeBytes(of: 0, as: UInt32.self)
+            unsafe (table + Int(low[3])).storeBytes(of: 0, as: UInt32.self)
+            unsafe (table + Int(high[0])).storeBytes(of: 0, as: UInt32.self)
+            unsafe (table + Int(high[1])).storeBytes(of: 0, as: UInt32.self)
+            unsafe (table + Int(high[2])).storeBytes(of: 0, as: UInt32.self)
+            unsafe (table + Int(high[3])).storeBytes(of: 0, as: UInt32.self)
+            position &+= 8
+        }
+    }
+
+    /// The buckets of a group's 8 positions, as byte offsets (twice the hashes): 4-byte little-endian words times 0x9E3779B1, the top 18 bits. In vectors
+    /// (scalar, LLVM spent 4 instructions a hash).
+    @inline(__always)
+    static func bucketOffsets(_ bytes: SIMD16<UInt8>) -> (low: SIMD4<UInt32>, high: SIMD4<UInt32>) {
+        let bucketMask = SIMD4<UInt32>(repeating: 0x7FFFE)
+        let low = (bitCast(
+            SIMD16<UInt8>(bytes[0], bytes[1], bytes[2], bytes[3], bytes[1], bytes[2], bytes[3], bytes[4],
+                          bytes[2], bytes[3], bytes[4], bytes[5], bytes[3], bytes[4], bytes[5], bytes[6]),
+            to: SIMD4<UInt32>.self
+        ) &* 0x9E37_79B1) &>> 13 & bucketMask
+        let high = (bitCast(
+            SIMD16<UInt8>(bytes[4], bytes[5], bytes[6], bytes[7], bytes[5], bytes[6], bytes[7], bytes[8],
+                          bytes[6], bytes[7], bytes[8], bytes[9], bytes[7], bytes[8], bytes[9], bytes[10]),
+            to: SIMD4<UInt32>.self
+        ) &* 0x9E37_79B1) &>> 13 & bucketMask
+        return (low, high)
+    }
 
     /// Encodes `count` bytes at `input` into `output`, Compression's destination of `capacity` bytes (at
     /// least 35, at most 2^32 − 1).
@@ -272,10 +335,18 @@ enum LZBitmapEncoding {
         let literalStart = unsafe output + (chunkStart &+ LZBitmapFormat.headerSize)
 
         // The groups: each group's code, its literals at `literalStart`, its new periods in the workspace.
-        guard let (literals, periodBytes) = unsafe groupPass(
-            input, count: count, start: start, size: size, output: output, chunkStart: chunkStart,
-            literalStart: literalStart, limit: limit, workspace: workspace
-        ) else { return 0 }
+        let passed = if count <= 1 << 16 {
+            unsafe groupPass(
+                isShort: true, input, count: count, start: start, size: size, output: output, chunkStart: chunkStart,
+                literalStart: literalStart, limit: limit, workspace: workspace
+            )
+        } else {
+            unsafe groupPass(
+                isShort: false, input, count: count, start: start, size: size, output: output, chunkStart: chunkStart,
+                literalStart: literalStart, limit: limit, workspace: workspace
+            )
+        }
+        guard let (literals, periodBytes) = passed else { return 0 }
 
         // The period area.
         let periodArea = chunkStart &+ LZBitmapFormat.headerSize &+ literals
@@ -456,11 +527,12 @@ enum LZBitmapEncoding {
     /// The group pass: each group's period and bitmap, its literals at `literalStart`, its new period in the
     /// workspace's period list, its code and the code's count.
     ///
+    /// - Parameter isShort: The input is 64 KiB or less (a constant in each copy): the table's 16-bit entries are then positions, with no wrapping to undo.
     /// - Returns: The literal count and the period bytes; `nil` if the literals
     ///   don't fit (Compression's checks, before each block of 16 groups and before the tail).
     @inline(__always)
     static func groupPass(
-        _ input: UnsafePointer<UInt8>, count: Int, start: Int, size: Int, output: UnsafeMutablePointer<UInt8>,
+        isShort: Bool, _ input: UnsafePointer<UInt8>, count: Int, start: Int, size: Int, output: UnsafeMutablePointer<UInt8>,
         chunkStart: Int, literalStart: UnsafeMutablePointer<UInt8>, limit: Int, workspace: UnsafeMutableRawPointer
     ) -> (literals: Int, periodBytes: Int)? {
         // Unsafe: the workspace's regions, as typed pointers. Safe: each offset and size is the workspace's
@@ -478,6 +550,8 @@ enum LZBitmapEncoding {
         var literals = 0
         var periodBytes = 0
         var position = start
+        // Where no group can run out of room, all of the blocks are one: a loop of 16 groups mispredicts its end.
+        let stop = chunkStart &+ 0x8F &+ size <= limit ? ((blockLimit &- start) &>> 7) &<< 4 : 16
         if start &+ 128 <= blockLimit {
             repeat {
                 guard chunkStart &+ 0x8F &+ literals <= limit else { return nil }
@@ -495,9 +569,9 @@ enum LZBitmapEncoding {
                 }
                 // The group's position as the table holds it (``positionBias``), stepped with it.
                 var entry = UInt16(truncatingIfNeeded: position &- positionBias)
-                while group < 16 {
+                while group < stop {
                     unsafe codeGroup(
-                        input, at: position, entry: entry, groupIndex: (position &- start) &>> 3, period: &period,
+                        isShort: isShort, input, at: position, entry: entry, groupIndex: (position &- start) &>> 3, period: &period,
                         literals: &literals, periodBytes: &periodBytes, literalStart: literalStart, table: table,
                         packs: packs, periods: periods, codes: codes, histogram: histogram, scratch: scratch
                     )
@@ -533,7 +607,7 @@ enum LZBitmapEncoding {
     /// Codes the group of 8 bytes at `position` (with at least 16 bytes of input from it).
     @inline(__always)
     static func codeGroup(
-        _ input: UnsafePointer<UInt8>, at position: Int, entry: UInt16, groupIndex: Int, period: inout Int, literals: inout Int,
+        isShort: Bool, _ input: UnsafePointer<UInt8>, at position: Int, entry: UInt16, groupIndex: Int, period: inout Int, literals: inout Int,
         periodBytes: inout Int, literalStart: UnsafeMutablePointer<UInt8>, table: UnsafeMutablePointer<UInt16>,
         packs: UnsafeRawPointer, periods: UnsafeMutableRawPointer, codes: UnsafeMutablePointer<UInt16>,
         histogram: UnsafeMutablePointer<UInt32>, scratch: UnsafeMutableRawPointer
@@ -551,26 +625,25 @@ enum LZBitmapEncoding {
         // induction variable (eight invariants, spilled: 8 more loads a group).
         let entry = Int(entry)
 
-        // The 8 positions' hashes: 4-byte little-endian words times 0x9E3779B1, top 18 bits; as byte offsets
-        // of their buckets (twice the hash), in vectors (scalar, LLVM spent 4 instructions a hash).
-        let bucketMask = SIMD4<UInt32>(repeating: 0x7FFFE)
-        let low = (bitCast(
-            SIMD16<UInt8>(bytes[0], bytes[1], bytes[2], bytes[3], bytes[1], bytes[2], bytes[3], bytes[4],
-                          bytes[2], bytes[3], bytes[4], bytes[5], bytes[3], bytes[4], bytes[5], bytes[6]),
-            to: SIMD4<UInt32>.self
-        ) &* 0x9E37_79B1) &>> 13 & bucketMask
-        let high = (bitCast(
-            SIMD16<UInt8>(bytes[4], bytes[5], bytes[6], bytes[7], bytes[5], bytes[6], bytes[7], bytes[8],
-                          bytes[6], bytes[7], bytes[8], bytes[9], bytes[7], bytes[8], bytes[9], bytes[10]),
-            to: SIMD4<UInt32>.self
-        ) &* 0x9E37_79B1) &>> 13 & bucketMask
+        let (low, high) = bucketOffsets(bytes)
         let h0 = Int(low[0]), h1 = Int(low[1]), h2 = Int(low[2]), h3 = Int(low[3])
         let h4 = Int(high[0]), h5 = Int(high[1]), h6 = Int(high[2]), h7 = Int(high[3])
 
-        if bitCast(bytes, to: SIMD2<UInt64>.self)[0] == bitCast(back, to: SIMD2<UInt64>.self)[0] {
+        // Compared in general registers, by loads of its own: taken from the vectors, the answer came some ten cycles later, and a wrong guess waits for it.
+        // Unsafe: 8 bytes here and a period back, and 4 from the seventh. Safe: as the vectors' loads above, which cover them.
+        let word = unsafe UnsafeRawPointer(here).loadUnaligned(as: UInt64.self)
+        if unsafe word == UnsafeRawPointer(here - period).loadUnaligned(as: UInt64.self) {
             // A copy at the current period: insert the positions (Compression's order), nothing else.
             unsafe codes[groupIndex] = 0
             unsafe histogram[0] &+= 0x10000
+            if word == word &>> 8 | word &<< 56, unsafe UnsafeRawPointer(here).loadUnaligned(fromByteOffset: 7, as: UInt32.self) == UInt32(truncatingIfNeeded: word) {
+                // One byte repeated: the eight positions share a bucket, and what the last two insertions leave is all that stays of them. (One at a time,
+                // each waits for the store of the one before.)
+                let last = UInt32(truncatingIfNeeded: entry &+ 4) &<< 16 | UInt32(truncatingIfNeeded: entry) & 0xFFFF
+                // Unsafe: the bucket's two entries, within the table, as `insert`.
+                unsafe (UnsafeMutableRawPointer(table) + h0).storeBytes(of: last, as: UInt32.self)
+                return
+            }
             unsafe insert(table, h1, entry &+ 1)
             unsafe insert(table, h2, entry &+ 2)
             unsafe insert(table, h3, entry &+ 3)
@@ -582,6 +655,13 @@ enum LZBitmapEncoding {
             return
         }
 
+        @inline(__always) func place(_ lane: Int, _ bucket: Int, _ older: Int) -> UnsafeRawPointer {
+            // In an input of 64 KiB or less, an entry is a position (less the bias), and the candidate starts as far before it as the lane is into the group.
+            // Unsafe: a bucket's entry, and an address in the input. Safe: `bucket` is twice a hash under 2^18; the entry is an earlier position less 8, or 0
+            // (an empty bucket: position 8), so the address is at least a byte past the input's start, and before this group.
+            let entry = Int(unsafe UnsafeRawPointer(table).load(fromByteOffset: bucket &+ older, as: UInt16.self))
+            return unsafe UnsafeRawPointer(input) + (entry &+ positionBias &- lane)
+        }
         // The buckets, before this group's insertions, in Compression's lane order (positions 0, 4, 2, 3 and
         // 1, 5, 6, 7): each 32 bits, the newer position low.
         let raw = UnsafeRawPointer(table)
@@ -593,6 +673,13 @@ enum LZBitmapEncoding {
             raw.loadUnaligned(fromByteOffset: h1, as: UInt32.self), raw.loadUnaligned(fromByteOffset: h5, as: UInt32.self),
             raw.loadUnaligned(fromByteOffset: h6, as: UInt32.self), raw.loadUnaligned(fromByteOffset: h7, as: UInt32.self)
         )
+        // (Read before the insertions.) Unsafe and safe as `place`; for longer inputs, a placeholder that isn't read.
+        let places: InlineArray<16, UnsafeRawPointer> = if isShort {
+            unsafe [place(0, h0, 0), place(4, h4, 0), place(2, h2, 0), place(3, h3, 0), place(1, h1, 0), place(5, h5, 0), place(6, h6, 0), place(7, h7, 0),
+                    place(0, h0, 2), place(4, h4, 2), place(2, h2, 2), place(3, h3, 2), place(1, h1, 2), place(5, h5, 2), place(6, h6, 2), place(7, h7, 2)]
+        } else {
+            unsafe InlineArray(repeating: UnsafeRawPointer(here))
+        }
         unsafe insert(table, h1, entry &+ 1)
         unsafe insert(table, h2, entry &+ 2)
         unsafe insert(table, h3, entry &+ 3)
@@ -618,6 +705,8 @@ enum LZBitmapEncoding {
         // Unsafe: a period, at most the position (every entry is an earlier position modulo 2^16, at least 8,
         // and positions inserted are at least 8 more than the lane's offset), is never before the input.
         @inline(__always) func equal(_ k: Int) -> SIMD16<UInt8> {
+            // Unsafe: a 16-byte load at a candidate. Safe: it starts before `here` (`place`), which has 16 bytes of input from it.
+            if isShort { return unsafe (bytes .== places[k].loadUnaligned(as: SIMD16<UInt8>.self)).lanes(as: SIMD16<UInt8>.self) }
             // (From the vectors' lanes: through memory, loads waited for unaligned stores to commit.) Unsafe: a
             // 16-byte load at a candidate period back. Safe: candidates are positions already seen in this chunk's
             // input, and `here + 16` is within it (the block loop's limit).

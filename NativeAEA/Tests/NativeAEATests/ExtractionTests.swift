@@ -169,7 +169,7 @@ import Testing
     /// LZBITMAP in `ExtractionBulkTests`. Each codec chosen (zlib in its fork, type 4, at its fastest and smallest
     /// levels) in 64 KiB segments.
     static let xcodeStyleCases: [(DiskCompressionMode, String)] = [
-        (.archived, "64k"), (.compressed(.lzfse), "64k"), (.compressed(.lzfse), "1k"), (.compressed(.lzfse), "1m"), (.none, "64k"),
+        (.archived, "64k"), (.compressed(.lz4), "64k"), (.compressed(.lzfse), "64k"), (.compressed(.lzfse), "1k"), (.compressed(.lzfse), "1m"), (.none, "64k"),
         (.none, "1k"), (.none, "1m"), (.compressed(.lzvn), "64k"), (.compressed(.zlib, level: 1), "64k"), (.compressed(.zlib, level: 9), "64k"),
     ]
 
@@ -201,20 +201,19 @@ import Testing
                 #expect(entry.isCompressed == false && type == nil, "\(path)")
             case .archived, .compressed:
                 // The same decisions (every file here is one the archive compresses); a codec chosen makes its own
-                // types of what the archive makes LZBITMAP (13, 14). LZVN has no inline form: a small file is a fork
-                // or plain.
+                // types of what the archive makes LZBITMAP (13, 14). LZVN has no inline form: a small file is plain.
                 let (inline, fork): (UInt32, UInt32) = switch mode {
                 case .compressed(.lzfse, _): (11, 12)
+                case .compressed(.lz4, _): (15, 16)
                 case .compressed(.lzvn, _): (0, 8)
                 case .compressed(.zlib, _): (3, 4)
                 default: (13, 14)
                 }
                 if bytes.isEmpty {
                     #expect(entry.isCompressed == false, "\(path)")
-                } else if inline == 0, bytes.count <= 3_000 {
-                    #expect(type == fork || entry.isCompressed == false, "\(path) small, no inline form")
-                } else if bytes.count <= 3_000 || path.contains("filler") && bytes.count <= 3_000 {
-                    #expect(type == inline, "\(path) inline")
+                } else if bytes.count <= 4_096 {
+                    // A block plain: compressed only into an attribute that takes none.
+                    #expect(entry.isCompressed == false || type == inline && decmpfsStoredBytes(destination.appending(path: path)).count <= 128, "\(path) small")
                 } else if path.contains("random"), bytes.count > 3_600 {
                     // Doesn't compress: plain, as Apple's extractor leaves such files.
                     #expect(entry.isCompressed == false, "\(path) plain")
@@ -268,7 +267,9 @@ import Testing
         let destination = directory.path("out")
         let opened = try AEAArchive(url: url, signingKey: keys.signingKey)
         defer { opened.close() }
-        let statistics = try await opened.extract(to: FilePath(destination.path))
+        var options = AEAExtractionOptions()
+        options.storesAsAppleArchive = true
+        let statistics = try await opened.extract(to: FilePath(destination.path), options: options)
         #expect(statistics.unreleasedBuffers == 0)
         for (path, bytes) in files {
             #expect(try Array(Data(contentsOf: destination.appending(path: path))) == bytes, "\(path)")
@@ -309,7 +310,9 @@ import Testing
         let destination = directory.path("out")
         let opened = try AEAArchive(url: url, signingKey: keys.signingKey)
         defer { opened.close() }
-        let statistics = try await opened.extract(to: FilePath(destination.path))
+        var options = AEAExtractionOptions()
+        options.storesAsAppleArchive = true
+        let statistics = try await opened.extract(to: FilePath(destination.path), options: options)
         #expect(statistics.unreleasedBuffers == 0)
         var compressed = 0
         for (path, bytes, codec) in files {

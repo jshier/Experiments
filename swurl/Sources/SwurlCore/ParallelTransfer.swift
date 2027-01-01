@@ -26,14 +26,16 @@ public protocol ParallelSupply: AnyObject {
     /// Another thread woke the client: maybe there's a next transfer now, where there was only ``ParallelNext/wait``.
     func didWake()
     /// The client has done all there was to do, and waits for something to happen. (Only with a ``ParallelLimits/bodyWindow``: a command has no use for it.)
-    func willWait()
+    ///
+    /// - Returns: Whether that's no longer so: ``didWake()`` is called without a wait, or after a look at the sockets.
+    func willWait() -> Bool
 }
 
 public extension ParallelSupply {
     func didAbandon(_: ParallelTransfer) {}
     func tick(_: ParallelProgress) {}
     func didWake() {}
-    func willWait() {}
+    func willWait() -> Bool { false }
 }
 
 /// What a ``ParallelSupply`` has next.
@@ -527,7 +529,14 @@ final class ParallelConnection {
         return others.isEmpty ? nil : others.first { $0.quicStream == stream }
     }
 
-    /// Everyone on it.
+    /// Whether anybody on it isn't held back: nearly always the first who's looked at. (Asked for every request that waits for a stream, so not of ``transfers``.)
+    var hasOneNotHeldBack: Bool {
+        if let transfer { return !transfer.isHeldBack }
+        for slot in slots { if let slot, !slot.isHeldBack { return true } }
+        return others.contains { !$0.isHeldBack }
+    }
+
+    /// Everyone on it, in the order of their streams: an array for each look.
     var transfers: [ParallelTransfer] {
         (transfer.map { [$0] } ?? slots.compactMap(\.self) + others).sorted { ($0.quicStream?.rawValue ?? 0, $0.stream.rawValue) < ($1.quicStream?.rawValue ?? 0, $1.stream.rawValue) }
     }

@@ -2,6 +2,68 @@
 
 BytesJSON against the fastest JSON parsers and writers of C, C++, Rust, and Swift at the same work. GB of text a second, the fastest of 15 rounds in which all of them take turns; one core unless it says otherwise.
 
+## 2027-01-01: numbers written, and the index without a pass of its own for UTF-8 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; others building beside it, load 10 to 35)
+
+Cycles and instructions of one core, by `proc_pid_rusage`, the least of 15 to 20 rounds; the machine was busy, so the GB/s of this section compare only within a row.
+
+**Numbers with fractions are written in two thirds of the cycles**, and are ahead of glaze's now. Per number, in an array of them, with the comma:
+
+| | Before | Now | glaze (`zmij`) |
+|---|--:|--:|--:|
+| canada (111,126 numbers) | 32.2 | **22.5** | 24.0 |
+| mesh | 29.5 | **21.6** | 22.8 |
+| numbers | 30.4 | **24.1** | 24.9 |
+| marine_ik | 28.4 | **22.1** | 24.0 |
+| random from 0 to 1 | 30.4 | **24.2** | 24.8 |
+| prices (two decimals) | 32.3 | **24.1** | 24.7 |
+| random bits (most with an exponent) | 49.6 | 31.5 | **23.6** |
+| `Float`, random from -1 to 1 | 154 | **28.1** | - |
+
+In the comparison, old and new program in turn (GB/s, glaze as measured beside the new one):
+
+| `write` | Before | Now | glaze |
+|---|--:|--:|--:|
+| canada, from types | 1.96 | **2.71** | 2.48 |
+| canada, from values | 1.71 | **2.36** | 1.65 |
+| numbers | 1.80 | **2.20** | 1.61 |
+| mesh | 1.75 | **1.94** | 1.02 (yyjson 1.72) |
+| marine_ik | 1.17 | **1.35** | 0.655 (yyjson 1.16) |
+| mean of the 20 texts | 3.45 | **3.65** | 1.48 (yyjson 2.64) |
+| mean of the 5 types | 4.72 | **5.15** | 3.5 |
+
+
+- **The text is the same, byte for byte**: 50 million random bit patterns, 50 million with usual exponents, every exponent with 256 significands at its ends, each power of two and ten with its neighbours, 5 million subnormal numbers, and 38 million short decimals, old against new, each read back by `strtod` to the same bits. Every `Float` that isn't negative (2^31 of them) has `Float.description`'s digits.
+- **How**: one multiplication that leaves the 16th digit's place before the point, so the last digit is one more multiplication by ten and not a division; digits by `sqdmulh` and `mla` in reverse order; where they go, the point, and the end from a table of 1.3 KB by the first digit's power of ten. 133 instructions for 175 in an array.
+- **Most of it was latency, not instructions.** One number by itself took 33.7 cycles and 180 instructions. 16 instructions fewer took 3 cycles off; 17 more, chosen for what waited for them, another 6 (24.4).
+- `Float` went through `description` and its `String` before. It has the same code now, and `[Float]` its loop.
+- **Left**: numbers with exponents, 1.33 times glaze's, which writes them from a table of 5 KB and without the `+`. No text in the comparison has many.
+
+**`find` and `document`**: whether a text is ASCII is seen by the index's first pass, and its characters are checked from the first chunk on that isn't. It was a pass of its own before. Cycles for 64 bytes:
+
+| | Before | Now | |
+|---|--:|--:|--:|
+| gsoc-2018 | 38.6 | 35.4 | -8% |
+| apache_builds | 58.5 | 54.5 | -7% |
+| instruments | 66.3 | 62.2 | -6% |
+| canada | 95.6 | 92.1 | -4% |
+| github_events | 52.8 | 50.8 | -4% |
+| random | 80.2 | 78.0 | -3% |
+| citm_catalog | 65.9 | 64.1 | -3% |
+| twitter | 64.2 | 62.9 | -2% |
+
+In the comparison the mean of the 20 texts went from 2.97 to 3.10 GB/s (simdjson 2.50, yyjson 2.37, as slowed by the machine's load as ours). simdjson is now at 1.30 times on `citm_catalog` (1.34), 1.14 on `twitter` (1.23), 1.09 on `apache_builds` (1.15), and 1.05 on `github_events` (1.08); `gsoc-2018` is won (5.56 to 5.30). Texts below 256 bytes take the other loop, which hasn't changed, and neither has `validate`'s.
+
+
+The same values, names, and errors for 22 whole texts and 768,000 made and damaged ones, old against new.
+
+**Still behind**: `find` on texts of names and short strings. A block of `citm_catalog` is 445 instructions at 6.9 a cycle, so only fewer of them would help: some 140 for the strings' and brackets' masks, 70 for numbers, 170 for nodes and brackets, 65 for what follows what. Also as they were: `citm_catalog` shuffled, into types (1.18 times glaze's), `canada` read (1.02 times serde_json's), the visitor on texts of 0.4 KB. They weren't worked on.
+
+**Tried, and not kept** (numbers and Base64):
+
+- Writing an array of `Double`s with the loop's constants in registers: 27.2 cycles for the call's 30.8 at first, level once the chain was shorter.
+- 15 digits brought to 16 by a conditional multiplication: 6 to 8 cycles on the chain. A second row in the layout's table instead.
+- Base64's 16 characters by one shift in place, `sri`, and a mask: LLVM took it apart into lane moves (35 instructions for 9).
+
 ## 2026-12-31: everything on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2.7 to 5.3)
 
 `./compare` and `Typed/compare`, every job. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. GB of text a second. The first run on this Mac. On average BytesJSON is first at every job where all do the same work:

@@ -105,6 +105,13 @@ import Testing
                        fresh: { input, output throws(BytesError) in try fresh.compressAll(input, into: &output) })
         }
         do {
+            var used = LZ4Encoder()
+            var fresh = LZ4Encoder()
+            Self.check("LZ4", before: other, input: data, capacity: room,
+                       used: { input, output throws(BytesError) in try used.compressAll(input, into: &output, framing: .apple) },
+                       fresh: { input, output throws(BytesError) in try fresh.compressAll(input, into: &output, framing: .apple) })
+        }
+        do {
             var used = ParallelDeflateEncoder(format: .gzip, level: 6, chunkSize: 64 << 10, lanes: 4)
             var fresh = ParallelDeflateEncoder(format: .gzip, level: 6, chunkSize: 64 << 10, lanes: 4)
             Self.leaveUnfinished(other) { input, output throws(BytesError) in try used.compress(input, into: &output, flush: .none) }

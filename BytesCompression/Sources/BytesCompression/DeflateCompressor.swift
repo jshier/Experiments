@@ -60,7 +60,7 @@ struct DeflateLevelParameters {
     }
 }
 
-/// Symbol frequencies of the block being parsed.
+/// Symbol frequencies of a message's block.
 struct DeflateFrequencies {
     var literalLength = InlineArray<288, UInt32>(repeating: 0)
     var distance = InlineArray<32, UInt32>(repeating: 0)
@@ -88,69 +88,6 @@ struct DeflateCodes {
     }
 }
 
-/// libdeflate's block-splitting heuristic: literals and matches are sorted into 10 kinds of observation, and
-/// every 512 observations the distribution of the newest ones is compared with the block's so far. A large
-/// enough difference ends the block. Cheap enough to run per symbol, and no codes are built to decide.
-struct BlockSplitStatistics {
-    var newObservations = InlineArray<10, UInt32>(repeating: 0)
-    var observations = InlineArray<10, UInt32>(repeating: 0)
-    var newCount: UInt32 = 0
-    var count: UInt32 = 0
-
-    static var observationsPerCheck: UInt32 { 512 }
-    static var minimumBlockLength: Int { 5000 }
-
-    /// A literal: its top two bits and lowest bit make 8 kinds.
-    @inline(__always)
-    mutating func observeLiteral(_ literal: UInt8) {
-        newObservations[Int((literal &>> 5) & 0x6 | literal & 1)] &+= 1
-        newCount &+= 1
-    }
-
-    /// A match: short (under 9) or long.
-    @inline(__always)
-    mutating func observeMatch(length: Int) {
-        newObservations[length >= 9 ? 9 : 8] &+= 1
-        newCount &+= 1
-    }
-
-    /// Whether to end the block at `position`.
-    @inline(__always)
-    mutating func shouldEndBlock(blockStart: Int, position: Int, end: Int) -> Bool {
-        guard newCount >= Self.observationsPerCheck, position &- blockStart >= Self.minimumBlockLength,
-              end &- position >= Self.minimumBlockLength else { return false }
-        return check(blockLength: position &- blockStart)
-    }
-
-    /// The sum of absolute differences between the old and new distributions, scaled by both counts to stay
-    /// in integers, against a cutoff of 200/512 (raised for short blocks, whose Huffman tables cost more).
-    private mutating func check(blockLength: Int) -> Bool {
-        if count > 0 {
-            var totalDelta: UInt32 = 0
-            for kind in 0..<10 {
-                let expected = observations[kind] &* newCount
-                let actual = newObservations[kind] &* count
-                totalDelta &+= actual > expected ? actual &- expected : expected &- actual
-            }
-            let items = count &+ newCount
-            var cutoff = UInt64(newCount &* 200 / 512) &* UInt64(count)
-            if blockLength < 10000 && items < 8192 {
-                cutoff &+= cutoff &* UInt64(8192 &- items) / 8192
-            }
-            if UInt64(totalDelta) &+ UInt64(blockLength / 4096) &* UInt64(count) >= cutoff {
-                return true
-            }
-        }
-        for kind in 0..<10 {
-            observations[kind] &+= newObservations[kind]
-            newObservations[kind] = 0
-        }
-        count &+= newCount
-        newCount = 0
-        return false
-    }
-}
-
 /// The encoder's state: tables, the block being built, and the output staged for delivery.
 @safe
 struct DeflateCompressor: ~Copyable {
@@ -162,56 +99,41 @@ struct DeflateCompressor: ~Copyable {
     static var windowSize: Int { 32768 }
     static var hash3Bits: Int { 15 }
     static var hash4Bits: Int { 16 }
-    /// An empty table entry: always out of the window.
-    static var emptyEntry: Int16 { Int16.min }
 
-    /// The match finder's tables' fill unit: 32 entries, 64 bytes. A reset stores a cache line at a time (two `stp`).
-    typealias TableGroup = SIMD32<Int16>
-
-    /// The match finder's tables: indexed by a hash or a relative position, masked into the table (Bytes'
-    /// `MaskedTable`: no bounds check left, and no mask where the index is a hash's top bits). The parsers state each
-    /// table's count once, so the optimizer knows the masks.
-    typealias Table = MaskedTable<Int16>
-    typealias LinkTable = MaskedTable<UInt64>
-
-    /// Hash-chain heads for 3-byte prefixes (one entry each), at levels 2–9; at 0 and 1, which never read it (so resets
-    /// don't clear it either), one entry.
-    private var hash3: Table
-    /// Hash-chain heads for 4-byte prefixes, or at level 1, its table of 2-entry buckets (a 15-bit hash, two
-    /// entries each); one entry at level 0, which only stores.
-    private var hash4: Table
-    /// Each position's previous position with the same 4-byte hash, indexed by relative position (levels 2–9; one
-    /// entry at 0 and 1).
-    private var chains: Table
-    /// The same with the next four positions in each entry (``Hops``), for the lazy levels (5–9) while their searches are long (`choosePlaces`); one entry until
-    /// a stream has needed it.
-    private var links: LinkTable
-    /// Which of the two the current stream's positions are in.
+    /// The match finder's tables: the level's, and the links of four positions once a stream has needed them (`choosePlaces`).
+    private var tables = MatchTables()
+    /// Whether the current stream's positions are in the links of four.
     private var isInLinks = false
     /// The buffer offset that relative position 0 stands for.
     var base = 0
     /// Hashes of the next position, computed when the previous one is searched.
     private var nextHash3 = 0
     private var nextHash4 = 0
+    /// Whether the stream has begun: its first block chooses where in the tables it is (`beginStream`).
+    private var hasBegun = false
+    /// Every entry of the tables is below this relative position: where the last block ended. -32,767 if they're all empty, and 32,768 if they have to be emptied
+    /// before another stream.
+    private var tablesEnd = 0
+    /// Entries at or below this aren't the stream's.
+    private var floor = Int(MatchTables.emptyEntry)
+    /// Whether the stream is one of those that begin where the last one ended (`beginStream`): then `floor` has to be looked at.
+    private var hasFloor = false
 
     // MARK: Block
 
-    /// Sequences: a run of literals, then a match (length 0 for the block's last run). Packed: the run
-    /// length in bits 0–31, the match length in bits 32–40, the distance in bits 48–63. Uninitialized until a parse
+    /// A run of literals, then a match, and so on (``SequenceItem``), and the block's last run. Uninitialized until a parse
     /// writes them: a block reads only the ones it wrote.
     private var sequences: UninitializedBuffer<UInt64>
     static var maximumSequences: Int { 50000 }
-    private var frequencies = DeflateFrequencies()
-    private var split = BlockSplitStatistics()
+    /// How often the block has each symbol, and what's written for it.
+    private var symbols = SymbolTables()
     /// The shortest match worth taking: 3 to 9, from how many distinct literals the data uses. 0 until the
     /// stream's first block scans its data.
     private var minimumMatch = 0
-    /// Each match length's symbol, minus 257.
-    private var lengthSlots = InlineArray<259, UInt8>(repeating: 0)
     private var codes = DeflateCodes()
     private let fixedCodes = DeflateCodes.fixed
 
-    /// The longest block before the split heuristic gets a say (levels 2–9), and the fastest level's block
+    /// The longest block before ``BlockSplitter`` gets a say (levels 2–9), and the fastest level's block
     /// length (level 1 doesn't split).
     static var softMaximumBlockLength: Int { 300_000 }
     static var fastBlockLength: Int { 65535 }
@@ -235,72 +157,40 @@ struct DeflateCompressor: ~Copyable {
         // initialized, made Swift 6.4.2's optimized build treat their first assignments as reassignments and
         // free the uninitialized "old" arrays (a crash in release builds only).
         let parameters = DeflateLevelParameters(level: level)
-        let chained = parameters.strategy != .fastest && parameters.strategy != .stored
-        let hashed = parameters.strategy != .stored
         self.parameters = parameters
-        // Allocated uninitialized, then filled a group at a time below (a fill of `Int16.min` entries one at a time
-        // was 16% of making a coder: RESULTS.md, 2026-11-24).
-        hash3 = Table(uninitializedCount: chained ? 1 << Self.hash3Bits : 1)
-        hash4 = Table(uninitializedCount: hashed ? 1 << Self.hash4Bits : 1)
-        chains = Table(uninitializedCount: chained ? Self.windowSize : 1)
-        links = LinkTable(count: 1, repeating: Hops.empty)
         sequences = UninitializedBuffer(count: Self.maximumSequences &+ 1)
         staging = StagingBuffer(count: Self.stagingCapacity)
-        lengthSlots = Self.makeLengthSlots()
-        // The heads empty, as a reset leaves them. The chains too, once: a search follows only links written in its
-        // stream (see `reset()`), but a rebase reads every entry.
-        hash3.fill(Self.emptyEntry, groupedAs: TableGroup.self)
-        hash4.fill(Self.emptyEntry, groupedAs: TableGroup.self)
-        chains.fill(Self.emptyEntry, groupedAs: TableGroup.self)
+        tables.grow(to: Self.tableByteCount(parameters.strategy))
+        tablesEnd = Int(MatchTables.emptyEntry) &+ 1
     }
 
-    /// Each match length's symbol, minus 257.
-    private static func makeLengthSlots() -> InlineArray<259, UInt8> {
-        var slots = InlineArray<259, UInt8>(repeating: 0)
-        for slot in 0..<28 {
-            for length in Int(Deflate.lengthBases[slot])..<Int(Deflate.lengthBases[slot &+ 1]) {
-                slots[length] = UInt8(slot)
-            }
+    /// How much of the tables a level uses, before a stream has long searches.
+    private static func tableByteCount(_ strategy: DeflateStrategy) -> Int {
+        switch strategy {
+        case .stored: 0
+        case .fastest: MatchTables.head3Offset
+        case .greedy, .lazy, .lazy2: MatchTables.linkOffset
         }
-        slots[258] = 28 // 258 has its own symbol, not 227 + 31.
-        return slots
     }
 
     /// Starts a new stream at `level`, keeping the memory: the tables a level reads that an earlier level didn't
     /// are allocated now (and their memory kept for later levels).
     mutating func reset(level: Int) {
+        let old = parameters.strategy
         parameters = DeflateLevelParameters(level: level)
-        let chained = parameters.strategy != .fastest && parameters.strategy != .stored
-        if parameters.strategy != .stored && hash4.count == 1 {
-            hash4 = Table(uninitializedCount: 1 << Self.hash4Bits)
-        }
-        if chained && hash3.count == 1 {
-            hash3 = Table(uninitializedCount: 1 << Self.hash3Bits)
-        }
-        if chained && chains.count == 1 {
-            chains = Table(uninitializedCount: Self.windowSize)
-            chains.fill(Self.emptyEntry, groupedAs: TableGroup.self) // As `init`: a rebase reads every entry.
-        }
+        tables.grow(to: Self.tableByteCount(parameters.strategy))
+        // (Level 1 keeps other things in the same place.)
+        if (old == .fastest) != (parameters.strategy == .fastest) { tablesEnd = Self.windowSize }
         reset()
     }
 
     /// Forgets the window and any staged output, for a new stream.
     ///
-    /// The chains aren't cleared: a search only follows a chain from a head inserted in this stream, and every
-    /// link after it was written when its position was inserted (the first insertion into a bucket links to
-    /// the empty head). The heads are cleared 64 bytes per store, only those the level reads: none at level 0, no
-    /// 3-byte heads at level 1 (the review's measurement: level 1's 64-byte streams 74.5 K → 45.9 K instructions).
+    /// The tables aren't touched: the stream's first block empties them, or begins where the last stream ended (`beginStream`).
     mutating func reset() {
         isInLinks = false
-        switch parameters.strategy {
-        case .stored:
-            break
-        case .fastest:
-            hash4.fill(Self.emptyEntry, groupedAs: TableGroup.self)
-        case .greedy, .lazy, .lazy2:
-            hash3.fill(Self.emptyEntry, groupedAs: TableGroup.self)
-            hash4.fill(Self.emptyEntry, groupedAs: TableGroup.self)
-        }
+        hasBegun = false
+        matchesAreShort = false
         base = 0
         nextHash3 = 0
         nextHash4 = 0
@@ -309,6 +199,38 @@ struct DeflateCompressor: ~Copyable {
         stagingEnd = 0
         pendingBits = 0
         pendingBitCount = 0
+    }
+
+    /// The longest stream that begins where the last one ended in the tables rather than empty them. (Up to here the parser that checks every length is used
+    /// throughout, and emptying costs more than that.)
+    private static var shortStreamLength: Int { 8 << 10 }
+
+    /// Chooses the relative position for a stream's first byte, `start` in the buffer.
+    ///
+    /// Emptying the heads takes up to 192 KB of stores, half the time of a short message. Instead a short stream gets the positions after the last one's: entries
+    /// below its first position aren't its own, as those 32 KB back aren't (`floor`). So they're emptied once for 64 KB of short streams.
+    ///
+    /// The chains are never emptied: a search only follows a chain from a head inserted in this stream, and every link after it was written when its position was
+    /// inserted (the first insertion into a bucket links to what isn't the stream's).
+    private mutating func beginStream(at start: Int, byteCount: Int?) {
+        hasBegun = true
+        floor = Int(MatchTables.emptyEntry)
+        hasFloor = false
+        base = start
+        guard parameters.strategy != .stored else { return }
+        let isShort = byteCount.map { $0 <= Self.shortStreamLength } ?? false
+        let firstEnd = Int(MatchTables.emptyEntry) &+ 1
+        if (!isShort && tablesEnd != firstEnd) || (isShort && tablesEnd &+ byteCount! >= Self.windowSize) {
+            tables.empty(0..<(parameters.strategy == .fastest ? MatchTables.head3Offset : MatchTables.chainOffset))
+            tablesEnd = firstEnd
+        }
+        if isShort {
+            hasFloor = true
+            floor = tablesEnd &- 1
+            base = start &- tablesEnd
+        }
+        // Until a block says where it ended, whatever comes next has to empty them: history alone (`prime`) leaves positions there too.
+        tablesEnd = Self.windowSize
     }
 
     /// Inserts `buffer[start..<end]` into the matchfinder without emitting anything: history for a stream
@@ -322,43 +244,34 @@ struct DeflateCompressor: ~Copyable {
     ///   - end: Where it ends and the stream begins.
     /// - Precondition: The compressor is new or reset, and the history is at most 32 KB.
     mutating func prime(_ buffer: RawSpan, from start: Int, to end: Int) {
-        precondition(base == 0 && end &- start <= Self.windowSize && start >= 0 && end <= buffer.byteCount)
-        base = start
+        precondition(base == 0 && !hasBegun && end &- start <= Self.windowSize && start >= 0 && end <= buffer.byteCount)
+        beginStream(at: start, byteCount: nil)
+        guard parameters.strategy != .stored else { return }
         // Each inserted position's hash needs 4 bytes from it.
         let last = min(end, buffer.byteCount &- 4)
-        switch parameters.strategy {
-        case .stored:
-            return
-        case .fastest:
-            precondition(hash4.count == 1 << 16)
-            var position = start
-            while position < last {
-                let bucket = Self.hash(Self.load32(buffer, position), bits: 15) &<< 1
-                hash4[bucket | 1] = hash4[bucket]
-                hash4[bucket] = Int16(truncatingIfNeeded: position &- start)
-                position &+= 1
+        let isFastest = parameters.strategy == .fastest
+        let tables = tables.view
+        // Unsafe: entries of the tables. Safe: `MatchTables.View` masks their index.
+        var position = start
+        while position < last {
+            let current = position &- start
+            let sequence = Self.load32(buffer, position)
+            if isFastest {
+                let bucket = unsafe tables.bucket(Self.hash(sequence, bits: 15))
+                unsafe bucket[1] = bucket[0]
+                unsafe bucket[0] = Int16(truncatingIfNeeded: current)
+            } else {
+                unsafe tables.head3(Self.hash(sequence & 0xFF_FFFF, bits: Self.hash3Bits)).pointee = Int16(truncatingIfNeeded: current)
+                let head4 = unsafe tables.head4(Self.hash(sequence, bits: Self.hash4Bits))
+                unsafe tables.chain(current).pointee = head4.pointee
+                unsafe head4.pointee = Int16(truncatingIfNeeded: current)
             }
-            if end &+ 4 <= buffer.byteCount {
-                nextHash4 = Self.hash(Self.load32(buffer, end), bits: 15)
-            }
-        case .greedy, .lazy, .lazy2:
-            precondition(hash3.count == 1 << Self.hash3Bits && hash4.count == 1 << Self.hash4Bits && chains.count == Self.windowSize)
-            var position = start
-            while position < last {
-                let current = position &- start
-                let sequence = Self.load32(buffer, position)
-                let h3 = Self.hash(sequence & 0xFF_FFFF, bits: Self.hash3Bits)
-                let h4 = Self.hash(sequence, bits: Self.hash4Bits)
-                hash3[h3] = Int16(truncatingIfNeeded: current)
-                chains[current] = hash4[h4]
-                hash4[h4] = Int16(truncatingIfNeeded: current)
-                position &+= 1
-            }
-            if end &+ 4 <= buffer.byteCount {
-                let sequence = Self.load32(buffer, end)
-                nextHash3 = Self.hash(sequence & 0xFF_FFFF, bits: Self.hash3Bits)
-                nextHash4 = Self.hash(sequence, bits: Self.hash4Bits)
-            }
+            position &+= 1
+        }
+        if end &+ 4 <= buffer.byteCount {
+            let sequence = Self.load32(buffer, end)
+            nextHash3 = Self.hash(sequence & 0xFF_FFFF, bits: Self.hash3Bits)
+            nextHash4 = Self.hash(sequence, bits: isFastest ? 15 : Self.hash4Bits)
         }
     }
 
@@ -449,6 +362,8 @@ struct DeflateCompressor: ~Copyable {
     /// - Returns: Where the block ended.
     /// - Precondition: The staging buffer has room for the block's worst case.
     mutating func compressBlock(_ buffer: RawSpan, from start: Int, limit: Int, dataEnd: Int, isFinal: Bool) -> Int {
+        precondition(start >= 0 && start < limit && limit <= dataEnd && dataEnd <= buffer.byteCount)
+        if !hasBegun { beginStream(at: start, byteCount: isFinal && limit == dataEnd ? dataEnd &- start : nil) }
         let end: Int
         switch parameters.strategy {
         case .stored:
@@ -457,16 +372,17 @@ struct DeflateCompressor: ~Copyable {
             return end
         case .fastest:
             let blockEnd = Self.maximumBlockEnd(start, limit, Self.fastBlockLength)
-            end = parseFastest(buffer, from: start, blockEnd: blockEnd, dataEnd: dataEnd)
+            end = parse(buffer, from: start, blockEnd: blockEnd, dataEnd: dataEnd, isFirst: false)
         case .greedy, .lazy, .lazy2:
             let isFirst = minimumMatch == 0
             if isFirst {
                 minimumMatch = Self.minimumMatchLength(scanning: buffer, from: start, to: dataEnd, depth: parameters.maxSearchDepth)
             }
             let blockEnd = Self.maximumBlockEnd(start, limit, Self.softMaximumBlockLength)
-            end = parseChained(buffer, from: start, blockEnd: blockEnd, dataEnd: dataEnd, isFirst: isFirst)
-            minimumMatch = Self.minimumMatchLength(frequencies, depth: parameters.maxSearchDepth)
+            end = parse(buffer, from: start, blockEnd: blockEnd, dataEnd: dataEnd, isFirst: isFirst)
+            minimumMatch = unsafe Self.minimumMatchLength(symbols.frequencies, depth: parameters.maxSearchDepth)
         }
+        tablesEnd = end &- base
         writeBlock(buffer, from: start, to: end, isFinal: isFinal && end >= limit)
         return end
     }
@@ -474,7 +390,7 @@ struct DeflateCompressor: ~Copyable {
     /// Where a block starting at `start` may end: `limit`, unless more than `softMaximum` plus a minimum
     /// block remains.
     static func maximumBlockEnd(_ start: Int, _ limit: Int, _ softMaximum: Int) -> Int {
-        limit &- start < softMaximum &+ BlockSplitStatistics.minimumBlockLength ? limit : start &+ softMaximum
+        limit &- start < softMaximum &+ BlockSplitter.minimumBlockLength ? limit : start &+ softMaximum
     }
 
     /// Writes an empty final block (a stream of no data).
@@ -522,9 +438,9 @@ struct DeflateCompressor: ~Copyable {
     }
 
     /// The minimum match length from the previous block's literals, ignoring the rarest.
-    static func minimumMatchLength(_ frequencies: borrowing DeflateFrequencies, depth: Int) -> Int {
-        // Through a span: indexing the struct's `InlineArray` field copied the whole array per access.
-        let literals = frequencies.literalLength.span
+    private static func minimumMatchLength(_ frequencies: UnsafePointer<UInt32>, depth: Int) -> Int {
+        // Unsafe: the counts as a span. Safe: 256 of the 320.
+        let literals = unsafe Span(_unsafeStart: frequencies, count: 256)
         var total: UInt32 = 0
         for literal in 0..<256 {
             total &+= literals[literal]
@@ -537,284 +453,118 @@ struct DeflateCompressor: ~Copyable {
         return minimumMatchLength(literalCount: count, depth: depth)
     }
 
-    // MARK: - Matchfinding helpers
-
-    // `LZHash`'s and `WordReads`', by their short names. The loads are unchecked: every caller loads within the
-    // buffer (see the file's comment).
-    @inline(__always) static func hash(_ value: UInt32, bits: Int) -> Int { LZHash.hash(value, bits: bits) }
+    // `WordReads`', by its short name, unchecked: every caller loads within the buffer.
     @inline(__always) static func load32(_ buffer: RawSpan, _ offset: Int) -> UInt32 { WordReads.load32(buffer, offset) }
     @inline(__always) static func byte(_ buffer: RawSpan, _ offset: Int) -> UInt8 { WordReads.byte(buffer, offset) }
 
-    /// How far the strings at `position` and `candidate` agree, from `start` up to `maxLength`.
+    /// How far the strings at `position` and `candidate` agree, from `start` up to `maxLength`: for the message compressor and Brotli's.
     ///
     /// Bytes' unchecked form: the checked `commonPrefixLength` cost 1–8% more instructions in DEFLATE and
     /// 3–18% in Brotli, called per candidate. Unsafe: unchecked loads. Safe: every caller passes `candidate <
-    /// position` and `maxLength <= dataEnd - position`, with `dataEnd` within the buffer (see the file's
-    /// comment).
+    /// position` and `maxLength <= dataEnd - position`, with `dataEnd` within the buffer.
     @inline(__always)
     static func extend(_ buffer: RawSpan, _ position: Int, _ candidate: Int, from start: Int, maxLength: Int) -> Int {
         unsafe buffer.unsafeCommonPrefixLength(at: position, and: candidate, from: start, maxLength: maxLength)
     }
 
-    /// Moves the window's base 32 KB forward: every entry drops by 32,768, and those that fall out of the
-    /// window become empty. A loop the vectorizer turns into `smax` and `add` on eight lanes at a time.
-    ///
-    /// A `while` over an index, not `for … in indices` or `max`: unoptimized, those are the standard library's
-    /// unspecialized generics, one tuple-metadata lookup per entry (~90 ns against ~14), and rebasing was a third of
-    /// the debug test suite's CPU.
-    static func rebase(_ table: inout MutableSpan<Int16>) {
-        let count = table.count
-        var index = 0
-        while index < count {
-            let entry = table[index]
-            table[index] = (entry < 0 ? 0 : entry) &+ Int16.min
-            index &+= 1
-        }
-    }
-
-    /// The rebase above, over a whole table.
-    static func rebase(_ table: inout Table) {
-        var entries = table.mutableSpan
-        rebase(&entries)
-    }
-
-    /// The same over the four positions of every link.
-    static func rebase(_ table: inout LinkTable) {
-        var entries = table.mutableSpan
-        entries.withUnsafeMutableBytes { bytes in
-            // Unsafe: the links' memory as 16-bit positions. Safe: any bits are an `Int16`, the memory is aligned to 64 bytes, and nothing else uses it meanwhile.
-            unsafe bytes.withMemoryRebound(to: Int16.self) { positions in
-                var span = unsafe positions.mutableSpan
-                rebase(&span)
-            }
-        }
-    }
-
-    /// The distance's symbol: 0–3 for distances 1–4, then two symbols per power of two.
-    @inline(__always)
-    static func distanceSlot(_ distance: Int) -> Int {
-        let value = UInt32(truncatingIfNeeded: distance &- 1)
-        let log = 31 &- value.leadingZeroBitCount
-        return value < 4 ? Int(value) : 2 &* log &+ Int(value &>> UInt32(log &- 1) & 1)
-    }
-
-    /// The index of the highest set bit.
-    @inline(__always)
-    static func log2(_ value: Int) -> Int {
-        63 &- value.leadingZeroBitCount
-    }
-
-    // MARK: - Level 1: hash table, greedy
-
-    /// Parses a block with the fastest level's matchfinder (libdeflate's `ht_matchfinder`): each 4-byte
-    /// hash has a bucket of the two most recent positions.
-    private mutating func parseFastest(_ buffer: RawSpan, from start: Int, blockEnd: Int, dataEnd: Int) -> Int {
-        // The bucket table as a span: a bucket's two entries are `bucket` and `bucket | 1`, a hash's 15 bits doubled. Not
-        // the table's masked subscript: given `hash << 1` and `(hash << 1) | 1`, LLVM merged the hash's mask into the
-        // table's and kept one on every insert (+5% instructions at level 1), where with the count stated and the hash
-        // masked by hand the mask folds away and `| 1` becomes the address's offset.
-        var table = hash4.mutableSpan
-        var sequences = sequences.mutableSpan
-        precondition(table.count == 1 << 16 && sequences.count == Self.maximumSequences &+ 1)
-        var frequencies = DeflateFrequencies()
-        let niceLength = parameters.niceLength
-        var position = start
-        var base = base
-        var nextHash = nextHash4
-        let hashMask = (1 << 15) &- 1
-        var run: UInt32 = 0
-        var count = 0
-        let longest = Deflate.maximumMatch
-
-        while position < blockEnd && count < Self.fastMaximumSequences {
-            // Where the per-position checks below always pass: a full-length match and its insertions' hashes
-            // fit before `dataEnd` (so `maxLength` is 258, at least 5, and every match's positions get inserted),
-            // and a match's last position stays below 32 KB past the base (no rebase). There, a loop without
-            // them, which checks the sequence count only after a match (literals don't add sequences); the
-            // same steps, so the same output.
-            let fastEnd = min(min(blockEnd, dataEnd &- (longest &+ 5)), base &+ Self.windowSize &- longest)
-            if position < fastEnd {
-                repeat {
-                    let current = position &- base
-                    let cutoff = current &- Self.windowSize
-                    let bucket = (nextHash & hashMask) &<< 1
-                    nextHash = Self.hash(Self.load32(buffer, position &+ 1), bits: 15)
-                    let sequence = Self.load32(buffer, position)
-                    let first = Int(table[bucket])
-                    let second = Int(table[bucket | 1])
-                    table[bucket] = Int16(truncatingIfNeeded: current)
-                    table[bucket | 1] = Int16(truncatingIfNeeded: first)
-                    var length = 0
-                    var distance = 0
-                    if first > cutoff {
-                        let candidate = base &+ first
-                        if Self.load32(buffer, candidate) == sequence {
-                            length = Self.extend(buffer, position, candidate, from: 4, maxLength: longest)
-                            distance = position &- candidate
-                        }
-                        if second > cutoff && length < niceLength {
-                            let candidate = base &+ second
-                            if Self.load32(buffer, candidate) == sequence {
-                                let other = Self.extend(buffer, position, candidate, from: 4, maxLength: longest)
-                                if other > length {
-                                    length = other
-                                    distance = position &- candidate
-                                }
-                            }
-                        }
-                    }
-                    if length >= 4 {
-                        frequencies.literalLength[257 &+ Int(lengthSlots[length])] &+= 1
-                        frequencies.distance[Self.distanceSlot(distance)] &+= 1
-                        sequences[count] = UInt64(run) | UInt64(length) &<< 32 | UInt64(distance) &<< 48
-                        count &+= 1
-                        run = 0
-                        var inserted = position &+ 1
-                        var current = current &+ 1
-                        var remaining = length &- 1
-                        while remaining > 0 { // Not `for … in`: see `rebase`.
-                            remaining &-= 1
-                            let bucket = (nextHash & hashMask) &<< 1
-                            table[bucket | 1] = table[bucket]
-                            table[bucket] = Int16(truncatingIfNeeded: current)
-                            inserted &+= 1
-                            current &+= 1
-                            nextHash = Self.hash(Self.load32(buffer, inserted), bits: 15)
-                        }
-                        position &+= length
-                        if count == Self.fastMaximumSequences { break }
-                    } else {
-                        frequencies.literalLength[Int(Self.byte(buffer, position))] &+= 1
-                        run &+= 1
-                        position &+= 1
-                    }
-                } while position < fastEnd
-                continue
-            }
-            // The rest, a position at a time: near the data's end and the window's.
-            let maxLength = min(Deflate.maximumMatch, dataEnd &- position)
-            var length = 0
-            var distance = 0
-            if maxLength >= 5 {
-                var current = position &- base
-                while current >= Self.windowSize {
-                    Self.rebase(&table)
-                    base &+= Self.windowSize
-                    current &-= Self.windowSize
-                }
-                let cutoff = current &- Self.windowSize
-                let bucket = (nextHash & hashMask) &<< 1
-                nextHash = Self.hash(Self.load32(buffer, position &+ 1), bits: 15)
-                let sequence = Self.load32(buffer, position)
-                let first = Int(table[bucket])
-                let second = Int(table[bucket | 1])
-                table[bucket] = Int16(truncatingIfNeeded: current)
-                table[bucket | 1] = Int16(truncatingIfNeeded: first)
-                if first > cutoff {
-                    let candidate = base &+ first
-                    if Self.load32(buffer, candidate) == sequence {
-                        length = Self.extend(buffer, position, candidate, from: 4, maxLength: maxLength)
-                        distance = position &- candidate
-                    }
-                    if second > cutoff && length < niceLength {
-                        let candidate = base &+ second
-                        if Self.load32(buffer, candidate) == sequence {
-                            let other = Self.extend(buffer, position, candidate, from: 4, maxLength: maxLength)
-                            if other > length {
-                                length = other
-                                distance = position &- candidate
-                            }
-                        }
-                    }
-                }
-            }
-            if length >= 4 {
-                frequencies.literalLength[257 &+ Int(lengthSlots[length])] &+= 1
-                frequencies.distance[Self.distanceSlot(distance)] &+= 1
-                sequences[count] = UInt64(run) | UInt64(length) &<< 32 | UInt64(distance) &<< 48
-                count &+= 1
-                run = 0
-                // Insert the match's other positions, if 5 bytes remain after them for their hashes.
-                if length &+ 5 <= dataEnd &- position {
-                    var inserted = position &+ 1
-                    var current = inserted &- base
-                    for _ in 1..<length {
-                        while current >= Self.windowSize {
-                            Self.rebase(&table)
-                            base &+= Self.windowSize
-                            current &-= Self.windowSize
-                        }
-                        let bucket = (nextHash & hashMask) &<< 1
-                        table[bucket | 1] = table[bucket]
-                        table[bucket] = Int16(truncatingIfNeeded: current)
-                        inserted &+= 1
-                        current &+= 1
-                        nextHash = Self.hash(Self.load32(buffer, inserted), bits: 15)
-                    }
-                }
-                position &+= length
-            } else {
-                frequencies.literalLength[Int(Self.byte(buffer, position))] &+= 1
-                run &+= 1
-                position &+= 1
-            }
-        }
-        sequences[count] = UInt64(run)
-        sequenceCount = count &+ 1
-        self.frequencies = frequencies
-        self.base = base
-        nextHash4 = nextHash
-        return position
-    }
+    // MARK: - Parsing
 
     /// The number of sequences in the block just parsed, including the last literal run.
     private var sequenceCount = 0
+    /// Whether the last block's matches were 5 bytes or fewer on average, as photos' are (4.0 to 4.9; text's from 5.2 on): how level 1 inserts the next block's
+    /// (``ParsePlace/shortRun``). What's written is the same.
+    private var matchesAreShort = false
+    /// The caller's word that its data are like an image's rows, whose matches' lengths are easily predicted even where they're long: every block's are inserted so.
+    var isPixels = false
 
-    // MARK: - Levels 2–9: hash chains
-
-    /// Parses a block with hash chains (libdeflate's `hc_matchfinder`): greedy, lazy, or lazy2.
-    private mutating func parseChained(_ buffer: RawSpan, from start: Int, blockEnd: Int, dataEnd: Int, isFirst: Bool) -> Int {
-        precondition(
-            hash3.count == 1 << Self.hash3Bits && hash4.count == 1 << Self.hash4Bits
-                && chains.count == Self.windowSize && sequences.count == Self.maximumSequences &+ 1
+    /// Parses a block: its sequences and frequencies.
+    private mutating func parse(_ buffer: RawSpan, from start: Int, blockEnd: Int, dataEnd: Int, isFirst: Bool) -> Int {
+        // Blocks of fewer than 5 bytes, from flushes, insert nothing and never look at the window. However many there were, it's moved here, so that within a
+        // block once is enough.
+        while start &- base >= Self.windowSize {
+            tables.view.rebase(parameters.strategy == .fastest ? MatchTables.head3Offset : isInLinks ? MatchTables.end : MatchTables.linkOffset)
+            base &+= Self.windowSize
+            floor = Int(MatchTables.emptyEntry)
+        }
+        // Unsafe: the buffer's address kept beyond the closure. Safe: the buffer is borrowed until this returns, and the address used only here.
+        let input = buffer.withUnsafeBytes { $0.baseAddress! }
+        symbols.clearFrequencies()
+        let sequences = unsafe self.sequences.base
+        var block = unsafe BlockInProgress(
+            input: input, start: start, dataEnd: dataEnd, sequences: sequences, frequencies: symbols.frequencies, lengthSlots: symbols.lengthSlots
         )
-        var state = ChainState(place: ChainPlace(base: base, nextHash3: nextHash3, nextHash4: nextHash4))
+        let relative = start &- base
+        var place = unsafe ParsePlace(
+            window: input + base, position: relative, literalStart: relative, end: 0, dataEnd: dataEnd &- base, floor: floor,
+            nextHash3: nextHash3, nextHash4: nextHash4, sequence: sequences,
+            symbolsLeft: block.splitter.start(remaining: dataEnd &- start), niceLength: min(parameters.niceLength, Deflate.maximumMatch),
+            shortRun: isPixels || matchesAreShort ? 3 : 0
+        )
+        // Up to here no length has to be checked; nor whose an entry is, in a stream that had the tables emptied and began at 0 in them.
+        let farEnd = hasFloor ? start : dataEnd &- Self.farMargin
+        let isLazy = parameters.strategy == .lazy || parameters.strategy == .lazy2
+        // A stream's first positions say how long its searches are; after that each block says it for the next.
+        var trialEnd = isLazy && isFirst && blockEnd &- start >= 2 &* Self.trialLength ? start &+ Self.trialLength : blockEnd
         var position = start
-        if parameters.strategy == .greedy {
-            var sequences = sequences.mutableSpan
-            position = Self.parseGreedy(buffer, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots.span, &hash3, &hash4, &chains, &sequences, &state)
-        } else {
-            // The stream's first positions say how long its searches are; after that each block says it for the next.
-            let trialEnd = isFirst && blockEnd &- start >= 2 &* Self.trialLength ? start &+ Self.trialLength : blockEnd
-            position = parseLazily(buffer, start, start, trialEnd, dataEnd, &state)
-            choosePlaces(start, position, dataEnd, state)
-            // (What the parser asks between two positions.)
-            if position >= trialEnd && position < blockEnd && state.counters.count < Self.maximumSequences
-                && !state.statistics.split.shouldEndBlock(blockStart: start, position: position, end: dataEnd) {
-                position = parseLazily(buffer, start, position, blockEnd, dataEnd, &state)
-                choosePlaces(start, position, dataEnd, state)
+        while true {
+            let isFar = position < farEnd
+            place.end = (isFar ? min(trialEnd, farEnd) : trialEnd) &- base
+            let ends = run(isFar: isFar, tables.view, &block, &place)
+            base = unsafe place.window - input
+            position = base &+ place.position
+            if ends || position >= blockEnd { break }
+            if position >= trialEnd {
+                trialEnd = blockEnd
+                choosePlaces(start, position, dataEnd, place.walked)
             }
         }
-        var sequences = sequences.mutableSpan
-        sequences[state.counters.count] = UInt64(state.counters.run)
-        sequenceCount = state.counters.count &+ 1
-        frequencies = state.statistics.frequencies
-        base = state.place.base
-        nextHash3 = state.place.nextHash3
-        nextHash4 = state.place.nextHash4
+        if isLazy { choosePlaces(start, position, dataEnd, place.walked) }
+        // Unsafe: the block's last sequence, literals alone. Safe: there's room for one more than the parsers write.
+        unsafe place.sequence.pointee = SequenceItem(run: place.position &- place.literalStart).bits
+        sequenceCount = unsafe place.sequence - sequences &+ 1
+        if parameters.strategy == .fastest, !isPixels {
+            // Unsafe: the counts as a span. Safe: 256 of the 320.
+            let literals = unsafe Span(_unsafeStart: symbols.frequencies, count: 256)
+            var count: UInt32 = 0
+            for literal in 0..<256 {
+                count &+= literals[literal]
+            }
+            matchesAreShort = position &- start &- Int(count) < 5 &* sequenceCount
+        }
+        floor = place.floor
+        nextHash3 = place.nextHash3
+        nextHash4 = place.nextHash4
         return position
     }
 
-    private mutating func parseLazily(
-        _ buffer: RawSpan, _ blockStart: Int, _ start: Int, _ blockEnd: Int, _ dataEnd: Int, _ state: inout ChainState
-    ) -> Int {
-        let lazy2 = parameters.strategy == .lazy2
-        var sequences = sequences.mutableSpan
-        if isInLinks {
-            precondition(links.count == Self.windowSize)
-            return Self.parseLazy(Hops.self, buffer, blockStart, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots.span, lazy2: lazy2, &hash3, &hash4, &links, &sequences, &state)
+    /// The level's parser, up to the place's end. Returns whether it ended the block before.
+    @inline(__always)
+    private func run(isFar: Bool, _ tables: MatchTables.View, _ block: inout BlockInProgress, _ place: inout ParsePlace) -> Bool {
+        switch parameters.strategy {
+        case .stored:
+            return true
+        case .fastest:
+            let sequencesEnd = unsafe block.sequences + Self.fastMaximumSequences
+            if isFar && base >= Self.windowSize {
+                unsafe Self.parseFastestDeep(tables, block.lengthSlots, block.frequencies, niceLength: parameters.niceLength, sequencesEnd: sequencesEnd, &place)
+            } else if isFar {
+                unsafe Self.parseFastestFar(tables, block.lengthSlots, block.frequencies, niceLength: parameters.niceLength, sequencesEnd: sequencesEnd, &place)
+            } else {
+                unsafe Self.parseFastestNear(tables, block.lengthSlots, block.frequencies, niceLength: parameters.niceLength, sequencesEnd: sequencesEnd, &place)
+            }
+            return unsafe place.sequence >= sequencesEnd
+        case .greedy:
+            return isFar ? Self.parseGreedyFar(tables, parameters, minimumMatch: minimumMatch, &block, &place)
+                : Self.parseGreedyNear(tables, parameters, minimumMatch: minimumMatch, &block, &place)
+        case .lazy, .lazy2:
+            if isInLinks {
+                precondition(self.tables.byteCount == MatchTables.end)
+                return isFar ? Self.parseLazyFar(Hops.self, tables, parameters, minimumMatch: minimumMatch, &block, &place)
+                    : Self.parseLazyNear(Hops.self, tables, parameters, minimumMatch: minimumMatch, &block, &place)
+            }
+            return isFar ? Self.parseLazyFar(SingleHop.self, tables, parameters, minimumMatch: minimumMatch, &block, &place)
+                : Self.parseLazyNear(SingleHop.self, tables, parameters, minimumMatch: minimumMatch, &block, &place)
         }
-        return Self.parseLazy(SingleHop.self, buffer, blockStart, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots.span, lazy2: lazy2, &hash3, &hash4, &chains, &sequences, &state)
     }
 
     /// How much of a stream is parsed before that's first decided. Files shorter than twice this aren't worth moving anything for.
@@ -823,412 +573,31 @@ struct DeflateCompressor: ~Copyable {
     /// Puts the window's positions where what comes next is parsed faster, if it's like what the block was so far (`start..<position`): four to a link where
     /// searches are long (one and a half positions a byte, from where nearly every text and image gained by it), one where they aren't: there putting a position before the
     /// others costs more than following saves, up to twice the time in an image's flat areas. The matches are the same either way.
-    private mutating func choosePlaces(_ start: Int, _ position: Int, _ dataEnd: Int, _ state: ChainState) {
+    private mutating func choosePlaces(_ start: Int, _ position: Int, _ dataEnd: Int, _ walked: Int) {
         guard dataEnd &- position >= 2 &* Self.trialLength else { return }
         // In sixteenths a byte, and less to stay with links than to go to them.
-        let steps = state.place.walked &* 16 / (position &- start)
+        let steps = walked &* 16 / (position &- start)
         let isLong = steps >= (isInLinks ? 16 : 24)
-        if isLong != isInLinks { movePlaces(position &- state.place.base) }
+        if isLong != isInLinks { movePlaces(position &- base) }
     }
 
     /// Moves the window's positions, the last of which is before `current`, into the other of the two tables.
     @inline(never)
     private mutating func movePlaces(_ current: Int) {
+        tables.grow(to: MatchTables.end)
+        let tables = tables.view
+        // Unsafe: entries of the tables. Safe: `MatchTables.View` masks their index.
         if isInLinks {
-            for index in 0..<Self.windowSize { chains[index] = Int16(truncatingIfNeeded: links[index]) }
+            for index in 0..<Self.windowSize { unsafe tables.chain(index).pointee = Int16(truncatingIfNeeded: tables.link(index).pointee) }
         } else {
-            if links.count == 1 { links = LinkTable(count: Self.windowSize, repeating: Hops.empty) }
             // From the oldest on: a link is made of the one before.
             var place = current &- Self.windowSize
             while place < current {
-                links[place] = Hops.link(before: chains[place], links)
+                unsafe tables.link(place).pointee = Hops.link(before: tables.chain(place).pointee, tables)
                 place &+= 1
             }
         }
         isInLinks.toggle()
-    }
-
-    /// Where the hash-chain parsers are. Each has it in a local of its own and gives it back at its end: within ``ChainState``, which is
-    /// memory for its tables' sake, every byte waited for the hashes the one before had just stored.
-    struct ChainPlace {
-        var base: Int
-        var nextHash3: Int
-        var nextHash4: Int
-        /// How many positions the lazy parser's searches have gone on to.
-        var walked = 0
-    }
-
-    /// The literals since the last match, and the matches so far. The greedy parser has them in a local too (3 to 7% of its cycles); the lazy one,
-    /// which runs out of registers with them, leaves them where they are (2 to 4%).
-    struct ChainCounters {
-        var run: UInt32 = 0
-        var count = 0
-    }
-
-    /// The hash-chain parsers' running state.
-    struct ChainState {
-        var place: ChainPlace
-        var counters = ChainCounters()
-        var statistics = ChainStatistics()
-    }
-
-    /// What the parsers count for the block's codes, and for where it ends.
-    struct ChainStatistics {
-        var frequencies = DeflateFrequencies()
-        var split = BlockSplitStatistics()
-
-        @inline(__always)
-        mutating func literal(_ byte: UInt8, _ counters: inout ChainCounters) {
-            frequencies.literalLength[Int(byte)] &+= 1
-            split.observeLiteral(byte)
-            counters.run &+= 1
-        }
-
-        @inline(__always)
-        mutating func match(
-            length: Int, distance: Int, _ lengthSlots: Span<UInt8>, _ sequences: inout MutableSpan<UInt64>, _ counters: inout ChainCounters
-        ) {
-            frequencies.literalLength[257 &+ Int(lengthSlots[length])] &+= 1
-            frequencies.distance[DeflateCompressor.distanceSlot(distance)] &+= 1
-            split.observeMatch(length: length)
-            sequences[counters.count] = UInt64(counters.run) | UInt64(length) &<< 32 | UInt64(distance) &<< 48
-            counters.count &+= 1
-            counters.run = 0
-        }
-    }
-
-    /// Where a search is in a hash chain: how its next position is found, and how one is put before the others. `Int16` tables hold one position an entry, links four.
-    ///
-    /// Following single positions is a chain of loads, each waiting for the one before, from tables larger than the first cache. With four in an entry only every
-    /// fourth step waits, for a load that began four steps before; putting one before the others takes another load, so it's for levels that search deeply.
-    /// (libdeflate 1.27's `multi_hop`.) The positions visited are the same.
-    protocol ChainWalk {
-        associatedtype Entry: BitwiseCopyable & FixedWidthInteger
-        /// Whether searches are long, so that it's worth asking for the next position's buckets before they're needed.
-        static var isLong: Bool { get }
-        /// Links `current` to the chain that starts at `first`, and starts a search there.
-        init(prepending current: Int, to first: Int16, in table: inout MaskedTable<Entry>)
-        /// The position after `node`.
-        mutating func next(after node: Int, in table: borrowing MaskedTable<Entry>) -> Int
-        static func prepend(_ current: Int, to first: Int16, in table: inout MaskedTable<Entry>)
-        static func rebase(_ table: inout MaskedTable<Entry>)
-    }
-
-    struct SingleHop: ChainWalk {
-        static var isLong: Bool { false }
-        @inline(__always)
-        init(prepending current: Int, to first: Int16, in table: inout Table) { table[current] = first }
-        @inline(__always)
-        mutating func next(after node: Int, in table: borrowing Table) -> Int { Int(table[node]) }
-        @inline(__always)
-        static func prepend(_ current: Int, to first: Int16, in table: inout Table) { table[current] = first }
-        @inline(__always)
-        static func rebase(_ table: inout Table) { DeflateCompressor.rebase(&table) }
-    }
-
-    /// Four positions in a link, the next in its low 16 bits.
-    struct Hops: ChainWalk {
-        static var isLong: Bool { true }
-        /// The positions left of the current link, and the link after its last, already loading.
-        var link: UInt64
-        var following: UInt64
-        var left = 4
-
-        /// A link to nothing, four times (``emptyEntry``).
-        static var empty: UInt64 { 0x8000_8000_8000_8000 }
-
-        /// The link of what's put before `first`: that, and the first three of its own link. (What follows an empty position or one outside the window is
-        /// anything, and never looked at.)
-        @inline(__always)
-        static func link(before first: Int16, _ table: borrowing LinkTable) -> UInt64 { table[Int(first)] &<< 16 | UInt64(UInt16(bitPattern: first)) }
-
-        @inline(__always)
-        static func last(of link: UInt64) -> Int { Int(truncatingIfNeeded: link &>> 48) }
-
-        @inline(__always)
-        init(prepending current: Int, to first: Int16, in table: inout LinkTable) {
-            link = table[Int(first)]
-            table[current] = link &<< 16 | UInt64(UInt16(bitPattern: first))
-            following = table[Self.last(of: link)]
-        }
-
-        @inline(__always)
-        mutating func next(after node: Int, in table: borrowing LinkTable) -> Int {
-            let next = Int(Int16(truncatingIfNeeded: link))
-            left &-= 1
-            if left != 0 {
-                link &>>= 16
-            } else {
-                link = following
-                left = 4
-                following = table[Self.last(of: link)]
-            }
-            return next
-        }
-
-        @inline(__always)
-        static func prepend(_ current: Int, to first: Int16, in table: inout LinkTable) { table[current] = link(before: first, table) }
-        @inline(__always)
-        static func rebase(_ table: inout LinkTable) { DeflateCompressor.rebase(&table) }
-    }
-
-    /// The longest match at `position` (libdeflate's `hc_matchfinder_longest_match`), inserting `position`
-    /// into the tables.
-    ///
-    /// - Parameters:
-    ///   - bestLength: Only longer matches count (the minimum match length minus 1, or the current match's).
-    ///   - maxLength: The longest match allowed: at most the bytes left.
-    ///   - niceLength: Stop searching at a match this long.
-    ///   - prefetches: Whether to ask for the next position's buckets, which pays where searches wait for memory.
-    ///   - counts: Whether to add the positions gone on to to `place.walked`.
-    ///   - depth: The most chain entries to visit.
-    /// - Returns: The best length (`bestLength` if nothing longer was found) and its distance.
-    @inline(always)
-    static func longestMatch<Walk: ChainWalk>(
-        _ walking: Walk.Type, prefetches: Bool, counts: Bool,
-        _ buffer: RawSpan, _ position: Int, bestLength initialLength: Int, maxLength: Int, niceLength: Int, depth: Int,
-        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout MaskedTable<Walk.Entry>,
-        _ place: inout ChainPlace
-    ) -> (length: Int, distance: Int) {
-        var bestLength = initialLength
-        guard maxLength >= 5 else { return (bestLength, 0) }
-        var current = position &- place.base
-        while current >= windowSize {
-            rebase(&hash3)
-            rebase(&hash4)
-            Walk.rebase(&chains)
-            place.base &+= windowSize
-            current &-= windowSize
-        }
-        let base = place.base
-        let cutoff = current &- windowSize
-        let node3 = Int(hash3[place.nextHash3])
-        var node4 = Int(hash4[place.nextHash4])
-        hash3[place.nextHash3] = Int16(truncatingIfNeeded: current)
-        hash4[place.nextHash4] = Int16(truncatingIfNeeded: current)
-        var walk = Walk(prepending: current, to: Int16(truncatingIfNeeded: node4), in: &chains)
-        let next = load32(buffer, position &+ 1)
-        place.nextHash3 = hash(next & 0xFF_FFFF, bits: hash3Bits)
-        place.nextHash4 = hash(next, bits: hash4Bits)
-        if prefetches {
-            hash3.prefetch(place.nextHash3)
-            hash4.prefetch(place.nextHash4)
-        }
-
-        var remaining = depth
-        var bestCandidate = position
-        if bestLength < 4 {
-            // A length-3 match: only from the 3-byte table's one entry. A 4-byte match would have updated the
-            // 3-byte table too, so an empty entry means none of either.
-            guard node3 > cutoff else { return (bestLength, 0) }
-            let sequence = load32(buffer, position)
-            if bestLength < 3 && load32(buffer, base &+ node3) & 0xFF_FFFF == sequence & 0xFF_FFFF {
-                bestLength = 3
-                bestCandidate = base &+ node3
-            }
-            guard node4 > cutoff else { return (bestLength, position &- bestCandidate) }
-            // The first 4-byte match.
-            while load32(buffer, base &+ node4) != sequence {
-                guard advance(&walk, &node4, &remaining, cutoff, chains) else { return (bestLength, position &- bestCandidate) }
-            }
-            bestCandidate = base &+ node4
-            bestLength = extend(buffer, position, bestCandidate, from: 4, maxLength: maxLength)
-            guard bestLength < niceLength, advance(&walk, &node4, &remaining, cutoff, chains) else { return (bestLength, position &- bestCandidate) }
-        } else {
-            guard node4 > cutoff && bestLength < niceLength else { return (bestLength, 0) }
-        }
-        // Longer matches: a candidate is worth extending only if it agrees at the byte that would make it
-        // longer (checked with the 4 bytes ending there) and at the start.
-        let head = load32(buffer, position)
-        while true {
-            let candidate = base &+ node4
-            if load32(buffer, candidate &+ bestLength &- 3) == load32(buffer, position &+ bestLength &- 3)
-                && load32(buffer, candidate) == head {
-                let length = extend(buffer, position, candidate, from: 4, maxLength: maxLength)
-                if length > bestLength {
-                    bestLength = length
-                    bestCandidate = candidate
-                    if bestLength >= niceLength { break }
-                }
-            }
-            // The depth before the next entry is loaded, a branch of its own: tested together (one `ccmp`), the end of a search that the branch predictor
-            // missed was only known when every entry of the chain had come from memory (a fifth of the time).
-            guard advance(&walk, &node4, &remaining, cutoff, chains) else { break }
-        }
-        if counts { place.walked &+= depth &- remaining }
-        return (bestLength, bestCandidate == position ? 0 : position &- bestCandidate)
-    }
-
-    /// Goes to the next position of the chain; `false` at its end, or the search's.
-    @inline(__always)
-    static func advance<Walk: ChainWalk>(_ walk: inout Walk, _ node: inout Int, _ remaining: inout Int, _ cutoff: Int, _ chains: borrowing MaskedTable<Walk.Entry>) -> Bool {
-        if Walk.isLong {
-            remaining &-= 1
-            guard remaining > 0 else { return false }
-            node = walk.next(after: node, in: chains)
-            return node > cutoff
-        }
-        node = walk.next(after: node, in: chains)
-        remaining &-= 1
-        return node > cutoff && remaining > 0
-    }
-
-    /// Inserts `count` positions from `position` without searching (libdeflate's
-    /// `hc_matchfinder_skip_bytes`), if 5 bytes remain after them for their hashes.
-    @inline(always)
-    static func skip<Walk: ChainWalk>(
-        _ walking: Walk.Type, prefetches: Bool,
-        _ buffer: RawSpan, _ position: Int, count: Int, dataEnd: Int,
-        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout MaskedTable<Walk.Entry>,
-        _ place: inout ChainPlace
-    ) {
-        guard count > 0 && count &+ 5 <= dataEnd &- position else { return }
-        var current = position &- place.base
-        var inserted = position
-        var h3 = place.nextHash3
-        var h4 = place.nextHash4
-        var remaining = count
-        while remaining > 0 { // Not `for … in`: see `rebase`.
-            remaining &-= 1
-            while current >= windowSize {
-                rebase(&hash3)
-                rebase(&hash4)
-                Walk.rebase(&chains)
-                place.base &+= windowSize
-                current &-= windowSize
-            }
-            hash3[h3] = Int16(truncatingIfNeeded: current)
-            Walk.prepend(current, to: hash4[h4], in: &chains)
-            hash4[h4] = Int16(truncatingIfNeeded: current)
-            inserted &+= 1
-            current &+= 1
-            let next = load32(buffer, inserted)
-            h3 = hash(next & 0xFF_FFFF, bits: hash3Bits)
-            h4 = hash(next, bits: hash4Bits)
-        }
-        place.nextHash3 = h3
-        place.nextHash4 = h4
-        if prefetches {
-            hash3.prefetch(h3)
-            hash4.prefetch(h4)
-        }
-    }
-
-    /// Greedy parsing: take the longest match at each position (libdeflate's levels 2–4).
-    @inline(never)
-    static func parseGreedy(
-        _ buffer: RawSpan, _ start: Int, _ blockEnd: Int, _ dataEnd: Int, _ parameters: DeflateLevelParameters,
-        _ minimumMatch: Int, _ lengthSlots: Span<UInt8>,
-        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout Table,
-        _ sequences: inout MutableSpan<UInt64>, _ state: inout ChainState
-    ) -> Int {
-        var position = start
-        var place = state.place
-        var counters = state.counters
-        let depth = parameters.maxSearchDepth
-        repeat {
-            let maxLength = min(Deflate.maximumMatch, dataEnd &- position)
-            let niceLength = min(parameters.niceLength, maxLength)
-            let (length, distance) = longestMatch(
-                SingleHop.self, prefetches: true, counts: false,
-                buffer, position, bestLength: minimumMatch &- 1, maxLength: maxLength, niceLength: niceLength,
-                depth: depth, &hash3, &hash4, &chains, &place
-            )
-            // A 3-byte match far away costs about as much as its literals.
-            if length >= minimumMatch && (length > 3 || distance <= 4096) {
-                state.statistics.match(length: length, distance: distance, lengthSlots, &sequences, &counters)
-                skip(SingleHop.self, prefetches: true, buffer, position &+ 1, count: length &- 1, dataEnd: dataEnd, &hash3, &hash4, &chains, &place)
-                position &+= length
-            } else {
-                state.statistics.literal(byte(buffer, position), &counters)
-                position &+= 1
-            }
-        } while position < blockEnd && counters.count < maximumSequences
-            && !state.statistics.split.shouldEndBlock(blockStart: start, position: position, end: dataEnd)
-        state.place = place
-        state.counters = counters
-        return position
-    }
-
-    /// Lazy parsing: before taking a match, look for a better one at the next position (and with `lazy2`,
-    /// the one after), weighing a longer length against a farther distance (libdeflate's levels 5–9).
-    @inline(never)
-    static func parseLazy<Walk: ChainWalk>(
-        _ walking: Walk.Type, _ buffer: RawSpan, _ blockStart: Int, _ start: Int, _ blockEnd: Int, _ dataEnd: Int, _ parameters: DeflateLevelParameters,
-        _ minimumMatch: Int, _ lengthSlots: Span<UInt8>, lazy2: Bool,
-        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout MaskedTable<Walk.Entry>,
-        _ sequences: inout MutableSpan<UInt64>, _ state: inout ChainState
-    ) -> Int {
-        var position = start
-        let depth = parameters.maxSearchDepth
-        repeat {
-            var maxLength = min(Deflate.maximumMatch, dataEnd &- position)
-            var niceLength = min(parameters.niceLength, maxLength)
-            var (length, distance) = longestMatch(
-                Walk.self, prefetches: Walk.isLong, counts: true,
-                buffer, position, bestLength: minimumMatch &- 1, maxLength: maxLength, niceLength: niceLength,
-                depth: depth, &hash3, &hash4, &chains, &state.place
-            )
-            if length < minimumMatch || (length == 3 && distance > 8192) {
-                state.statistics.literal(byte(buffer, position), &state.counters)
-                position &+= 1
-                continue
-            }
-            position &+= 1
-            // A match at the position before `position`.
-            while true {
-                if length >= niceLength {
-                    state.statistics.match(length: length, distance: distance, lengthSlots, &sequences, &state.counters)
-                    skip(Walk.self, prefetches: Walk.isLong, buffer, position, count: length &- 1, dataEnd: dataEnd, &hash3, &hash4, &chains, &state.place)
-                    position &+= length &- 1
-                    break
-                }
-                // Half the depth for the lookahead: the first search matters more.
-                maxLength = min(Deflate.maximumMatch, dataEnd &- position)
-                niceLength = min(parameters.niceLength, maxLength)
-                let (nextLength, nextDistance) = longestMatch(
-                    Walk.self, prefetches: Walk.isLong, counts: true,
-                    buffer, position, bestLength: length &- 1, maxLength: maxLength, niceLength: niceLength,
-                    depth: depth &>> 1, &hash3, &hash4, &chains, &state.place
-                )
-                position &+= 1
-                if nextLength >= length && 4 &* (nextLength &- length) &+ (log2(distance) &- log2(nextDistance)) > 2 {
-                    state.statistics.literal(byte(buffer, position &- 2), &state.counters)
-                    length = nextLength
-                    distance = nextDistance
-                    continue
-                }
-                if lazy2 {
-                    maxLength = min(Deflate.maximumMatch, dataEnd &- position)
-                    niceLength = min(parameters.niceLength, maxLength)
-                    let (thirdLength, thirdDistance) = longestMatch(
-                        Walk.self, prefetches: Walk.isLong, counts: true,
-                        buffer, position, bestLength: length &- 1, maxLength: maxLength, niceLength: niceLength,
-                        depth: depth &>> 2, &hash3, &hash4, &chains, &state.place
-                    )
-                    position &+= 1
-                    if thirdLength >= length && 4 &* (thirdLength &- length) &+ (log2(distance) &- log2(thirdDistance)) > 6 {
-                        state.statistics.literal(byte(buffer, position &- 3), &state.counters)
-                        state.statistics.literal(byte(buffer, position &- 2), &state.counters)
-                        length = thirdLength
-                        distance = thirdDistance
-                        continue
-                    }
-                    state.statistics.match(length: length, distance: distance, lengthSlots, &sequences, &state.counters)
-                    if length > 3 {
-                        skip(Walk.self, prefetches: Walk.isLong, buffer, position, count: length &- 3, dataEnd: dataEnd, &hash3, &hash4, &chains, &state.place)
-                        position &+= length &- 3
-                    }
-                } else {
-                    state.statistics.match(length: length, distance: distance, lengthSlots, &sequences, &state.counters)
-                    skip(Walk.self, prefetches: Walk.isLong, buffer, position, count: length &- 2, dataEnd: dataEnd, &hash3, &hash4, &chains, &state.place)
-                    position &+= length &- 2
-                }
-                break
-            }
-        } while position < blockEnd && state.counters.count < maximumSequences
-            && !state.statistics.split.shouldEndBlock(blockStart: blockStart, position: position, end: dataEnd)
-        return position
     }
 
     // MARK: - Writing blocks
@@ -1254,42 +623,46 @@ struct DeflateCompressor: ~Copyable {
 
     /// Writes the block just parsed, as whichever of stored, fixed, or dynamic Huffman is smallest.
     private mutating func writeBlock(_ buffer: RawSpan, from start: Int, to end: Int, isFinal: Bool) {
-        frequencies.literalLength[256] = 1 // The end-of-block code.
+        // Unsafe: a count, of 320.
+        unsafe symbols.frequencies[256] = 1 // The end-of-block code.
 
         // Dynamic codes: literal/lengths limited to 14 bits (as libdeflate: more codes per bit flush),
         // distances to 15.
-        do {
-            var literalLengths = codes.literalLengthLengths.mutableSpan
-            var literalCodewords = codes.literalLengthCodewords.mutableSpan
-            HuffmanCodeBuilder.build(
-                frequencies: frequencies.literalLength.span.extracting(0..<286), maximumLength: 14,
-                lengths: &literalLengths, codewords: &literalCodewords
-            )
-            literalLengths[286] = 0
-            literalLengths[287] = 0
-            var distanceLengths = codes.distanceLengths.mutableSpan
-            var distanceCodewords = codes.distanceCodewords.mutableSpan
-            HuffmanCodeBuilder.build(
-                frequencies: frequencies.distance.span.extracting(0..<30), maximumLength: 15,
-                lengths: &distanceLengths, codewords: &distanceCodewords
-            )
-            distanceLengths[30] = 0
-            distanceLengths[31] = 0
-        }
-        let header = DynamicHeader(literalLengths: codes.literalLengthLengths.span, distanceLengths: codes.distanceLengths.span)
-
+        let header: DynamicHeader
         // Costs in bits, each with the 3-bit block header.
-        var extraBits = 0
-        for slot in 0..<29 {
-            extraBits &+= Int(frequencies.literalLength[257 &+ slot]) &* Int(Deflate.lengthExtraBits[slot])
-        }
-        for slot in 0..<30 {
-            extraBits &+= Int(frequencies.distance[slot]) &* Int(Deflate.distanceExtraBits[slot])
-        }
-        var dynamicCost = 3 &+ header.bitCount &+ extraBits
-        var fixedCost = 3 &+ extraBits
+        var dynamicCost: Int
+        var fixedCost: Int
         do {
-            let literalFrequencies = frequencies.literalLength.span
+            // Unsafe: the counts as spans. Safe: 286 and 30 of the 320, which nothing changes here.
+            let literalFrequencies = unsafe Span(_unsafeStart: symbols.frequencies, count: 286)
+            let distanceFrequencies = unsafe Span(_unsafeStart: symbols.frequencies + 288, count: 30)
+            do {
+                var literalLengths = codes.literalLengthLengths.mutableSpan
+                var literalCodewords = codes.literalLengthCodewords.mutableSpan
+                HuffmanCodeBuilder.build(
+                    frequencies: literalFrequencies, maximumLength: 14, lengths: &literalLengths, codewords: &literalCodewords
+                )
+                literalLengths[286] = 0
+                literalLengths[287] = 0
+                var distanceLengths = codes.distanceLengths.mutableSpan
+                var distanceCodewords = codes.distanceCodewords.mutableSpan
+                HuffmanCodeBuilder.build(
+                    frequencies: distanceFrequencies, maximumLength: 15, lengths: &distanceLengths, codewords: &distanceCodewords
+                )
+                distanceLengths[30] = 0
+                distanceLengths[31] = 0
+            }
+            header = DynamicHeader(literalLengths: codes.literalLengthLengths.span, distanceLengths: codes.distanceLengths.span)
+
+            var extraBits = 0
+            for slot in 0..<29 {
+                extraBits &+= Int(literalFrequencies[257 &+ slot]) &* Int(Deflate.lengthExtraBits[slot])
+            }
+            for slot in 0..<30 {
+                extraBits &+= Int(distanceFrequencies[slot]) &* Int(Deflate.distanceExtraBits[slot])
+            }
+            dynamicCost = 3 &+ header.bitCount &+ extraBits
+            fixedCost = 3 &+ extraBits
             let dynamicLengths = codes.literalLengthLengths.span
             let fixedLengths = fixedCodes.literalLengthLengths.span
             for symbol in 0..<286 {
@@ -1297,7 +670,6 @@ struct DeflateCompressor: ~Copyable {
                 dynamicCost &+= frequency &* Int(dynamicLengths[symbol])
                 fixedCost &+= frequency &* Int(fixedLengths[symbol])
             }
-            let distanceFrequencies = frequencies.distance.span
             let distanceLengths = codes.distanceLengths.span
             for symbol in 0..<30 {
                 let frequency = Int(distanceFrequencies[symbol])
@@ -1314,100 +686,201 @@ struct DeflateCompressor: ~Copyable {
         }
         let useDynamic = dynamicCost < fixedCost
         let blockCodes = useDynamic ? codes : fixedCodes
-        // Each match length's code and extra bits, combined: one table load and one add per match.
-        var lengthCodes = InlineArray<259, UInt32>(repeating: 0)
-        var lengthBits = InlineArray<259, UInt8>(repeating: 0)
-        do {
-            // Spans, not the fields: indexing an `InlineArray` field of a struct copies the whole array.
-            let slots = lengthSlots.span
-            let codewords = blockCodes.literalLengthCodewords.span
-            let lengths = blockCodes.literalLengthLengths.span
-            let bases = Deflate.lengthBases
-            let extraBits = Deflate.lengthExtraBits
-            for length in 3...258 {
-                let slot = Int(slots[length])
-                let codeLength = Int(lengths[257 &+ slot])
-                let extra = UInt32(length &- Int(bases[slot]))
-                lengthCodes[length] = codewords[257 &+ slot] | extra &<< UInt32(codeLength)
-                lengthBits[length] = UInt8(codeLength &+ Int(extraBits[slot]))
-            }
-        }
-        // The writer over `staging` while `sequences` is read: two stored properties, so both can be borrowed
-        // (`withWriter` would claim all of `self`).
-        var span = staging.mutableSpan
-        var writer = BitWriter(MutableRawSpan(mutating: &span), byteOffset: stagingEnd, bits: pendingBits, bitCount: pendingBitCount)
-        writer.add((isFinal ? 1 : 0) | (useDynamic ? 0b100 : 0b010), bitCount: 3)
-        if useDynamic {
-            header.write(to: &writer)
-        }
-        Self.writeSequences(
-            buffer, from: start, sequences.span.extracting(0..<sequenceCount),
+        // (Spans, not the fields: indexing an `InlineArray` field of a struct copies the whole array.)
+        symbols.set(
             literalCodewords: blockCodes.literalLengthCodewords.span, literalLengths: blockCodes.literalLengthLengths.span,
-            distanceCodewords: blockCodes.distanceCodewords.span, distanceLengths: blockCodes.distanceLengths.span,
-            lengthCodes: lengthCodes.span, lengthBits: lengthBits.span, &writer
+            distanceCodewords: blockCodes.distanceCodewords.span, distanceLengths: blockCodes.distanceLengths.span
         )
-        stagingEnd = writer.byteOffset
-        pendingBits = writer.pendingBits
-        pendingBitCount = writer.pendingBitCount
+        withWriter { writer in
+            writer.add((isFinal ? 1 : 0) | (useDynamic ? 0b100 : 0b010), bitCount: 3)
+            // Unsafe and safe as `writeSyncMarker()`: 10 bits at most.
+            if useDynamic { header.write(to: &writer) } else { unsafe writer.unsafeFlush() }
+        }
+        // Unsafe: an address in the input, and one in the staging buffer. Safe: the block's literals and matches cover `start..<end`, and the staging buffer holds
+        // the block's worst case (`hasRoom`, as the file's comment says).
+        buffer.withUnsafeBytes { input in
+            unsafe Self.writeSequences(
+                input.baseAddress! + start, sequences.base, count: sequenceCount, literals: symbols.literals, lengths: symbols.lengths, distances: symbols.distances,
+                to: staging.base, &stagingEnd, &pendingBits, &pendingBitCount
+            )
+        }
     }
 
     /// Writes a block's sequences and its end-of-block code.
     ///
-    /// The codes come as spans: reading an `InlineArray` field of a struct parameter here copied the whole
-    /// array (1.4 KB) for every literal, half of level 1's time.
-    @inline(never)
+    /// The last literals before a match, up to three, are written without asking how many: what's past them is added as no bits. How many there are is what the
+    /// writer can't predict. (As masks: a conditional load, or a choice between what was loaded and zero, LLVM makes a branch.)
+    ///
+    /// The bits are kept in locals, and the number of them has the codewords of what was added above its low 8 bits (a shift ignores them), which saves separating
+    /// the two.
+    ///
+    /// Unsafe: reads the block's bytes from `input` on, and writes its worst case, and 8 bytes more, from `offset` on.
+    ///
+    /// - Parameters:
+    ///   - literals: As ``SymbolTables/literals``, and so on.
+    @unsafe @inline(never)
     static func writeSequences(
-        _ buffer: RawSpan, from start: Int, _ sequences: Span<UInt64>,
-        literalCodewords: Span<UInt32>, literalLengths: Span<UInt8>,
-        distanceCodewords: Span<UInt32>, distanceLengths: Span<UInt8>,
-        lengthCodes: Span<UInt32>, lengthBits: Span<UInt8>, _ writer: inout BitWriter
+        _ input: UnsafeRawPointer, _ sequences: UnsafePointer<UInt64>, count sequenceCount: Int,
+        literals: UnsafePointer<UInt32>, lengths: UnsafePointer<UInt64>, distances: UnsafePointer<UInt64>,
+        to staging: UnsafeMutablePointer<UInt8>, _ offset: inout Int, _ pendingBits: inout UInt64, _ pendingBitCount: inout Int
     ) {
-        // Unsafe: unchecked flushes. Safe: the writer is the staging buffer's, checked by `hasRoom` for the
-        // block's worst case before the block began (see the file's comment).
-        precondition(literalCodewords.count == 288 && literalLengths.count == 288 && distanceCodewords.count == 32
-            && distanceLengths.count == 32 && lengthCodes.count == 259 && lengthBits.count == 259)
-        var position = start
-        // `while` loops, not `for … in`: see `rebase`.
-        let sequenceCount = sequences.count
-        var nextIndex = 0
-        while nextIndex < sequenceCount {
-            let sequence = sequences[nextIndex]
-            nextIndex &+= 1
-            var run = Int(truncatingIfNeeded: sequence & 0xFFFF_FFFF)
-            let length = Int(truncatingIfNeeded: sequence &>> 32 & 0x1FF)
-            let distance = Int(truncatingIfNeeded: sequence &>> 48)
-            // Literals, four per flush (14 bits each at most).
+        // Unsafe: loads of the block's bytes and sequences, and of entries of the tables. Safe: a byte is below 257, and a symbol, of 5 bits, below 32.
+        var input = unsafe input
+        var output = unsafe UnsafeMutableRawPointer(staging) + offset
+        var bits = pendingBits
+        var bitCount = UInt64(truncatingIfNeeded: pendingBitCount)
+        var sequence = unsafe sequences
+        let last = unsafe sequences + (sequenceCount &- 1)
+        while true {
+            let item = unsafe SequenceItem(bits: sequence.pointee)
+            var run = item.run
+            // Four per flush: 14 bits each at most.
             while run >= 4 {
-                var offset = 0
-                while offset < 4 {
-                    let literal = Int(byte(buffer, position &+ offset))
-                    writer.add(UInt64(literalCodewords[literal]), bitCount: Int(literalLengths[literal]))
-                    offset &+= 1
-                }
-                unsafe writer.unsafeFlush()
-                position &+= 4
+                let first = unsafe literals[Int(input.load(as: UInt8.self))]
+                let second = unsafe literals[Int(input.load(fromByteOffset: 1, as: UInt8.self))]
+                let third = unsafe literals[Int(input.load(fromByteOffset: 2, as: UInt8.self))]
+                let fourth = unsafe literals[Int(input.load(fromByteOffset: 3, as: UInt8.self))]
+                add(first, &bits, &bitCount)
+                add(second, &bits, &bitCount)
+                add(third, &bits, &bitCount)
+                add(fourth, &bits, &bitCount)
+                unsafe flush(&output, &bits, &bitCount)
+                unsafe input += 4
                 run &-= 4
             }
-            while run > 0 {
-                let literal = Int(byte(buffer, position))
-                writer.add(UInt64(literalCodewords[literal]), bitCount: Int(literalLengths[literal]))
-                position &+= 1
-                run &-= 1
+            if unsafe sequence == last { // Literals alone.
+                while run > 0 {
+                    add(unsafe literals[Int(input.load(as: UInt8.self))], &bits, &bitCount)
+                    unsafe input += 1
+                    run &-= 1
+                }
+                break
             }
-            unsafe writer.unsafeFlush()
-            guard length != 0 else { continue }
-            // A match: the length's code and extra bits from the table, then the distance's, at most 48 bits.
-            writer.add(UInt64(lengthCodes[length]), bitCount: Int(lengthBits[length]))
-            let slot = distanceSlot(distance)
-            let extraBits = slot < 4 ? 0 : (slot &>> 1) &- 1
-            let base = slot < 4 ? slot &+ 1 : ((2 | slot & 1) &<< extraBits) &+ 1
-            writer.add(UInt64(distanceCodewords[slot]) | UInt64(distance &- base) &<< UInt64(distanceLengths[slot]),
-                       bitCount: Int(distanceLengths[slot]) &+ extraBits)
-            unsafe writer.unsafeFlush()
-            position &+= length
+            // (A match is three bytes at least, so these are in the block.)
+            let first = unsafe literals[Int(input.load(as: UInt8.self))]
+            let second = unsafe literals[Int(input.load(fromByteOffset: 1, as: UInt8.self))]
+            let third = unsafe literals[Int(input.load(fromByteOffset: 2, as: UInt8.self))]
+            add(first & UInt32(truncatingIfNeeded: (0 &- run) &>> 63), &bits, &bitCount)
+            add(second & UInt32(truncatingIfNeeded: (1 &- run) &>> 63), &bits, &bitCount)
+            add(third & UInt32(truncatingIfNeeded: (2 &- run) &>> 63), &bits, &bitCount)
+            unsafe flush(&output, &bits, &bitCount)
+            // The match: 47 bits at most.
+            let length = unsafe lengths[item.lengthSymbol]
+            let distance = unsafe distances[item.distanceSymbol]
+            bits |= (length & 0xFFFF | (UInt64(truncatingIfNeeded: item.length) &- (length &>> 16 & 0xFFFF)) &<< (length &>> 32)) &<< bitCount
+            bitCount &+= length &>> 40
+            bits |= (distance & 0xFFFF | (UInt64(truncatingIfNeeded: item.distance) &- (distance &>> 16 & 0xFFFF)) &<< (distance &>> 32)) &<< bitCount
+            bitCount &+= distance &>> 40
+            unsafe flush(&output, &bits, &bitCount)
+            unsafe input += run &+ item.length
+            unsafe sequence += 1
         }
-        writer.add(UInt64(literalCodewords[256]), bitCount: Int(literalLengths[256]))
-        unsafe writer.unsafeFlush()
+        unsafe flush(&output, &bits, &bitCount)
+        add(unsafe literals[256], &bits, &bitCount)
+        unsafe flush(&output, &bits, &bitCount)
+        offset = unsafe output - UnsafeMutableRawPointer(staging)
+        pendingBits = bits
+        pendingBitCount = Int(truncatingIfNeeded: bitCount)
+    }
+
+    /// Adds a literal's entry. (The count's upper bits are anything until the next flush.)
+    @inline(__always)
+    private static func add(_ literal: UInt32, _ bits: inout UInt64, _ bitCount: inout UInt64) {
+        bits |= UInt64(literal &>> 8) &<< bitCount
+        bitCount &+= UInt64(literal)
+    }
+
+    /// Stores the bits' whole bytes, of 63 bits at most.
+    ///
+    /// Unsafe: stores 8 bytes at `output`.
+    @unsafe @inline(__always)
+    private static func flush(_ output: inout UnsafeMutableRawPointer, _ bits: inout UInt64, _ bitCount: inout UInt64) {
+        unsafe output.storeBytes(of: bits.littleEndian, as: UInt64.self)
+        unsafe output += Int(truncatingIfNeeded: bitCount &>> 3 & 7)
+        bits &>>= bitCount & 0x38
+        bitCount &= 7
+    }
+}
+
+/// A run of literals, and the match after it: what the parsers write and the block writer reads.
+struct SequenceItem {
+    /// The run's length in bits 0–19 (a block is under 2^19 bytes), the match's in bits 20–28, its symbol less 257 in bits 29–33, the distance's symbol in bits
+    /// 34–38, and the distance in bits 48–63. The block's last run has nothing above it.
+    let bits: UInt64
+
+    @inline(__always)
+    init(bits: UInt64) { self.bits = bits }
+
+    @inline(__always)
+    init(run: Int, length: Int = 0, lengthSymbol: Int = 0, distanceSymbol: Int = 0, distance: Int = 0) {
+        bits = UInt64(truncatingIfNeeded: run | length &<< 20 | lengthSymbol &<< 29 | distanceSymbol &<< 34 | distance &<< 48)
+    }
+
+    var run: Int { @inline(__always) get { Int(truncatingIfNeeded: bits & 0xF_FFFF) } }
+    var length: Int { @inline(__always) get { Int(truncatingIfNeeded: bits &>> 20 & 0x1FF) } }
+    var lengthSymbol: Int { @inline(__always) get { Int(truncatingIfNeeded: bits &>> 29 & 0x1F) } }
+    var distanceSymbol: Int { @inline(__always) get { Int(truncatingIfNeeded: bits &>> 34 & 0x1F) } }
+    var distance: Int { @inline(__always) get { Int(truncatingIfNeeded: bits &>> 48) } }
+}
+
+/// What's counted and written for each symbol of a block, in one allocation.
+@safe
+struct SymbolTables: ~Copyable {
+    private let memory = CodecWorkspace(byteCount: 3136, zeroed: false)
+
+    // Unsafe, all of these: addresses in the allocation. Safe: the offsets and sizes below are within its 3,136 bytes, each aligned.
+
+    /// How often each symbol was used: 288 literals and lengths, then 32 distances.
+    var frequencies: UnsafeMutablePointer<UInt32> { @inline(__always) get { unsafe memory.pointer(0, as: UInt32.self) } }
+    /// For each distance symbol (32) its codeword in bits 0–15, its first distance in bits 16–31, the codeword's length in bits 32–39, and above that its length with
+    /// the extra bits.
+    var distances: UnsafeMutablePointer<UInt64> { @inline(__always) get { unsafe memory.pointer(1280, as: UInt64.self) } }
+    /// The same for each length symbol, less 257, and the match's length.
+    var lengths: UnsafeMutablePointer<UInt64> { @inline(__always) get { unsafe memory.pointer(1536, as: UInt64.self) } }
+    /// Each literal's codeword above its length, which is in the low 8 bits; the same for the end of the block (257).
+    var literals: UnsafeMutablePointer<UInt32> { @inline(__always) get { unsafe memory.pointer(1792, as: UInt32.self) } }
+    /// Each match length's symbol, less 257 (259).
+    var lengthSlots: UnsafeMutablePointer<UInt8> { @inline(__always) get { unsafe memory.pointer(2820, as: UInt8.self) } }
+
+    /// Eight bytes from ``lengthSlots`` on this far that are no table's: where the parsers put, and find, what isn't wanted instead of a table's entry.
+    static var unusedOffset: Int { 284 }
+
+    init() {
+        // Unsafe: initializing the slots. Safe: 259 of them, and the lengths below are 3 through 258.
+        unsafe lengthSlots.initialize(repeating: 0, count: 259)
+        for slot in 0..<28 {
+            for length in Int(Deflate.lengthBases[slot])..<Int(Deflate.lengthBases[slot &+ 1]) {
+                unsafe lengthSlots[length] = UInt8(slot)
+            }
+        }
+        unsafe lengthSlots[258] = 28 // 258 has its own symbol, not 227 + 31.
+        clearFrequencies()
+    }
+
+    mutating func clearFrequencies() {
+        // Unsafe: 320 counts.
+        unsafe frequencies.initialize(repeating: 0, count: 320)
+    }
+
+    /// Makes what's written from a block's codes.
+    @inline(__always)
+    mutating func set(literalCodewords: Span<UInt32>, literalLengths: Span<UInt8>, distanceCodewords: Span<UInt32>, distanceLengths: Span<UInt8>) {
+        precondition(literalCodewords.count == 288 && literalLengths.count == 288 && distanceCodewords.count == 32 && distanceLengths.count == 32)
+        // Unsafe: stores to the tables. Safe: 257 literals, 29 lengths, and 30 distances.
+        for literal in 0..<257 {
+            unsafe literals[literal] = literalCodewords[literal] &<< 8 | UInt32(literalLengths[literal])
+        }
+        for slot in 0..<29 {
+            unsafe lengths[slot] = Self.entry(literalCodewords[257 &+ slot], literalLengths[257 &+ slot], Deflate.lengthBases[slot], Deflate.lengthExtraBits[slot])
+        }
+        for slot in 0..<30 {
+            unsafe distances[slot] = Self.entry(distanceCodewords[slot], distanceLengths[slot], Deflate.distanceBases[slot], Deflate.distanceExtraBits[slot])
+        }
+    }
+
+    @inline(__always)
+    private static func entry(_ codeword: UInt32, _ length: UInt8, _ base: UInt16, _ extraBits: UInt8) -> UInt64 {
+        UInt64(codeword) | UInt64(base) &<< 16 | UInt64(length) &<< 32 | (UInt64(length) &+ UInt64(extraBits)) &<< 40
     }
 }
 

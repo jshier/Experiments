@@ -54,6 +54,18 @@ public final class AsyncClient: Sendable {
 
     deinit { mailbox.leave(.stop) }
 
+    /// Runs tasks on the client's own thread, between what it does for them: a request then costs no thread's waking, which is half of a small one's CPU time.
+    ///
+    /// ```swift
+    /// try await withTaskExecutorPreference(client.executor) {
+    ///     for url in urls { try await store(client.response(to: url, options)) }
+    /// }
+    /// ```
+    ///
+    /// For tasks that do little beside their requests, any number of them. What they do holds up all that the client does, so anything that computes for more than some microseconds
+    /// belongs elsewhere, and so does a call that blocks: one that waits for this very thread never ends. They go on after the client is gone, on the threads they'd have without this.
+    public var executor: any TaskExecutor { mailbox }
+
     /// Requests `url`, and whatever it redirects to if `options` say so, and gives the last response whole.
     ///
     /// Any response with a head is one, whatever its status: 404 isn't an error here. One without (HTTP/0.9) always is.
@@ -197,7 +209,7 @@ final class AsyncClientLoop: ParallelSupply {
         let loop = AsyncClientLoop(mailbox, client, enoughByteCount: limits.bodyWindow / 4, maximumPausedCount: maximumPausedCount)
         client.run(loop)
         mailbox.close(.cancelled)
-        loop.willWait()
+        loop.wakeTasks()
     }
 
     func nextTransfer() -> ParallelNext {
@@ -242,7 +254,12 @@ final class AsyncClientLoop: ParallelSupply {
 
     func didAbandon(_ transfer: ParallelTransfer) { didEnd(Self.request(of: transfer), .cancelled) }
 
-    func willWait() {
+    func willWait() -> Bool {
+        wakeTasks()
+        return mailbox.runJobs()
+    }
+
+    private func wakeTasks() {
         if !newHeads.isEmpty {
             for request in newHeads { request.giveHead() }
             newHeads.removeAll(keepingCapacity: newHeads.capacity <= 1000)

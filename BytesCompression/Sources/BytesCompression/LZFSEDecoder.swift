@@ -207,9 +207,9 @@ public struct LZFSEDecoder: ~Copyable {
         // at `base` or later (checked).
         var bits = try unsafe LZFSEReverseBits(stream, end: end, padding: header.lmdBits)
         let (lTable, mTable, dTable) = unsafe tables
-        var lState = header.lState
-        var mState = header.mState
-        var dState = header.dState
+        try bits.reload()
+        // The next match's three entries, loaded as soon as their states are known, before anything is copied.
+        var lEntry = unsafe lTable[header.lState], mEntry = unsafe mTable[header.mState], dEntry = unsafe dTable[header.dState]
         var literal = unsafe UnsafeRawPointer(literals)
         let literalEnd = unsafe UnsafeRawPointer(literalEnd)
         var op = unsafe output
@@ -219,23 +219,21 @@ public struct LZFSEDecoder: ~Copyable {
         var distance = 0 // The previous distance: none yet, which no match may use.
         var remaining = header.matchCount
         while remaining > 0 {
-            // L, M, and D take at most 14, 17, and 23 bits: one refill.
+            // L, M, and D take at most 14, 17, and 23 bits: one refill. (A shift takes the low 6 bits of its count: an entry's, where the number of bits is, or its
+            // complement's, which are 63 less that.)
+            let lValue = (bits.bits &>> 1) &>> ~lEntry, mBits = bits.bits &<< lEntry
+            let mValue = (mBits &>> 1) &>> ~mEntry, dBits = mBits &<< mEntry
+            let dValue = (dBits &>> 1) &>> ~dEntry
+            bits.bits = dBits &<< dEntry
+            bits.count &-= Int(truncatingIfNeeded: (lEntry &+ mEntry &+ dEntry) & 0xFF)
+            let lExtra = lEntry &>> 8, mExtra = mEntry &>> 8, dExtra = dEntry &>> 8
+            let literalLength = Int(truncatingIfNeeded: lEntry &>> 32 &+ lValue & ~(.max &<< lExtra))
+            let matchLength = Int(truncatingIfNeeded: mEntry &>> 32 &+ mValue & ~(.max &<< mExtra))
+            let newDistance = Int(truncatingIfNeeded: dEntry &>> 32 &+ dValue & ~(.max &<< dExtra))
             try bits.reload()
-            let lEntry = unsafe lTable[lState]
-            let lValue = bits.read(Int(truncatingIfNeeded: lEntry & 0xFF))
-            let lExtra = Int(truncatingIfNeeded: lEntry &>> 8) & 0xFF
-            lState = Int(truncatingIfNeeded: lEntry &>> 16) & 0xFFFF &+ lValue &>> lExtra
-            let literalLength = Int(truncatingIfNeeded: lEntry &>> 32) &+ lValue & (1 &<< lExtra &- 1)
-            let mEntry = unsafe mTable[mState]
-            let mValue = bits.read(Int(truncatingIfNeeded: mEntry & 0xFF))
-            let mExtra = Int(truncatingIfNeeded: mEntry &>> 8) & 0xFF
-            mState = Int(truncatingIfNeeded: mEntry &>> 16) & 0xFFFF &+ mValue &>> mExtra
-            let matchLength = Int(truncatingIfNeeded: mEntry &>> 32) &+ mValue & (1 &<< mExtra &- 1)
-            let dEntry = unsafe dTable[dState]
-            let dValue = bits.read(Int(truncatingIfNeeded: dEntry & 0xFF))
-            let dExtra = Int(truncatingIfNeeded: dEntry &>> 8) & 0xFF
-            dState = Int(truncatingIfNeeded: dEntry &>> 16) & 0xFFFF &+ dValue &>> dExtra
-            let newDistance = Int(truncatingIfNeeded: dEntry &>> 32) &+ dValue & (1 &<< dExtra &- 1)
+            lEntry = unsafe lTable[Int(truncatingIfNeeded: (lEntry &>> 16) & 0xFFFF &+ lValue &>> lExtra)]
+            mEntry = unsafe mTable[Int(truncatingIfNeeded: (mEntry &>> 16) & 0xFFFF &+ mValue &>> mExtra)]
+            dEntry = unsafe dTable[Int(truncatingIfNeeded: (dEntry &>> 16) & 0xFFFF &+ dValue &>> dExtra)]
             if newDistance != 0 { distance = newDistance }
             remaining &-= 1
 
@@ -407,61 +405,60 @@ struct LZFSEBlockHeader {
 /// A backward bitstream: bytes are read from the end toward the start, bits from the most significant down.
 /// The last byte's top `padding` bits (0 through 8) are zeros the encoder added.
 ///
-/// The container holds the 8 bytes at `position`; `consumed` counts the bits used from its top. Reading past
-/// the stream's start is allowed into the 8 bytes before it (the header or another stream, always there) and
-/// reported by ``isValid``; reloads that would go further throw.
+/// The unread bits are at the top of `bits`, `count` of them; the bytes below `position` come next. A refill adds bits under the ones that are left, so what's read
+/// next doesn't wait for its load, as it did when a refill loaded the 8 bytes around the place reached.
+///
+/// Reading past the stream's start is allowed into the bytes before it (the block's header, of at least 32 bytes, always there) and reported by ``isValid``;
+/// refills that would go further throw.
 @safe
 struct LZFSEReverseBits {
-    var container: UInt64
-    var consumed: Int
+    var bits: UInt64
+    var count: Int
     var position: UnsafeRawPointer
     let start: UnsafeRawPointer
-    /// The lowest position a reload may load from: 8 bytes before `start`.
-    let floor: UnsafeRawPointer
 
-    /// Starts reading the stream from `start` to `end`.
+    /// Starts reading the stream from `start` to `end`, with at least 48 unread bits.
     ///
-    /// - Precondition: The 8 bytes before `start` are readable.
-    /// - Throws: ``BytesError/invalidValue`` if the stream is too short for its padding, or the padding bits
-    ///   aren't 0.
+    /// - Precondition: The 16 bytes before `start` are readable.
+    /// - Throws: ``BytesError/invalidValue`` if the padding bits aren't 0.
     @unsafe @inline(__always)
     init(_ start: UnsafeRawPointer, end: UnsafeRawPointer, padding: Int) throws(BytesError) {
-        // Unsafe: an 8-byte load ending at `end`, and pointers 8 bytes before `start`. Safe: the stream's start
-        // has 8 readable bytes before it (the caller's precondition), so the load is within the input.
         unsafe self.start = start
-        unsafe floor = start - 8
-        unsafe position = end - 8
-        container = UInt64(littleEndian: unsafe position.loadUnaligned(as: UInt64.self))
-        consumed = padding
-        // A stream shorter than 8 bytes is read from the bytes before it too, as the reference reads short
-        // literal streams; ``isValid`` reports whether that went past its start.
-        guard padding == 0 || container &>> UInt64(64 &- padding) == 0 else { throw .invalidValue }
+        unsafe position = end
+        bits = 0
+        count = 0
+        try reload()
+        // (A shift by 1, then by `63 − padding`: none by 64 for no padding.)
+        guard (bits &>> 1) &>> UInt64(truncatingIfNeeded: 63 &- padding) == 0 else { throw .invalidValue }
+        _ = read(padding)
     }
 
     /// The next `count` bits, 0 through 56.
     @inline(__always)
-    mutating func read(_ count: Int) -> Int {
-        BackwardBits.read(count, from: container, consumed: &consumed)
+    mutating func read(_ width: Int) -> Int {
+        let value = (bits &>> 1) &>> UInt64(truncatingIfNeeded: 63 &- width)
+        bits &<<= UInt64(truncatingIfNeeded: width)
+        count &-= width
+        return Int(truncatingIfNeeded: value)
     }
 
-    /// Refills the container to at least 57 unread bits.
+    /// Adds bytes until at least 56 bits are unread.
     ///
-    /// - Throws: ``BytesError/invalidValue`` if the stream was overrun by more than the 8 bytes before it.
+    /// - Throws: ``BytesError/invalidValue`` if the stream was overrun: a valid one's position is at most 7 bytes before its start.
     @inline(__always)
     mutating func reload() throws(BytesError) {
-        // Unsafe: an 8-byte load. Safe: at or above `floor`, and at or below the previous position, so within
-        // the stream or the 8 readable bytes before it.
-        let next = unsafe position - (consumed &>> 3)
-        guard likely(unsafe next >= floor) else { throw .invalidValue }
-        unsafe position = next
-        consumed &= 7
-        container = UInt64(littleEndian: unsafe next.loadUnaligned(as: UInt64.self))
+        // Unsafe: an 8-byte load. Safe: at most 16 bytes before the stream's start, which are readable, and below its end.
+        guard likely(unsafe position - start >= -8) else { throw .invalidValue }
+        bits |= UInt64(littleEndian: unsafe (position - 8).loadUnaligned(as: UInt64.self)) &>> UInt64(truncatingIfNeeded: count)
+        // The whole bytes that fit under the unread bits: `count` becomes 56 through 63.
+        unsafe position -= (63 &- count) &>> 3
+        count |= 56
     }
 
     /// Whether every bit read was in the stream.
     var isValid: Bool {
         // Unsafe: a distance between pointers into the input.
-        unsafe (position - start) &* 8 &+ 64 >= consumed
+        unsafe (position - start) &* 8 &+ count >= 0
     }
 }
 

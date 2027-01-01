@@ -110,8 +110,10 @@ public final class TemporaryDirectory: Sendable {
         _ = try? ExternalTool.run("/usr/bin/chflags", ["-R", "nouchg,nouappnd", path])
         // (Not `chmod -R -N`: it opens what it changes, and waits for ever at a named pipe.)
         _ = try? ExternalTool.run("/usr/bin/find", [path, "(", "-type", "f", "-o", "-type", "d", ")", "-exec", "/bin/chmod", "-N", "{}", "+"])
-        _ = try? ExternalTool.run("/bin/chmod", ["-R", "u+w", path])
-        try? FileManager.default.removeItem(at: url)
+        // (All three: a folder its owner may not list, as a cancelled extraction can leave one, keeps what's in it.)
+        _ = try? ExternalTool.run("/bin/chmod", ["-R", "u+rwx", path])
+        // (Not `FileManager` again: it names what it removes by its whole path, which can be longer than `PATH_MAX` in a deep tree.)
+        _ = try? ExternalTool.run("/bin/rm", ["-rf", path])
     }
 }
 

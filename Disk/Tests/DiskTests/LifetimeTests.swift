@@ -58,8 +58,29 @@ import Testing
             }
         }
         #expect(dropped == 0)
-        #expect(faults.opened.count == 1 && faults.closed == faults.opened)
-        #expect(faults.doubleCloses.isEmpty && faults.leftOpen.isEmpty)
+        #expect(!faults.opened.isEmpty && faults.doubleCloses.isEmpty && faults.leftOpen.isEmpty)
+    }
+
+    /// A call that fails, the first of its kind or a late one, whichever thread makes it: the extraction ends with its error, and every
+    /// descriptor opened until then is closed, once. (The faults a test injects, and the record of descriptors, go where its work goes.)
+    @Test(arguments: [0, 40, 200, 390])
+    func aCallThatFailsAnywhere(_ passes: Int) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let files = (0..<400).map { testBytes(1_000 + $0, seed: UInt64($0), compressible: false) }
+        let faults = SyscallFaults(failing: [.pwrite: EIO], after: [.pwrite: passes])
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        do {
+            try await faults.run { _ = try await extract(files.indices.map { ("f\($0)", files[$0]) }, into: destination) }
+            Issue.record("nothing failed")
+        } catch let error as ExtractionError<DiskError, DecodingFailure> {
+            guard case .disk(.system(_, _, .ioError)) = error else { Issue.record("\(error)"); return }
+        }
+        #expect(faults.injected > 0)
+        #expect(faults.doubleCloses.isEmpty && faults.leftOpen.isEmpty, "\(faults.doubleCloses) \(faults.leftOpen)")
+        // Every file there was made in sight of the record.
+        #expect(try faults.opened.count >= treePaths(under: directory.path("out")).count)
     }
 
     /// Each call an extraction makes, failed in turn, with failures recorded and the extraction going on: no

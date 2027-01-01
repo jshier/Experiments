@@ -1,9 +1,9 @@
 # swerf's actions.
 
-# `-internalize-at-link`: as swurl's (its RESULTS.md, "Launching"): the linker can drop what nothing uses.
+# `Tools/build-cli` has what makes a launch quick, and says why (the numbers: RESULTS.md, "Launching"). `swift build -c release` gives the same program without it.
 [tasks.build]
 description = "Build the release program"
-run = "swift build -c release --product swerf -Xswiftc -Xfrontend -Xswiftc -internalize-at-link"
+run = "../Tools/build-cli . swerf --without swiftos"
 
 [tasks.test]
 description = "Run the tests; those beside iperf3 (brew's) are skipped without it"

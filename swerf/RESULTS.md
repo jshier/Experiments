@@ -2,6 +2,19 @@
 
 `./compare` makes the first table (`mise run compare`), `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2027-01-01: launching (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5)
+
+A launch is mostly dyld looking up the symbols a program imports (`../LESSONS.md`, "What a launch costs, symbol by symbol"). `mise run build` is `Tools/build-cli` now, which links with optimization across the whole program, and the argument parser neither reflects nor decodes unless a package asks for it (`DynamicParsing` and `Codable`, `../NativeArchives/ARCHITECTURE.md`). 61 starts in turns by `posix_spawn`, without a shell; the least, and in brackets the median. Both programs stripped and signed with the hardened runtime.
+
+| `--version` | 1.0.0 | now | |
+|---|--:|--:|--:|
+| M instructions | 31.0 | **21.6** | −30% |
+| ms | 2.75 (3.02) | **1.88** (2.06) | −32% |
+| Symbols looked up | 1,197 | **592** | |
+| Size, MB | 2.48 | **1.40** | |
+
+BytesJSON's `Encoder` and `Decoder`, which nothing here uses, were 160 of the symbols. 485 command lines give the same output and exit codes as 1.0.0.
+
 ## 2026-12-31: against iperf3 3.22.2 on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3 to 4)
 
 `./compare`, two passes of five rounds of a second each, over loopback, both ends the same program; medians. CPU time is what the system counts for each process, for each GB received, the mean of both passes. iperf3 before the arrow, swerf after it.

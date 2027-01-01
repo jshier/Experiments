@@ -3,7 +3,7 @@ public import BytesAsync
 public import BytesCompression
 
 /// An archive in memory (a mapping), as the engine reads one item's compressed stream in it: for a large item that several tasks decode
-/// (``ParallelStreamSource/makeShare(of:in:format:lanes:on:into:expectedSize:budget:)``).
+/// (``ParallelStreamSource/makeShare(of:in:format:lanes:on:into:expectedSize:budget:heldBlocks:)``).
 @safe
 public struct MappedBlockStage<Failure: BlockDecodingFailure>: BlockReadingStage, @unchecked Sendable {
     // Unchecked: the pointer, to bytes that nobody writes.

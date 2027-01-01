@@ -52,6 +52,10 @@ enum SendingSimulation {
         configuration.streamSendBuffer = pick([3000, 16 << 10, 100_000, 1 << 20])
         configuration.maximumStreamSendBuffer = configuration.streamSendBuffer * pick([1, 8])
         configuration.maximumDatagramByteCount = pick([1200, 1452, 9000])
+        // (With a fifth of the datagrams lost each way, one pair of probes in four gets no answer. Each pair waits twice as long as the one before, so 30 s without a word are over after seven
+        // of them or fewer, which one run in some thousands has: seed 956. That's what the timeout is for, and no fault; without it a client that stops asking shows all the same, as a run
+        // that never ends.)
+        configuration.idleTimeout = 0
         configuration.reliableResets = .current
         network.delay = pick([50_000, 1_000_000, 5_000_000, 50_000_000])
         network.jitter = pick([0, 0, network.delay / 4, network.delay * 2])
@@ -180,7 +184,7 @@ enum SendingSimulation {
 }
 
 @Suite struct SendingSimulationTests {
-    @Test(arguments: 1...60 as ClosedRange<UInt64>) func random(seed: UInt64) {
+    @Test(arguments: Array(1...60 as ClosedRange<UInt64>) + [956]) func random(seed: UInt64) {
         #expect(SendingSimulation.simulate(seed) == nil)
     }
 }

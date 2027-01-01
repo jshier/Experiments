@@ -1093,8 +1093,13 @@ offset  size  field
 16      ...   attr_bytes          for the inline types, the compressed data
 ```
 
-The whole attribute may be at most 3,802 bytes (`MAX_DECMPFS_XATTR_SIZE`). Apple's tools stop sooner: they put data
-inline only when the attribute, header included, is at most **3,584** bytes.
+The whole attribute may be at most **3,802** bytes (`MAX_DECMPFS_XATTR_SIZE`): one of 3,803 can be set, without an error,
+and the file then reads as nonsense. Apple's tools stop sooner: they put data inline only when the attribute, header
+included, is at most 3,584 bytes.
+
+An inline file isn't always smaller on the disk. APFS keeps an extended attribute in the file's own record only up to
+128 bytes; a longer one takes blocks of its own. So a file of one block (4 KiB) whose attribute is longer than that takes
+as much space as it would plain.
 <!-- src: xnu bsd/sys/decmpfs.h (decmpfs_disk_header: compression_magic, compression_type, uncompressed_size (little-endian, packed); DECMPFS_MAGIC 0x636d7066 /* cmpf */; MAX_DECMPFS_XATTR_SIZE 3802; DECMPFS_XATTR_NAME "com.apple.decmpfs"); Disk/Sources/Disk/Decmpfs.swift (header comment: "fpmc" (the magic 'cmpf', little-endian) | type u32 | uncompressed size u64 | [inline data]"); NativeAEA/FORMAT.md section 3 ("Inline (type 13) when the attribute, header included, is at most 3,584 bytes: 88,006 files") -->
 
 The executable of macOS's Calculator (a system file, flags `0x80020`) has a 16-byte attribute with magic `0x636d7066`,
@@ -1528,11 +1533,11 @@ default this one's, and the defaults that depend on the machine come from it; wh
 | `progress` | `nil` | An `ExtractionProgress` the client polls |
 | `collectsTimings` | `false` | Time each kind of writer work, for the report |
 | `queueCapacity`, `queuePathBytes` | 16,384 jobs, 4 MiB | Back-pressure |
-| `preparedFiles`, `preparedBytes` | 16 files, 512 KiB | Small files made together in one lane job (section 5) |
+| `waitingBytes` | a 64th of the memory, 64 MiB to 1 GiB | Finished files that may wait for the file system (section 5) |
+| `restoresTimestamps` | `true` | Give everything the times its archive has for it, or the time it's made at |
 | `stagingCapacity` | 1 MiB | The largest file gathered from several writes before it is written |
 
-The path bytes of the queue and the two rows about prepared files can't be set from outside the package: no client
-needs to.
+The path bytes of the queue can't be set from outside the package: no client needs to.
 <!-- src: Disk/Sources/Disk/Extraction.swift `ExtractionSettings` (defaults, access levels, `init(resources:)`, `strippedComponents`); Disk/Sources/Disk/Progress.swift `DiskDefaults`; Disk/RESULTS.md "2026-12-18: the passes' claims spread, and a width of their own" -->
 
 #### 1.4 How a format plugs in
@@ -2195,8 +2200,14 @@ The forms, as `Storage.compressed(StoragePolicy)` writes them:
 
 | Form | Where | Chunks | When it pays |
 |---|---|---|---|
-| Inline | the `com.apple.decmpfs` attribute: a 16-byte header, then one 64 KiB chunk | one, if the attribute fits 3,584 bytes | stored bytes under 93% of the file's |
-| Fork | `com.apple.ResourceFork`: a table of `chunks + 1` little-endian offsets, then each chunk compressed alone (or a raw marker and the bytes) | 64 KiB each | the fork under 93% (or, for `xip`, its 4 KiB blocks at most 4/5 of the file's) |
+| Inline | the `com.apple.decmpfs` attribute: a 16-byte header, then one 64 KiB chunk | one, if the attribute fits: 128 bytes for a file of one block, 3,802 for a larger one | it always does then: a block or more is saved |
+| Fork | `com.apple.ResourceFork`: a table of `chunks + 1` little-endian offsets, then each chunk compressed alone (or a raw marker and the bytes) | 64 KiB each | the fork under 93% of the file's bytes, and at least a block less (or, for `xip`, its 4 KiB blocks at most 4/5 of the file's) |
+
+Apple's `aa extract` counts bytes, not blocks, and stores every file inline whose bytes get fewer. Of Xcode's 126,000
+compressed files that's half for nothing: they take the block they would take plain, two system calls more to write, and a
+decompression to read. Counting blocks leaves 61,000 compressed, takes 2% less of the disk, and saves a sixth of the
+extraction's time.
+<!-- src: Disk/RESULTS.md "2026-12-05" and "2027-01-01: files and decoding at once" point 1 (60,687 files for 125,890, 4,147.8 MB of blocks for 4,246.9, 1.3 s less of 8.5 to 9.1) -->
 
 Whether a fork pays counts all of it: table, chunks, and, for zlib's Resource Manager layout (type 4), its 256-byte
 header and 50-byte resource map (the kernel refuses a fork without the map: `EINVAL`). Whether to compress is decided on
@@ -2407,25 +2418,38 @@ alone the number matters little: passes of 4, 6, and 8 workers took 160, 158, an
 <!-- src: Disk/RESULTS.md "2026-12-30: five lanes and six passes, again" (passes over directories, 4, 6, 8: 160, 158, 159 ms); "2026-12-18: the passes' claims spread, and a width of their own" (the thread table; "The `.xip`'s pass, spread: width 3 4.5–4.8 s, 4 3.6 s, 5 3.0–3.1 s, **6 2.8 s**, 7 3.3–3.7 s"; "SDK tar.gz 163–181 ms at 5, 179–206 at 6"); Disk/Sources/Disk/Progress.swift `DiskDefaults.passWidth` doc comment -->
 <!-- src: Disk/RESULTS.md "2026-11-20: the package" §"Writers and the file-system width (`syscalls` baseline, p50 of 3, under load)" (both tables; "Writers at width min(6, writers): 1: 1,555 ms; 2: 890; 4: 479; 8: 520; 16: 485; 24: 499; 32: 493"; "more writers than the width only help when there's CPU work"; "Both agree with NativeAEA on Xcode (width 4: 11.2 s, 6: 9.9 s, 8: 10.5 s, 12: 11.3 s)"); Disk/Sources/Disk/Progress.swift `DiskDefaults.fileSystemWidth` doc comment (5 "the fastest or equal to it plain, compressed, and quarantined"; "Other machines aren't measured"); NativeAEA/XIP-REPORT.md (width table for xip) -->
 
-#### 5.4 Prepared files: one lane job for sixteen small files
+#### 5.4 Prepared files: writers that don't wait for the file system
 
-A lane job has a fixed cost: the submit, the wake, the continuation, and Dispatch's four system calls. For a 2 KB file
-that overhead exceeds the file's own four system calls. **Prepared files** amortize it. A whole file of up to a batch (1
-MiB) is compressed *on the writer* and copied, with its path, into the writer's arena. Up to 16 files or 512 KiB are
-then made together in one lane job (create, write, attributes, close each). The writer makes them when it holds as many
-as it keeps, when the queue has no job ready, and before any job that isn't prepared (which might wait).
+Think of an archive like Xcode's: a hundred thousand small files, then a few thousand large ones. The small files cost
+the cores little and the file system a lot; the large ones are the other way around. If a writer waits until its file is
+on the disk before it decompresses the next one, each half of the extraction waits for the other: first the cores are idle
+because every writer waits for a lane, then the lanes are idle because no writer has finished anything. An M3 Ultra used
+less than a quarter of its cores for two thirds of Xcode's extraction that way.
 
-Bigger batches don't pay: batches of 64 files save about 3,000 of 84,000 system calls on 20,000 files, but make
-single-writer extraction 8 to 10% slower. So the defaults are 16 files and 512 KiB.
+So a writer doesn't wait. A whole file of up to 1 MiB is compressed *on the writer* and copied, with its path and all that
+making it needs, into the writer's **block** of memory, as a record. The writer publishes the record and goes on with the
+next job; a lane takes it and makes the file, with nobody waiting. These are **prepared files**. The cores run ahead of
+the file system through the small files, and the file system catches up while the cores work on the large ones.
 
-Batching has a trap: **whoever batches work must let a waiter take the batch.** A writer holds a
-prepared file while its source writes another (which may wait for anything). If the *planner* is waiting for that held
-file (a replacement of the same name) while the writer's source is waiting on the planner, nothing can run: with one
-writer, a certain deadlock. So, while a prepared file's source writes, the files held are *offered*
-(`PreparedOffers`): a waiter sets the waited bit on the job (section 2.4), then looks at the offers, and takes the batch
-and makes it on a lane itself. A writer offers only if none of its files has the bit set, under the offers' lock, so one
-of the two always sees the other.
-<!-- src: Disk/ARCHITECTURE.md §5 "Prepared files" (16 files or 512 KiB; "while a prepared file's source writes … the files held are offered"); Disk/RESULTS.md "2026-12-05" bullet "Small files in batches" ("a deadlock the review found: 12 of 12 with one writer") and "2026-12-11 malloc round" ("Prepared batches of 64 files saved ~3,000 of 84,000 syscalls … single-writer extraction was 8–10% slower in two loaded runs: defaults kept at 16 files / 512 KiB"); LESSONS.md "Against xaea, second pass" ("Whoever batches work must let a waiter take the batch") -->
+What runs ahead has to end somewhere. Blocks are 1 MiB, and there are as many as a 64th of the memory holds (1 GiB at
+most); a writer that finds none free waits for one. That wait always ends, by two rules: a writer gives up its full block
+before it waits for another, and a lane waits for nothing but the file system. When the extraction stops, because a file
+failed or the person cancelled it, the records nobody has taken are dropped at once, which frees the blocks without a
+single system call.
+
+Two details decide what this gains:
+
+- **Who sleeps has to be woken, for about 5 µs.** A small file takes 18. If a lane slept whenever it had caught up, each
+  file would wake it again. So the last lane, and the first writer without a job, look again for about 30 µs before they
+  sleep, and a lane takes up to eight records at a time when many wait.
+- **Somebody may wait for one particular file**: an entry that replaces an earlier one of the same name has to know that
+  the earlier one is finished. While anyone does, lanes take records and the large files' writes in turns, so neither
+  kind can hold up the other.
+
+A folder's quarantine mark is a record too. The planner makes each folder itself, since what goes in it needs it, but
+leaves the mark to the lanes, before all files: 30,000 marks set by the one planner were more than a second for which
+everybody waited.
+<!-- src: Disk/ARCHITECTURE.md §5 "Prepared files"; Disk/RESULTS.md "2027-01-01: files and decoding at once, and no block spent on nothing" (points 2 and 3; prices: plain up to 4 KiB 18 µs; the waking paragraph); Disk/Sources/Disk/PreparedFiles.swift, Lanes.swift -->
 
 #### 5.5 The queue between the planner and the writers
 
@@ -2454,9 +2478,8 @@ escalates the *calling* task instead (SE-0462), which is worth about 0.3 s on Xc
 
 Everything above is one extraction. Unwrap expands several archives at once, and lanes alone don't cover that: each
 extraction's five lanes are the file system's best width, so two extractions on one volume are ten threads creating
-files. Nothing in the process shows the contention, because it is inside APFS. A lone Xcode archive leaves two thirds of
-the cores and most of its lanes idle and its lane queue barely backs up, yet a second one beside it on the same volume
-gains nothing (two together take as long as two in turn), and four together take 1.65 times as long as in turn.
+files. Nothing in the process shows the contention, because it is inside APFS: a second Xcode archive beside the first on
+the same volume gains nothing (two together take as long as two in turn), and four together take longer than in turn.
 
 Disk's answer is **`VolumeSlots`**: every running lane holds one slot of a process-wide pool, one pool per APFS
 container (`/` and the Data volume share a container; other file systems are keyed by `fsid`), `max(fileSystemWidth + 1,
@@ -2757,7 +2780,7 @@ than 31.
 
 A writer also has a fixed cost, and it matters when there are 24 of them. Its async frames take memory in slabs of
 1 KiB; reserving them in one go (8 KiB, once) makes that 2 allocations instead of 7 or 8, a lane's job nodes share one
-block, and prepared files reuse one arena.
+block, and prepared files reuse the writer's.
 <!-- src: Disk/RESULTS.md "2026-12-21: fewer allocations per writer" (table: slabs 7–8 → 2, arenas 4 → 2, job nodes 2 → 1) -->
 <!-- src: Disk/RESULTS.md "2026-12-11 malloc round …" (table "sweep-after mallocs | round-after mallocs", rows as listed; "Syscalls didn't change (Dispatch's 4 per job remain) except One file 31 → 17"); "2026-11-28, allocations and system calls" (the `contains(where: \.toLink)` finding, "4,195 → 177", the name fold); "2026-11-20: the package" §"Allocations" (FileWriter 0 mallocs) and §"Path checks" ("per-entry instructions here are dominated by the kernel's ~1 M") and §"Progress" ("~960,000 instructions a file, almost all the kernel's"); 85/20,000 = 0.00425 is arithmetic on the table row -->
 
@@ -3384,8 +3407,8 @@ primitives in [CONCURRENCY.md's glossary](../Bytes/CONCURRENCY.md#glossary).
 - **post passes**: the work after the writers drain the queue, in dependency order: file copies, hard links, special
   files, symbolic links, deferred metadata, and directories last.
 - **preallocation (`F_PREALLOCATE`)**: asking for a file's blocks before there is data for them.
-- **prepared files**: whole files up to a batch, compressed on the writer and made 16 (or 512 KiB) at a time in one lane
-  job to amortize the lane's fixed cost.
+- **prepared files**: whole files of up to 1 MiB, compressed on the writer and left in memory for a lane to make, while the
+  writer goes on.
 - **probe directory**: a private hidden directory in which two names are created exclusively to learn whether the volume
   treats them as one item.
 - **provenance (`com.apple.provenance`)**: a kernel-owned attribute on files made by processes descended from a

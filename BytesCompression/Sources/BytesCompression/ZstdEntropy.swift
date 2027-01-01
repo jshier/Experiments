@@ -126,7 +126,7 @@ struct ZstdWorkspace: ~Copyable {
 
 // MARK: - Backward bitstreams
 
-/// What Zstandard's and LZFSE's backward bitstreams (``ZstdReverseBits``, ``LZFSEReverseBits``) share: a 64-bit
+/// What reads of Zstandard's backward bitstream (``ZstdReverseBits``) are made of (``LZFSEReverseBits`` keeps its bits otherwise): a 64-bit
 /// container read from its most significant bits down.
 enum BackwardBits {
     /// The next `count` bits, 0 through 56, of `container`, whose top `consumed` bits are used; counts them as used.

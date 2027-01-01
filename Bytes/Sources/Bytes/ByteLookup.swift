@@ -19,6 +19,21 @@ public extension ByteLanes {
         #endif
     }
 
+    /// Looks up each lane in a 32-byte table: lane `i` of the result is byte `vector[i]` of `table`'s two vectors in
+    /// order, or 0 if `vector[i]` is 32 or more. One NEON `tbl` (`vqtbl2q_u8`), as cheap on Apple's CPUs as one of a
+    /// single register: with constant indices, any 16 of 32 bytes in any order.
+    ///
+    /// - Parameter table: The table's 32 bytes, as two vectors.
+    /// - Returns: The table byte for each lane's index, 0 for indices of 32 or more.
+    @inlinable @inline(__always)
+    func lookup(in table: (SIMD16<UInt8>, SIMD16<UInt8>)) -> SIMD16<UInt8> {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        bytes_table2(table.0, table.1, vector)
+        #else
+        Self._lookup(vector, count: 32) { $0 < 16 ? table.0[$0] : table.1[$0 &- 16] }
+        #endif
+    }
+
     /// Looks up each lane in a 48-byte table: lane `i` of the result is byte `vector[i]` of `table`'s three
     /// vectors in order, or 0 if `vector[i]` is 48 or more. One NEON `tbl` (`vqtbl3q_u8`).
     ///

@@ -152,7 +152,7 @@ public struct DeflateEncoder: ~Copyable {
     /// - Throws: ``BytesError/insufficientCapacity`` if the stream doesn't fit (`output` then holds part of
     ///   it).
     public mutating func compressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) {
-        // Only a used encoder resets: the reset clears the match finder's tables, which a fresh one has clear.
+        // Only a used encoder resets. (A fresh one has nothing to forget.)
         if headerWritten { reset() }
         writeHeader()
         updateChecksum(input)

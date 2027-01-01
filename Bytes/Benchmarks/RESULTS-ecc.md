@@ -250,3 +250,39 @@ then end in a full addition without branches, and one scalar would need a doubli
 Correct: the 127 tests of the curves in the default, portable, and no-C builds (the portable ones before the NIST combs went back to reading in turn), with new ones for each round's matrix against steps done one by one and for Ed25519's comb against verification's
 arithmetic. An independent review, over 3 billion cases, found no defect in results, constant time, or erasure. Constant time: all 16 curve rows of `ct-gates.tsv` are `same`. `SecretScan --strict` finds what it found before. New rows of `codegen-gates.tsv` look
 for saved flags, calls, and branches in the runs of doublings and for calls in the point formulas.
+
+## 2027-01-01: X25519's ladder in the general and the vector registers at once
+
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, others building: cycles of one core. `CryptoTiming`, old and new in turn, three runs of each within 0.2%.
+
+| Operation | Cycles before | after | Instructions before | after |
+|---|---:|---:|---:|---:|
+| X25519 shared secret | 62.3 K | **46.0 K** (−26%) | 240.0 K | 257.5 K |
+| a step of the ladder | 226 | 165 | 894 | 960 |
+
+The general registers' two multipliers were busy 165 of a step's 226 cycles, and no order of the same work got below about 211 (s2n-bignum's). The four vector units did nothing meanwhile, and they make eight 32-bit products a cycle. So:
+
+- **The doubling stays in the general registers** (two squares, two products, a small one: 149 of the 330 multiplications). **The addition is in vectors** (`Curve25519Pair.swift`): its two products side by side, its two squares side by side, and the product by u with both
+  lanes on one number. Ten signed limbs of 26 and 25 bits; 100 `smlal` for two products, 55 for two squares, 50 for the last.
+- **The sides meet in limbs of 51 bits**, twice a step: sums and differences need no carries there, and a limb is two of the vectors' limbs.
+- **Short chains.** A column is two sums of five products and not one of ten (`smlal` waits three cycles for its sum), and the carries run in four chains at once, 12 cycles deep and not 24. Two products took 61 cycles one after the other, then 50; two squares 46, then 37.
+- **Taking turns.** The two computations are written in turns of 40 to 80 instructions. LLVM's scheduler gathered each side's again; an empty `asm` with values of both sides in it (`inOrder`) keeps the turns. 212 → 187 cycles a step from the first ones, 165 in the end.
+
+What a step took on the way: 366 (columns beginning with the carry from the one before: LLVM's doing), 223 (each column whole first), 212 (short chains), 187, 181, 174 (constants and packed limbs kept whole, which LLVM took apart into single lanes), 167 (the turns' places), 165.
+
+Tried and rejected:
+
+| Variant | Cycles a step (against 165 to 168) |
+|---|---:|
+| limbs of 26 bits split and joined in the general registers | 173 (`extr` and `bfi`: one a cycle) |
+| both squares of the doubling before the addition's products | 178 |
+| both squares after the first 40 products | 174 |
+| the last product of the doubling before the product by u | 174 |
+| 121,666 aa − 121,665 bb in place of aa + 121,665 (aa − bb), which waits for the difference | 170 |
+| `sqdmlal` for the doubled products of odd limbs | 0.5% better, but it isn't among the instructions whose time Arm says doesn't depend on the data |
+| the borrow of e = aa − bb kept in the flags by a zero LLVM can't see | 0.4% better; left out |
+
+Left: the vector side alone takes 140 cycles a step, and that's latency, three operations in a row. A model of the core (ports, latencies measured here, a window of 668) gives 134 for the step as it is, so up to 30 cycles are lost where the two sides wait for each other.
+
+Correct: both ladders agree on 40,000 random and edge values, the vector field against schoolbook arithmetic at its limbs' extremes and on 20,000 random limbs, RFC 7748's vectors, all of Wycheproof's, CryptoKit's. The builds without the vector instructions keep the old ladder.
+Constant time: `ct-gates.tsv`'s rows are `same` (0.8 instructions between secrets, noise 6.4); `nobranch` for both ladders.

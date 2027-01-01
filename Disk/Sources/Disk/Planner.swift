@@ -39,6 +39,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// `nil` without a quarantine, on a volume without persistent identities, or after an attempt failed: the directory
     /// pass sets it then, as it does on the directories that were there.
     private var quarantinePrefix: [UInt8]?
+    /// Where the planner puts the folders that lanes give the quarantine (``quarantineLater(_:count:claim:)``), and how much of it
+    /// they take.
+    private var block: PreparedBlock?
+    private var blockUsed = 0
     private let progress: ExtractionProgress.Slot?
 
     /// NUL-terminated paths, link targets, and blobs, appended.
@@ -70,6 +74,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
 
     // Duplicates.
     let policy: DuplicatePolicy
+    private let restoresTimestamps: Bool
     private var claims = ClaimTable()
     /// A non-ASCII name's folded bytes.
     private var foldScratch: NameFold.Scratch?
@@ -212,7 +217,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var setsMode = false
         /// A parent the archive didn't list, made on the way to an entry: it gets the quarantine, nothing else.
         var quarantineOnly = false
-        /// It has the quarantine already: the planner set it when it made the directory.
+        /// It has the quarantine already: the planner saw to it when it made the directory.
         var quarantined = false
         /// A later listing of the same directory replaced it (``DuplicatePolicy/keepLast``).
         var struck = false
@@ -228,12 +233,22 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         directories = DirectoryTable()
         progress = context.options.progress?.slot(0)
         policy = context.options.duplicates
+        restoresTimestamps = context.options.restoresTimestamps
         strippedComponents = max(0, context.options.strippedComponents)
         arena.reserveCapacity(1 << 16)
         var info = stat()
         if context.destination.options.quarantine != nil, context.destination.identifiesFiles, Sys.fstat(root, &info) == 0 {
             quarantinePrefix = Array("/.vol/\(info.st_dev)/\(info.st_ino)/".utf8)
         }
+    }
+
+    /// An entry's metadata as it's applied: without its times if the settings say so (``ExtractionSettings/restoresTimestamps``).
+    @inline(__always)
+    private func dated(_ metadata: EntryMetadata) -> EntryMetadata {
+        if restoresTimestamps { return metadata }
+        var metadata = metadata
+        metadata.times = EntryTimes()
+        return metadata
     }
 
     // MARK: Failures
@@ -252,7 +267,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     ///   - bytes: Its contents' size, for the progress of a dropped or refused entry.
     ///   - attachments: Whether the entry was planned with attachments: the token returned takes them (and ignores
     ///     them).
-    /// - Returns: A token for a dropped or refused entry's attachments, or ``EntryToken/none``.
+    /// - Returns: A token for the attachments of an entry that isn't made, or ``EntryToken/none`` for one planned without.
     @discardableResult
     private mutating func entryFailed(_ error: DiskError, tag: Int, count: Int = 0, bytes: Int = 0, attachments: Bool = false) throws(DiskError) -> EntryToken {
         if let collision {
@@ -267,7 +282,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             throw error
         }
         context.fail(.disk(error), path: currentPath, tag: tag)
-        return .none
+        return attachments ? ignoredAttachments() : .none
     }
 
     /// The current entry is dropped as a duplicate: counted (and done, in the progress).
@@ -409,7 +424,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         guard slash > 0 else { return (root, 0) }
         if isLast { return lastParentResolved.leaf ? (lastParentResolved.directory, slash + 1) : (root, 0) }
         var descriptor = known
-        if descriptor == nil { descriptor = try ensureDirectory(slash, mode: 0o755, listed: false) }
+        if descriptor == nil {
+            try ensureAncestors(slash)
+            descriptor = try ensureDirectory(slash, mode: 0o755, listed: false)
+        }
         let resolved = descriptor ?? -1
         // Unsafe: copies the parent's `slash` bytes into the last parent's buffer. Safe: within the path, under
         // `PATH_MAX`, into a separate buffer of `PATH_MAX + 1` bytes.
@@ -417,6 +435,27 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         lastParentCount = slash
         lastParentResolved = resolved >= 0 ? (resolved, true) : (root, false)
         return resolved >= 0 ? (resolved, slash + 1) : (root, 0)
+    }
+
+    /// Makes (or checks) the directories above the one whose path is the first `count` bytes of the path buffer, from the topmost that isn't
+    /// known down: each finds its own parent known then. (Each making its parent first went as deep as the path, and a file some hundred
+    /// folders down took more than a task's stack: 2027-01-01.)
+    private mutating func ensureAncestors(_ count: Int) throws(DiskError) {
+        // The topmost whose parent is known, or is the destination.
+        var end = count
+        while true {
+            let (slash, isLast, known) = findParent(end)
+            if slash <= 0 || isLast || known != nil { break }
+            end = slash
+        }
+        while end < count {
+            try ensureDirectory(end, mode: 0o755, listed: false)
+            end += 1
+            while Self.prefix(path, count).byte(at: end) != 0x2F {
+                end += 1
+                if end == count { return }
+            }
+        }
     }
 
     /// Makes (or checks) the directory whose path is the first `count` bytes of the path buffer, and its parents. Its
@@ -477,7 +516,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             // At the descriptor limit: its contents use paths from the destination.
             if descriptor < 0 { descriptor = -1 }
         }
-        directories.insert(Self.prefix(path, count), descriptor: descriptor)
+        directories.insert(Self.prefix(path, count), descriptor: descriptor, isNew: made)
         var stored = -1
         if merged >= 0 {
             lastDirectoryClaim = merged
@@ -495,7 +534,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         // the directory pass.
         var quarantined = false
         if made, let quarantine = destination.options.quarantine, quarantinePrefix != nil {
-            quarantined = quarantineMade(quarantine, descriptor: descriptor, count: count)
+            quarantined = descriptor >= 0 ? quarantineMade(quarantine, descriptor: descriptor) : quarantineLater(count, claim: lastDirectoryClaim)
             if quarantined { claims[lastDirectoryClaim].flags |= Claim.quarantined }
         }
         if made, !listed, destination.options.quarantine != nil, !quarantined {
@@ -518,37 +557,85 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         return descriptor
     }
 
-    /// Sets the quarantine on the directory this planner just made: the path buffer's first `count` bytes (NUL-terminated
-    /// there), or `descriptor` if directories are opened. By path, it's found from the destination's identity
-    /// (``quarantinePrefix``) following no link (`XATTR_NOFOLLOW_ANY`; entry paths have no `..`), as the directory pass
-    /// would open it from the destination's descriptor.
+    /// Sets the quarantine on the directory this planner just made and has open.
     ///
-    /// - Returns: Whether it's set. If not (a failure, or a path too long), the directory pass sets it as before, and
-    ///   reports the failure (or counts the volume's shortfall) then; the planner tries no more.
-    private mutating func quarantineMade(_ quarantine: Quarantine, descriptor: Int32, count: Int) -> Bool {
-        guard let prefix = quarantinePrefix else { return false }
-        var code: Int32?
-        if descriptor >= 0 {
-            code = quarantine.apply(descriptor)
-        } else if prefix.count + count < Int(PATH_MAX) {
-            // At most `PATH_MAX` (1,024) bytes with the NUL: on the stack (`withTemporaryAllocation`'s limit). The
-            // prefix, the path, and a NUL: checked appends into exactly that room.
-            code = withTemporaryAllocation(byteCount: prefix.count + count + 1, alignment: 1) { (string: inout OutputRawSpan) -> Int32? in
-                string.append(copying: prefix.span.bytes)
-                // Unsafe: the path's bytes as a span. Safe: the path buffer holds `count` bytes, unchanged during the call.
-                string.append(copying: unsafe RawSpan(_unsafeStart: path.base, byteCount: count))
-                string.append(0, as: UInt8.self)
-                return string.bytes.withUnsafeBytes { bytes in
-                    // Unsafe: the copy as a C string. Safe: NUL-terminated just above, read only during `apply`.
-                    unsafe quarantine.apply(path: bytes.baseAddress!.assumingMemoryBound(to: CChar.self))
-                }
-            }
-        } else {
-            return false
-        }
-        if code == nil { return true }
+    /// - Returns: Whether it's set. If not, the directory pass sets it as before, and reports the failure (or counts the volume's
+    ///   shortfall) then; the planner tries no more.
+    private mutating func quarantineMade(_ quarantine: Quarantine, descriptor: Int32) -> Bool {
+        if quarantine.apply(descriptor) == nil { return true }
         quarantinePrefix = nil
         return false
+    }
+
+    /// Has a lane set the quarantine on the directory this planner just made, its path the path buffer's first `count` bytes: as many
+    /// calls as there are folders, which kept everybody waiting for the planner (30,000 of Xcode's; `Disk/RESULTS.md`, 2027-01-01).
+    ///
+    /// The folder is found from the destination's identity (``quarantinePrefix``) following no link (`XATTR_NOFOLLOW_ANY`; entry paths
+    /// have no `..`), as the directory pass would open it from the destination's descriptor.
+    ///
+    /// - Returns: Whether a lane does it; if that fails, ``unmarkedFolders()`` leaves it to the directory pass. `false` (a path too long,
+    ///   or an earlier failure) leaves it to the pass at once.
+    private mutating func quarantineLater(_ count: Int, claim: Int) -> Bool {
+        guard let prefix = quarantinePrefix, prefix.count + count < Int(PATH_MAX) else { return false }
+        guard !context.leavesFolders.load(ordering: .relaxed) else {
+            quarantinePrefix = nil
+            return false
+        }
+        let need = PreparedFile.need(pathCount: prefix.count + count, byteCount: 0)
+        if let block, block.isIdle { blockUsed = 0 }
+        if block == nil || blockUsed + need > PreparedBlock.byteCount {
+            block = context.lanes.blockAtOnce(after: block.take())
+            blockUsed = 0
+        }
+        guard let block else { return false }
+        let start = blockUsed + MemoryLayout<PreparedFile>.size
+        // Unsafe (the three below): the prefix, the path, and a NUL into the block. Safe: `need` bytes from `blockUsed` are within it
+        // (just checked) and hold the record and them, and are the planner's own until the record is published; the path buffer holds
+        // `count` bytes.
+        prefix.withUnsafeBytes { unsafe (block.base + start).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        unsafe (block.base + start + prefix.count).copyMemory(from: path.base, byteCount: count)
+        unsafe (block.base + start + prefix.count + count).storeBytes(of: 0, as: UInt8.self)
+        let record = PreparedFile.markingFolder(at: start, count: prefix.count + count, claim: claim)
+        block.append(record, at: blockUsed)
+        let offset = blockUsed
+        blockUsed = record.end
+        context.lanes.publish(block, at: offset, first: true)
+        return true
+    }
+
+    /// After a stop, when no directory pass comes: the folders whose quarantine no lane has set get it now. They may have their files,
+    /// which have it, and a bundle is judged by its folder's. Errors are ignored: the extraction's failure is what's reported.
+    mutating func quarantineFoldersLeft() {
+        guard let quarantine = destination.options.quarantine else { return }
+        let folders = context.foldersLeft.withLock { folders in defer { folders = [] }; return folders }
+        arena.withUnsafeBytes { bytes in
+            for index in folders {
+                // Unsafe (the two below): the folder's path, a C string in the arena, to `openat`. Safe: `storePath`'s NUL-terminated copy, in
+                // the array's buffer, valid inside this closure.
+                let path = unsafe bytes.baseAddress!.advanced(by: claims[index].start).assumingMemoryBound(to: CChar.self)
+                let folder = unsafe Sys.openat(destination.root, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | destination.openBeneath)
+                guard folder >= 0 else { continue }
+                _ = quarantine.apply(folder)
+                Sys.close(folder)
+            }
+        }
+    }
+
+    /// Folders whose quarantine a lane couldn't set get it in the directory pass: after the lanes are done, before the passes.
+    mutating func unmarkedFolders() {
+        for index in context.foldersLeft.withLock({ folders in defer { folders = [] }; return folders }) {
+            claims[index].flags &= ~Claim.quarantined
+            let claim = claims[index]
+            if claim.index >= 0 {
+                fixes[Int(claim.index)].quarantined = false
+            } else {
+                let count = Int(claim.count)
+                let depth = arena[claim.start..<(claim.start + count)].count { $0 == 0x2F } + 1
+                fixes.append(DirectoryFix(
+                    path: claim.start, count: count, descriptor: -1, metadata: EntryMetadata(), depth: depth, deferred: -1, tag: -1, quarantineOnly: true
+                ))
+            }
+        }
     }
 
     /// How deep the directory at the first `count` bytes of the path buffer is: its components.
@@ -802,6 +889,25 @@ public struct Planner<Source: ContentSource>: ~Copyable {
 
     // MARK: Entries
 
+    /// What was at an entry's path before this extraction, less the components Disk strips (``ExtractionSettings/strippedComponents``; none
+    /// left: nothing), for a client's own policies; an earlier entry's item is ``claim(at:)``'s to say.
+    ///
+    /// In a folder that the extraction made itself nothing was: that's known without asking the disk, which a new folder's every file would
+    /// cost a call. (Nor is it asked about what someone else puts there meanwhile: that's an item like any that appears between this answer
+    /// and the entry's writing, and the destination's policy for existing items decides.)
+    ///
+    /// - Throws: ``DiskError/escapesDestination(_:)`` if the path goes through a link; what asking throws.
+    public func existingItem(at entry: EntryPath) throws(DiskError) -> Destination.ExistingItem? {
+        guard let start = EntryPath.strippedStart(of: entry.bytes, components: strippedComponents) else { return nil }
+        let bytes = entry.bytes.extracting(droppingFirst: start)
+        var slash = bytes.byteCount - 1
+        while slash >= 0, bytes.byte(at: slash) != 0x2F {
+            slash -= 1
+        }
+        if slash > 0, directories.isNew(bytes.extracting(first: slash)) { return nil }
+        return try destination.existingItem(at: EntryPath(validating: bytes))
+    }
+
     /// Makes a directory (and missing parents) now; its permissions, times, flags, and attachments are applied after
     /// everything else, deepest first. A directory the volume already has from an earlier entry (the same path, or a
     /// spelling it folds together) merges with it: the first listing's metadata applies (the last's under
@@ -814,6 +920,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     ///   - tag: The caller's tag for failures.
     @discardableResult
     public mutating func directory(_ entry: EntryPath, metadata: EntryMetadata = .init(), attachments: Bool = false, tag: Int = 0) throws(DiskError) -> EntryToken {
+        let metadata = dated(metadata)
         try checkStopped()
         let count = setPath(entry)
         if strippedAway { return strippedEntry(attachments: attachments) }
@@ -924,6 +1031,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         _ entry: EntryPath, size: Int?, contents: Source.Contents, metadata: EntryMetadata = .init(), storage: Storage = .plain,
         attachments: Bool = false, extendedAttributes: RawSpan = RawSpan(), hardLinked: Bool = false, resourceForkSize: Int = 0, tag: Int = 0
     ) async throws(DiskError) -> EntryToken {
+        let metadata = dated(metadata)
         do throws(DiskError) {
             try checkStopped()
         } catch {
@@ -1103,6 +1211,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         size: Int?, contents: Source.Contents, metadata: EntryMetadata = .init(), storage: Storage = .plain, attachments: Bool = false,
         extendedAttributes: RawSpan = RawSpan(), resourceForkSize: Int = 0, tag: Int = 0
     ) async throws(DiskError) -> EntryToken {
+        let metadata = dated(metadata)
         let place: (count: Int, directory: Int32, leaf: Int)
         do throws(DiskError) {
             try checkStopped()
@@ -1162,6 +1271,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     ///   the entry (recorded without stopping, if the settings say so: then the token names nothing).
     @discardableResult
     public mutating func hiddenCopy(of file: EntryToken, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) -> EntryToken {
+        let metadata = dated(metadata)
         try checkStopped()
         guard file.path >= 0 else { return .none }
         let place: (count: Int, directory: Int32, leaf: Int)
@@ -1186,6 +1296,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// - Throws: What planning throws: ``DiskError/stopped`` once stopped; for the entry (recorded without stopping, if
     ///   the settings say so), ``DiskError/refused(_:)`` for a token that names no file to copy.
     public mutating func fileCopy(_ entry: EntryPath, of file: EntryToken, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) {
+        let metadata = dated(metadata)
         try checkStopped()
         let count = setPath(entry)
         if strippedAway {
@@ -1239,6 +1350,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// Records a symbolic link, made after everything else (so nothing is written through it).
     @discardableResult
     public mutating func symbolicLink(_ entry: EntryPath, target: RawSpan, metadata: EntryMetadata = .init(), attachments: Bool = false, tag: Int = 0) throws(DiskError) -> EntryToken {
+        let metadata = dated(metadata)
         let reservation = try reserveSymbolicLink(entry, metadata: metadata, attachments: attachments, tag: tag)
         try fillSymbolicLink(reservation, target: target)
         return reservation.entry
@@ -1250,6 +1362,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     ///
     /// A reservation never filled fails when the links are made.
     public mutating func reserveSymbolicLink(_ entry: EntryPath, metadata: EntryMetadata = .init(), attachments: Bool = false, tag: Int = 0) throws(DiskError) -> LinkReservation {
+        let metadata = dated(metadata)
         try checkStopped()
         let count = setPath(entry)
         if strippedAway { return LinkReservation(record: -1, entry: strippedEntry(attachments: attachments)) }
@@ -1471,6 +1584,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// A copy of the user's own file (one `.skip` or `.fail` kept, or one no entry names) is a new file with
     /// `metadata`'s mode and times, not the user's file's (unrar's too); outside staging, the user sees it beside theirs.
     public mutating func fileCopy(_ entry: EntryPath, ofPath source: EntryPath, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) {
+        let metadata = dated(metadata)
         try byPath(entry, target: source, copy: metadata, tag: tag)
     }
 
@@ -1652,6 +1766,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
 
     /// Records a FIFO or device, made after the writers (devices: as root, with ``DestinationOptions/allowsDevices``).
     public mutating func specialFile(_ entry: EntryPath, _ kind: SpecialFileKind, metadata: EntryMetadata = .init(), tag: Int = 0) throws(DiskError) {
+        let metadata = dated(metadata)
         try checkStopped()
         let count = setPath(entry)
         if strippedAway {
@@ -1739,6 +1854,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         _ entry: EntryPath, size: Int, metadata: EntryMetadata = .init(), storage: Storage = .plain, first: RawSpan,
         minimumPieceSize: Int, attachments: Bool = false, hardLinked: Bool = false, tag: Int = 0
     ) async throws(DiskError) -> LargeFileToken where Source: PieceSource {
+        let metadata = dated(metadata)
         try checkStopped()
         precondition(largeFile < 0, "a large file is already open")
         var count = setPath(entry)
@@ -2308,7 +2424,7 @@ public struct LinkReservation: Sendable, Hashable {
 /// bytes, in one arena: no allocation per lookup. Only the planner touches it.
 struct DirectoryTable: ~Copyable {
     private var arena: [UInt8] = []
-    private var entries: [(hash: UInt64, start: Int, count: Int, descriptor: Int32)] = []
+    private var entries: [(hash: UInt64, start: Int, count: Int, descriptor: Int32, isNew: Bool)] = []
     /// Indices into `entries`, plus one; 0 is empty. A power of two, at most half full.
     private var slots: [Int32] = Array(repeating: 0, count: 1 << 10)
 
@@ -2325,29 +2441,34 @@ struct DirectoryTable: ~Copyable {
     }
 
     /// The directory at `path`: its descriptor (-1: not opened), or `nil` if it isn't known.
-    func lookup(_ path: RawSpan) -> Int32? {
+    func lookup(_ path: RawSpan) -> Int32? { find(path).map { entries[$0].descriptor } }
+
+    /// Whether the directory at `path` is known to be the extraction's own: it wasn't there before.
+    func isNew(_ path: RawSpan) -> Bool { find(path).map { entries[$0].isNew } ?? false }
+
+    private func find(_ path: RawSpan) -> Int? {
         if entries.isEmpty { return nil }
         let hash = Self.hash(path)
         let count = path.byteCount
         let mask = slots.count - 1
         var slot = Int(truncatingIfNeeded: hash) & mask
         while slots[slot] != 0 {
-            let entry = entries[Int(slots[slot]) - 1]
+            let index = Int(slots[slot]) - 1, entry = entries[index]
             if entry.hash == hash, entry.count == count,
                arena.span.bytes.extracting(entry.start..<(entry.start + count)).bytesEqual(path) {
-                return entry.descriptor
+                return index
             }
             slot = (slot + 1) & mask
         }
         return nil
     }
 
-    mutating func insert(_ path: RawSpan, descriptor: Int32) {
+    mutating func insert(_ path: RawSpan, descriptor: Int32, isNew: Bool) {
         if (entries.count + 1) * 2 > slots.count { grow() }
         let hash = Self.hash(path)
         let start = arena.count
         arena.append(copying: path)
-        entries.append((hash, start, path.byteCount, descriptor))
+        entries.append((hash, start, path.byteCount, descriptor, isNew))
         place(entries.count - 1)
     }
 

@@ -58,6 +58,8 @@ struct ResponseGatherer: ~Copyable {
     private var head: ResponseHead?
     private var fields = HTTPFieldStore(), body: [UInt8] = []
     private var hasInvalidField = false
+    /// Whether `fields` has memory of its own: what it had goes with each response.
+    private var hasRoomForFields = false
     /// Whether there's a response's head, of one that nothing follows.
     var hasHead: Bool { head != nil }
     /// What a body's announced size is believed for: the rest of the room is made as it comes.
@@ -70,9 +72,14 @@ struct ResponseGatherer: ~Copyable {
     ///   - isOver: Whether that's all of it.
     mutating func takeResponse(from url: HTTPURL, _ info: borrowing TransferInfo, isOver: Bool = true) -> Response? {
         guard let head else { return nil }
-        defer { startOver() }
         var url = url
         url.removeUserInfo()
+        // The response gets their memory. (Emptied while it shares them, each would be given as much again at once, which a request that's over never fills.)
+        let fields = fields, body = body
+        self.fields = HTTPFieldStore()
+        self.body = []
+        hasRoomForFields = false
+        startOver()
         return Response(url: url, status: head.status, version: head.version, fields: fields, body: body, metrics: TransferMetrics(info, isOver: isOver))
     }
 
@@ -87,6 +94,11 @@ struct ResponseGatherer: ~Copyable {
 // (In extensions with their methods: so the compiler warns of one that's misspelt, which a default would hide.)
 extension ResponseGatherer: ResponseHandler {
     mutating func receiveField(_ field: HTTPFieldView) {
+        // Room for a usual response's: three allocations, where growing from nothing takes eleven.
+        if !hasRoomForFields {
+            fields = HTTPFieldStore(byteCapacity: 512, fieldCapacity: 16)
+            hasRoomForFields = true
+        }
         do { try fields.append(field) } catch { hasInvalidField = true }
     }
 

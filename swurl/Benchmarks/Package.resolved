@@ -1,5 +1,5 @@
 {
-  "originHash" : "d5f2b9ef29fa78fcd1ea60866338b00e55ac1c36aee0ee8a47e6ebfbb914910c",
+  "originHash" : "7c39d4a99fc59dbfe605c5060136dd62cf508fbfc468fdd32c395bad4ec00381",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -49,10 +49,10 @@
     {
       "identity" : "swift-argument-parser",
       "kind" : "localSourceControl",
-      "location" : "https://github.com/apple/swift-argument-parser.git",
+      "location" : "https://github.com/apple/swift-argument-parser",
       "state" : {
         "branch" : "combined",
-        "revision" : "f07909c1cc2afb2a286f3b2f2eff704b93d883f5"
+        "revision" : "2b80ddbf09dd0647db49b35430195a4c007f8f7f"
       }
     },
     {

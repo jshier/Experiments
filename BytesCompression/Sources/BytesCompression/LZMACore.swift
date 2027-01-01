@@ -118,10 +118,30 @@ struct LZMAModel {
     var isDefault: Bool { lc == 3 && literalPositionMask == 0 && positionMask == 3 }
 }
 
+/// How a copy of the decode loop reads and writes, as a type: a constant wherever it's used, however large the loop grows (as a stored property of the
+/// decoder it stayed a run-time value once the trees were written out, and every bit tested it).
+protocol LZMALoopMode {
+    /// Whether input bytes and matches are checked one by one, or margins leave room for a whole symbol.
+    static var isCareful: Bool { get }
+}
+
+/// A whole symbol's input and output are known to fit.
+enum LZMAFast: LZMALoopMode {
+    static var isCareful: Bool { @inline(__always) get { false } }
+}
+
+/// Every byte checked: a stream's or a chunk's ends.
+enum LZMACareful: LZMALoopMode {
+    static var isCareful: Bool { @inline(__always) get { true } }
+}
+
+/// A range decoder between loops, and in the careful one.
+typealias LZMARangeDecoder = LZMABitDecoder<LZMACareful>
+
 /// The range decoder: `range` and `code`, the input, and the probability model, with the bit, tree, length,
 /// and distance decoders. A local in the decode loop, so its fields live in registers.
 @safe
-struct LZMARangeDecoder {
+struct LZMABitDecoder<Mode: LZMALoopMode> {
     var range: UInt32
     var code: UInt32
     /// The next input byte. In careful mode, it may pass `end` (each byte read there is a zero).
@@ -129,15 +149,15 @@ struct LZMARangeDecoder {
     let end: UnsafePointer<UInt8>
     /// The probability model, laid out as `LZMAProbabilities` says.
     let probabilities: UnsafeMutablePointer<UInt16>
-    /// Whether to check each byte read against `end`. A constant in each copy of the loop.
-    let careful: Bool
+    /// Whether to check each byte read against `end`.
+    var careful: Bool { @inline(__always) get { Mode.isCareful } }
     /// `1 << 24`, loaded from the model (see `LZMAProbabilities.topSlot`).
     let top: UInt32
 
     @inline(__always)
     init(
         range: UInt32, code: UInt32, input: UnsafePointer<UInt8>, end: UnsafePointer<UInt8>,
-        probabilities: UnsafeMutablePointer<UInt16>, careful: Bool
+        probabilities: UnsafeMutablePointer<UInt16>
     ) {
         self.range = range
         self.code = code
@@ -145,16 +165,15 @@ struct LZMARangeDecoder {
         unsafe self.input = input
         unsafe self.end = end
         unsafe self.probabilities = probabilities
-        self.careful = careful
         // Unsafe: a load from the model. Safe: the slot is within it.
         top = UInt32(unsafe probabilities[LZMAProbabilities.topSlot]) &<< 16
     }
 
     /// The same decoder in another mode.
     @inline(__always)
-    func with(careful: Bool) -> LZMARangeDecoder {
+    init<Other>(_ other: LZMABitDecoder<Other>) {
         // Unsafe: copies this decoder's pointers. Safe: as valid as they are.
-        unsafe LZMARangeDecoder(range: range, code: code, input: input, end: end, probabilities: probabilities, careful: careful)
+        unsafe self.init(range: other.range, code: other.code, input: other.input, end: other.end, probabilities: other.probabilities)
     }
 
     /// Whether the input is still before `limit` (the fast loop's input limit), or in careful mode, not past
@@ -168,7 +187,7 @@ struct LZMARangeDecoder {
     /// Shifts in a byte when the range drops below 2^24.
     @inline(always)
     mutating func normalize() {
-        if range < 1 << 24 {
+        if range < top {
             // Unsafe: reads the next input byte. Safe: careful mode checks it against `end`; the fast loop
             // runs only while `LZMALoop.inputMargin` bytes remain, more than a symbol can read.
             let byte: UInt8 = unsafe careful ? (input < end ? input.pointee : 0) : input.pointee
@@ -197,8 +216,8 @@ struct LZMARangeDecoder {
         let bound = (range &>> 11) &* p
         let rest = optimizerBarrier(code &- bound)
         let one = code >= bound
-        range = one ? range &- bound : bound
-        code = one ? rest : code
+        range = unpredictableSelect(one, range &- bound, bound)
+        code = unpredictableSelect(one, rest, code)
         if careful { normalize() }
         return one
     }
@@ -289,11 +308,11 @@ struct LZMARangeDecoder {
 
         let one = step(p)
         adapt(base &+ index, p, one)
-        p = one ? p1 : p0
-        index = one ? index1 : index0
-        index0 = one ? index10 : index00
-        index1 = one ? index11 : index01
-        matched = one ? matched1 : matched0
+        p = unpredictableSelect(one, p1, p0)
+        index = unpredictableSelect(one, index1, index0)
+        index0 = unpredictableSelect(one, index10, index00)
+        index1 = unpredictableSelect(one, index11, index01)
+        matched = unpredictableSelect(one, matched1, matched0)
         state = (matched, index0, index1, index, p)
     }
 
@@ -305,9 +324,9 @@ struct LZMARangeDecoder {
         // remain.
         let byte = UInt32(unsafe input.pointee)
         let needs = range < top
-        range = needs ? range &<< 8 : range
-        code = needs ? code &<< 8 | byte : code
-        unsafe input += needs ? 1 : 0
+        range = unpredictableSelect(needs, range &<< 8, range)
+        code = unpredictableSelect(needs, code &<< 8 | byte, code)
+        unsafe input += unpredictableSelect(needs, 1, 0) as Int
     }
 
     /// Decodes a bit with a branch: for decisions that repeat (literal or match, which kind of match).
@@ -354,8 +373,8 @@ struct LZMARangeDecoder {
         let node1 = node0 | 1
         let one = step(p)
         adapt(base &+ node, p, one)
-        node = one ? node1 : node0
-        p = one ? children &>> 16 : children & 0xFFFF
+        node = unpredictableSelect(one, node1, node0)
+        p = unpredictableSelect(one, children &>> 16, children & 0xFFFF)
     }
 
     /// `tree(base, count: 8)` written out: a literal, and its three high bits.
@@ -385,7 +404,7 @@ struct LZMARangeDecoder {
     @inline(always)
     func adapt(_ index: Int, _ p: UInt32, _ one: Bool) {
         // `p - ((p - target) >> 5)`, signed: `p + (2048 - p) >> 5` toward 2048 for a 0, `p - p >> 5` for a 1.
-        let target: Int32 = one ? 0 : (1 << 11) - 31
+        let target = Int32(bitPattern: unpredictableSelect(one, 0, (1 << 11) - 31))
         let signed = Int32(bitPattern: p)
         // Unsafe: a probability store. Safe: callers pass indices within the model.
         unsafe probabilities[index] = UInt16(truncatingIfNeeded: signed &- ((signed &- target) &>> 5))
@@ -404,10 +423,10 @@ struct LZMARangeDecoder {
             let children = unsafe raw.loadUnaligned(fromByteOffset: node &<< 2, as: UInt32.self)
             let one = step(p)
             adapt(base &+ node, p, one)
-            let bit = one ? 1 : 0
+            let bit = unpredictableSelect(one, 1, 0) as Int
             node = node &<< 1 | bit
             symbol |= bit &<< index
-            p = one ? children &>> 16 : children & 0xFFFF
+            p = unpredictableSelect(one, children &>> 16, children & 0xFFFF)
         }
         finishSteps()
         return symbol
@@ -421,8 +440,8 @@ struct LZMARangeDecoder {
             range &>>= 1
             let rest = optimizerBarrier(code &- range)
             let one = code >= range
-            code = one ? rest : code
-            result = result &<< 1 | (one ? 1 : 0)
+            code = unpredictableSelect(one, rest, code)
+            result = result &<< 1 | unpredictableSelect(one, 1, 0)
             normalize()
         }
         return Int(result)
@@ -481,14 +500,15 @@ enum LZMALoop {
     ///   - allowsEndMarker: Whether an end marker (distance `0xFFFF_FFFF`) may end the stream.
     ///   - overrun: The error for a match past `limit`.
     /// - Returns: Whether an end marker was decoded.
-    @inline(__always)
-    static func run(
-        _ registers: inout LZMARegisters, _ decoder: inout LZMARangeDecoder, dictionary: UnsafeMutablePointer<UInt8>,
-        limit: Int, stop carefulStop: Int, inputLimit: UnsafePointer<UInt8>, careful: Bool, lc: Int,
+    @inline(always)
+    static func run<Mode: LZMALoopMode>(
+        _ mode: Mode.Type, _ registers: inout LZMARegisters, _ decoder: inout LZMARangeDecoder, dictionary: UnsafeMutablePointer<UInt8>,
+        limit: Int, stop carefulStop: Int, inputLimit: UnsafePointer<UInt8>, lc: Int,
         literalPositionMask: Int, positionMask: Int, dictionarySize: Int, allowsEndMarker: Bool, overrun: BytesError
     ) throws(BytesError) -> Bool {
         typealias P = LZMAProbabilities
-        var rc = decoder.with(careful: careful) // This loop's mode, as a constant.
+        let careful = Mode.isCareful
+        var rc = LZMABitDecoder<Mode>(decoder)
         var state = registers.state
         var rep0 = registers.rep0, rep1 = registers.rep1, rep2 = registers.rep2, rep3 = registers.rep3
         var position = registers.position
@@ -621,8 +641,8 @@ enum LZMALoop {
         var localRegisters = registers
         var localDecoder = decoder
         let endMarker = try unsafe run(
-            &localRegisters, &localDecoder, dictionary: dictionary, limit: limit, stop: limit, inputLimit: inputLimit,
-            careful: false, lc: 3, literalPositionMask: 0, positionMask: 3, dictionarySize: dictionarySize,
+            LZMAFast.self, &localRegisters, &localDecoder, dictionary: dictionary, limit: limit, stop: limit, inputLimit: inputLimit,
+            lc: 3, literalPositionMask: 0, positionMask: 3, dictionarySize: dictionarySize,
             allowsEndMarker: allowsEndMarker, overrun: .invalidValue
         )
         registers = localRegisters
@@ -640,8 +660,8 @@ enum LZMALoop {
         var localRegisters = registers
         var localDecoder = decoder
         let endMarker = try unsafe run(
-            &localRegisters, &localDecoder, dictionary: dictionary, limit: limit, stop: limit, inputLimit: inputLimit,
-            careful: false, lc: model.lc, literalPositionMask: model.literalPositionMask,
+            LZMAFast.self, &localRegisters, &localDecoder, dictionary: dictionary, limit: limit, stop: limit, inputLimit: inputLimit,
+            lc: model.lc, literalPositionMask: model.literalPositionMask,
             positionMask: model.positionMask, dictionarySize: model.dictionarySize, allowsEndMarker: allowsEndMarker,
             overrun: .invalidValue
         )
@@ -675,8 +695,8 @@ enum LZMALoop {
         var localRegisters = registers
         var localDecoder = decoder
         let endMarker = try unsafe run(
-            &localRegisters, &localDecoder, dictionary: dictionary, limit: limit, stop: stop, inputLimit: inputLimit,
-            careful: true, lc: model.lc, literalPositionMask: model.literalPositionMask,
+            LZMACareful.self, &localRegisters, &localDecoder, dictionary: dictionary, limit: limit, stop: stop, inputLimit: inputLimit,
+            lc: model.lc, literalPositionMask: model.literalPositionMask,
             positionMask: model.positionMask, dictionarySize: model.dictionarySize, allowsEndMarker: allowsEndMarker,
             overrun: overrun
         )
@@ -753,7 +773,7 @@ enum LZMALoop {
         guard packed >= 5, unsafe input[0] == 0 else { throw .invalidValue }
         let code = unsafe UInt32(input[1]) &<< 24 | UInt32(input[2]) &<< 16 | UInt32(input[3]) &<< 8 | UInt32(input[4])
         var decoder = unsafe LZMARangeDecoder(
-            range: 0xFFFF_FFFF, code: code, input: input + 5, end: input + packed, probabilities: probabilities, careful: true
+            range: 0xFFFF_FFFF, code: code, input: input + 5, end: input + packed, probabilities: probabilities
         )
         _ = try unsafe decode(
             &registers, &decoder, dictionary: dictionary, limit: limit, model: model, allowsEndMarker: false,
@@ -769,7 +789,7 @@ enum LZMALoop {
     /// - Throws: ``BytesError/invalidValue`` for anything else.
     static func decodeEndMarker(_ registers: inout LZMARegisters, _ decoder: inout LZMARangeDecoder, model: LZMAModel) throws(BytesError) {
         typealias P = LZMAProbabilities
-        var rc = decoder.with(careful: true)
+        var rc = decoder
         let positionState = registers.position & model.positionMask
         guard rc.decision(P.isMatch &+ registers.state &<< 4 &+ positionState), !rc.decision(P.isRep &+ registers.state) else {
             throw .invalidValue

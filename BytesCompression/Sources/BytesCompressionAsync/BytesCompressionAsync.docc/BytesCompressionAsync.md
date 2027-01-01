@@ -9,7 +9,8 @@ A ``ParallelBlockDecoder`` decodes the independent blocks of a format that has t
 `pbz` blocks, plain slices) and hands them to a consumer in order. ``ParallelStreamSource`` finds the independent units of
 a stream that wasn't made in blocks (xz's blocks from its index, Zstandard's frames, bzip2's blocks) and decodes them the
 same way, falling back to one decoder in order when a stream has only one unit. A DEFLATE stream (gzip, zlib, or raw) has no such units; a
-large one is decoded by several tasks all the same, by ``ParallelInflateSource``. Buffers come from a
+large one is decoded by several tasks all the same, by ``ParallelInflateSource``. ``UnorderedStreamSource`` hands out xz's blocks (and
+lzip's members) in pieces as they're decoded, in no order, for a file that takes them so. Buffers come from a
 ``BlockBufferPool`` sized by ``BlockPoolSizing``: the work never holds more memory than the budget it was given.
 
 ## Topics
@@ -19,6 +20,8 @@ large one is decoded by several tasks all the same, by ``ParallelInflateSource``
 - ``ParallelBlockDecoder``
 - ``ParallelStreamSource``
 - ``ParallelInflateSource``
+- ``UnorderedStreamSource``
+- ``StreamPiece``
 - ``StreamBlockSource``
 - ``UpstreamBlocks``
 

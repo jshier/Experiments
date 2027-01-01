@@ -102,9 +102,18 @@ public struct SevenZipExtractionOptions: Sendable {
     /// the budget, so archives at the defaults don't make them again. Lower it to decode fewer large-dictionary folders
     /// at once.
     public var decoderMemory: Int
-    /// The folder workers' chunks: the unit decoded data is handed to the writers in. (For tests: many chunks from
-    /// small archives.)
-    package var chunkSize = 4 << 20
+    /// The folder workers' chunks: the unit decoded data is handed to the writers in. `nil`: by the archive's largest file and the memory
+    /// (``chunkSize(largestFile:)``). (For tests: many chunks from small archives.)
+    package var chunkSize: Int?
+
+    /// ``chunkSize``, or 4 MiB, which small files wait for; 8 for an archive with a file large enough to be written in any order
+    /// (``leastUnorderedFile``), if the memory holds 32 of them. macOS writes whole pieces of 8 MiB to the disk as they come, and leaves most of
+    /// smaller ones, in several places at once, for `close`: one 2 GB file took 1.05 s with 4 and 0.79 with 8 (RESULTS.md, 2027-01-01).
+    func chunkSize(largestFile: Int) -> Int {
+        if let chunkSize { return max(chunkSize, 1 << 12) }
+        return largestFile >= leastUnorderedFile && decodingMemory >= 32 * (8 << 20) ? 8 << 20 : 4 << 20
+    }
+
     /// The least output of a run of LZMA2 blocks, which one worker decodes: smaller blocks are put together. `nil`: by the folder's size and the decoders
     /// (``leastRun(of:into:)``).
     package var minimumSegment: Int?
@@ -295,7 +304,7 @@ struct ExtractionLayout {
 
     init(_ archive: ArchiveStorage, options: SevenZipExtractionOptions) {
         let database = archive.database
-        let chunkSize = max(options.chunkSize, 1 << 12)
+        let chunkSize = options.chunkSize(largestFile: database.substreamSizes.max() ?? 0)
         // Which substreams are links (their targets are captured, not written). One too long to be a target is planned
         // as a failure, its chunks used and given back as a file's: nothing is allocated for its claimed size.
         var isLink = [Bool](repeating: false, count: database.substreamSizes.count)

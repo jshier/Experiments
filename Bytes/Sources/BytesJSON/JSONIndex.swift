@@ -55,18 +55,12 @@ enum JSONIndexer {
         unsafe run(text, maximumDepth: min(maximumDepth, self.maximumDepth), maximumNodeCount: .max, isPrefix: true, makesNodes: false, nodes: UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped)
     }
 
-    /// The same, and the nodes of its values.
+    /// The same, and the nodes of its values. (``JSONPasses`` does this for texts that aren't short.)
     ///
     /// - Returns: How many nodes there are; `nil` if the text isn't an array or an object.
     /// - Precondition: Unsafe: `nodes` has room for ``capacity(forByteCount:maximumDepth:)``, and the text isn't longer than ``maximumByteCount``.
-    @unsafe @inline(__always)
-    static func index(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, into nodes: UnsafeMutablePointer<JSONNode>) -> Int? {
-        if JSONPasses.isFaster(for: text) { return unsafe JSONPasses.index(text, maximumDepth: maximumDepth, maximumNodeCount: maximumNodeCount, into: nodes) }
-        return unsafe indexShort(text, maximumDepth: maximumDepth, maximumNodeCount: maximumNodeCount, into: nodes)
-    }
-
     @unsafe @inline(never)
-    private static func indexShort(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, into nodes: UnsafeMutablePointer<JSONNode>) -> Int? {
+    static func indexShort(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, into nodes: UnsafeMutablePointer<JSONNode>) -> Int? {
         unsafe run(text, maximumDepth: maximumDepth, maximumNodeCount: maximumNodeCount, makesNodes: true, nodes: nodes)
     }
 

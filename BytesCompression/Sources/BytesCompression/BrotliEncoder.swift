@@ -14,8 +14,15 @@ public import Bytes
 /// A fast encoder in the style of Google's lower qualities: a hash table of 4-byte prefixes with buckets of
 /// recent positions (deeper as the quality rises), the last distances tried first (1, 2, or 4 of them by
 /// quality), and lazy matching from quality 3 on, scored as Google's is (bytes saved against the distance's
-/// cost). Each meta-block has one block type per category and one literal code; incompressible data goes in
-/// uncompressed meta-blocks. Qualities 1 through 9 differ in search depth; 0 is 1, and 10 and 11 are 9.
+/// cost). Incompressible data goes in uncompressed meta-blocks. Qualities 1 through 9 differ in search depth; 0 is 1, and
+/// 10 and 11 are 9.
+///
+/// Qualities 4 to 9 also look up words in Brotli's static dictionary, and code meta-blocks of up to 512 KB with several
+/// block types and literals modeled by the bytes before them, as Google's do. The others' meta-blocks, of up to
+/// 256 KB, have one code each for literals, commands, and distances.
+///
+/// Hash tables are as large as the stream needs: for 1 KB some 5 KB, for megabytes 2.6 MB at quality 5 and 21 MB at 8 and 9. They're
+/// made with the first input, and kept for the streams after.
 ///
 /// Quality 1 in one call (``compressAll(_:into:)``) with a window of 18 bits or more is Google's quality 1 instead,
 /// bit for bit: each window's worth of input compressed on its own in two passes (a one-entry hash table, then
@@ -125,7 +132,7 @@ public struct BrotliEncoder: ~Copyable {
         let end = input.byteCount
         while position < end {
             try deliverAll(into: &output)
-            position = engine.compressMetablock(input, from: position, limit: end, dataEnd: end, origin: 0)
+            position = engine.compressMetablock(input, from: position, limit: end, dataEnd: end, origin: 0, isWhole: true)
         }
         engine.writeLastEmptyMetablock()
         try deliverAll(into: &output)
@@ -195,7 +202,7 @@ public struct BrotliEncoder: ~Copyable {
                 }
             case .finish:
                 if position < windowEnd {
-                    compressMetablock(limit: windowEnd)
+                    compressMetablock(limit: windowEnd, isWhole: true)
                 } else {
                     engine.writeLastEmptyMetablock()
                     isFinished = true
@@ -204,9 +211,9 @@ public struct BrotliEncoder: ~Copyable {
         }
     }
 
-    private mutating func compressMetablock(limit: Int) {
+    private mutating func compressMetablock(limit: Int, isWhole: Bool = false) {
         let span = window.span.bytes
-        position = engine.compressMetablock(span, from: position, limit: limit, dataEnd: windowEnd, origin: engine.windowOrigin)
+        position = engine.compressMetablock(span, from: position, limit: limit, dataEnd: windowEnd, origin: engine.windowOrigin, isWhole: isWhole)
     }
 
     /// Keeps the window's history before ``position`` and everything after it, moving them to the front.
@@ -241,6 +248,8 @@ struct BrotliCommand: BitwiseCopyable {
     var distanceCode: UInt32
     /// The insert-and-copy symbol; below 128, the distance is implicit (the last one).
     var symbol: UInt16
+    /// How many bytes longer the copy is as coded: a dictionary word whose transform cuts off its end.
+    var wordExcess: UInt16 = 0
 }
 
 /// The encoder's engine: the hash table, the commands of the meta-block being built, and staged output.
@@ -248,21 +257,24 @@ struct BrotliCommand: BitwiseCopyable {
 struct BrotliEngine: ~Copyable {
     let windowSize: Int
     let windowBits: Int
-    /// Hash table: `1 << bucketBits` buckets of `1 << blockBits` positions (absolute, plus 1; 0 is empty).
-    private var buckets: UniqueArray<UInt32>
-    /// Insertions per bucket, for the round robin within it; none at qualities 1 and 2 (one entry per bucket), which
-    /// never read them.
-    private var bucketCounts: UniqueArray<UInt32>
-    /// Each entry's tag (8 more hash bits), for buckets of 16 or more: compared 16 at a time.
-    private var bucketTags: UniqueArray<UInt8>
+    /// Qualities 1 and 2: a position (absolute, plus 1; 0 is empty) for each hash. Made on the first input (quality 1's one call never uses it).
+    private var single = UniqueArray<UInt32>()
+    /// Quality 3's and 4's table, and that of 5 to 9: as large as the longest stream so far needed, none until the first (`prepareFinder`).
+    private var direct = BrotliDirectTable(bits: 0)
+    private var tagged = BrotliTaggedTable(bucketBits: 0, ways: 0)
     /// The parser's settings, stream position base, and last distances.
-    private var matcher: BrotliMatcher
+    var matcher: BrotliMatcher
+    /// Scratch for meta-blocks with block types and contexts (`writeSplitMetablock`).
+    var metablock = BrotliMetablockWorkspace()
     /// The stream position of the streaming window's byte 0 (0 for one-shot input).
     var windowOrigin = 0
 
     /// The meta-block's commands, uninitialized until parsed: a meta-block reads only the ones its parse wrote.
-    private var commands: UninitializedBuffer<BrotliCommand>
+    var commands: UninitializedBuffer<BrotliCommand>
     static var maximumCommands: Int { 65536 }
+    /// The same for the meta-blocks with block types (`writeSplitMetablock`), and the most commands they have.
+    static var splitMetablockLength: Int { 1 << 19 }
+    static var maximumSplitCommands: Int { 1 << 17 }
     /// The longest copy the parser makes.
     static var maximumCopy: Int { 1 << 20 }
     /// The stream's end in the table's position space so far: where the next stream's positions start.
@@ -271,59 +283,47 @@ struct BrotliEngine: ~Copyable {
     static var metablockLength: Int { 1 << 18 }
 
     /// Uninitialized until written: only the bytes from `stagingStart` to `stagingEnd`, which the writer wrote, are read.
-    private var staging: StagingBuffer
+    var staging: StagingBuffer
     private var stagingStart = 0
-    private var stagingEnd = 0
-    private var pendingBits: UInt64 = 0
-    private var pendingBitCount = 0
-    static var stagingCapacity: Int { 2 &* (metablockLength &+ 16 << 10) }
+    var stagingEnd = 0
+    var pendingBits: UInt64 = 0
+    var pendingBitCount = 0
+    static var stagingCapacity: Int { max(2 &* (metablockLength &+ 24 << 10), splitMetablockLength &+ 24 << 10) }
 
     init(quality: Int, windowBits: Int) {
         self.windowBits = windowBits
         let windowSize = (1 &<< windowBits) &- 16
         self.windowSize = windowSize
-        // Google's choices for its hashers, about: one entry per bucket at the lowest qualities, then 2 to 64
-        // entries (`blockBits`) per bucket, in fewer buckets, as the quality rises.
-        let bucketBits: Int
-        let blockBits: Int
-        switch quality {
-        case 1, 2: (bucketBits, blockBits) = (17, 0)
-        case 3: (bucketBits, blockBits) = (16, 1)
-        case 4: (bucketBits, blockBits) = (15, 2)
-        case 5: (bucketBits, blockBits) = (14, 4)
-        case 6: (bucketBits, blockBits) = (15, 4)
-        case 7: (bucketBits, blockBits) = (15, 5)
-        default: (bucketBits, blockBits) = (15, 6)
-        }
-        matcher = BrotliMatcher(
-            quality: quality, bucketBits: bucketBits, blockBits: blockBits, lazyMatching: quality >= 3, windowSize: windowSize
-        )
-        buckets = UniqueArray(repeating: 0, count: 1 &<< (bucketBits &+ blockBits))
-        bucketCounts = UniqueArray(repeating: 0, count: blockBits > 0 ? 1 &<< bucketBits : 0)
-        bucketTags = UniqueArray(repeating: 0, count: blockBits >= 4 ? 1 &<< (bucketBits &+ blockBits) : 16)
-        commands = UninitializedBuffer(count: Self.maximumCommands)
+        matcher = BrotliMatcher(quality: quality, windowSize: windowSize)
+        commands = UninitializedBuffer(count: matcher.usesFinder ? Self.maximumSplitCommands : Self.maximumCommands)
         staging = StagingBuffer(count: Self.stagingCapacity)
     }
 
     mutating func reset() {
-        // The next stream starts past everything this one could have inserted, plus a window: its entries
-        // are then too far back to match.
-        let next = UInt64(matcher.streamBase) &+ UInt64(streamEnd) &+ UInt64(windowSize) &+ 1
-        if next > UInt64(UInt32.max) &- (1 << 30) {
-            var span = buckets.mutableSpan
-            span.update(repeating: 0)
-            matcher.streamBase = 0
-        } else {
-            matcher.streamBase = UInt32(next)
-        }
+        movePositions()
         windowOrigin = 0
         streamEnd = 0
-        matcher.distanceCache = [4, 11, 15, 16]
-        matcher.filterByTags = false
+        matcher.startStream()
         stagingStart = 0
         stagingEnd = 0
         pendingBits = 0
         pendingBitCount = 0
+    }
+
+    /// Moves the table's position space past everything inserted so far and a window more: those entries are then too far
+    /// back to match. At a multiple of 4: a direct table's slots are positions' low bits, and a stream's output may not
+    /// depend on the streams before it.
+    private mutating func movePositions() {
+        let next = (UInt64(matcher.streamBase) &+ UInt64(streamEnd) &+ UInt64(windowSize) &+ 4) & ~3
+        if next > UInt64(UInt32.max) &- (1 << 30) {
+            var span = single.mutableSpan
+            span.update(repeating: 0)
+            tagged.clear()
+            direct.clear()
+            matcher.streamBase = 0
+        } else {
+            matcher.streamBase = UInt32(next)
+        }
     }
 
     // MARK: - Staging
@@ -357,10 +357,10 @@ struct BrotliEngine: ~Copyable {
     }
 
     /// Runs `body` with a bit writer at the end of the staged output, then keeps what it wrote. The writers
-    /// flush unchecked (`unsafeFlush`): a meta-block's size is estimated before it's written, and stored
-    /// uncompressed if that's smaller, so it takes at most its input plus a few bytes. ``stagingCapacity``
-    /// holds two meta-blocks' input plus 16 KB each. The one-shot and streaming encoders deliver the staged
-    /// bytes before each meta-block, and a parallel lane's chunk is at most 512 KB, two meta-blocks.
+    /// flush unchecked (`unsafeFlush`): a meta-block is written compressed only if all of it is smaller than its data stored,
+    /// so it takes at most its input plus a few bytes, and its header before that's known under 24 KB. ``stagingCapacity``
+    /// holds 512 KB of input and that. The one-shot and streaming encoders deliver the staged bytes before each meta-block,
+    /// and a parallel lane's chunk, two meta-blocks or more, is at most 512 KB in all.
     @inline(__always)
     private mutating func withWriter<R>(_ body: (inout BitWriter) -> R) -> R {
         var span = staging.mutableSpan
@@ -409,20 +409,32 @@ struct BrotliEngine: ~Copyable {
     ///
     /// - Parameters:
     ///   - origin: The stream position of `buffer[0]`.
+    ///   - isWhole: Whether the stream ends at `dataEnd`, so that its tables need be no larger than that takes.
     /// - Returns: Where the meta-block ended.
-    mutating func compressMetablock(_ buffer: RawSpan, from start: Int, limit: Int, dataEnd: Int, origin: Int) -> Int {
-        let end = min(limit, start &+ Self.metablockLength)
+    mutating func compressMetablock(_ buffer: RawSpan, from start: Int, limit: Int, dataEnd: Int, origin: Int, isWhole: Bool) -> Int {
+        let end = min(limit, start &+ (matcher.splitsBlocks ? Self.splitMetablockLength : Self.metablockLength))
         let commandCount: Int
         let parsedEnd: Int
         let distancesBefore = matcher.distanceCache
-        do {
+        if matcher.usesFinder {
+            prepareFinder(byteCount: origin &+ dataEnd, isWhole: isWhole, start: start, origin: origin)
             var commands = commands.mutableSpan
-            var buckets = buckets.mutableSpan
-            var counts = bucketCounts.mutableSpan
-            var tags = bucketTags.mutableSpan
-            (parsedEnd, commandCount) = matcher.parse(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, &buckets, &counts, &tags)
+            switch matcher.quality {
+            case 3: (parsedEnd, commandCount) = matcher.parseTwoWays(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, direct)
+            case 4: (parsedEnd, commandCount) = matcher.parseFourWays(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, direct)
+            case 5: (parsedEnd, commandCount) = matcher.parseTagged(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, tagged)
+            default: (parsedEnd, commandCount) = matcher.parseDeep(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, tagged)
+            }
+        } else {
+            makeSingle()
+            var commands = commands.mutableSpan
+            var table = single.mutableSpan
+            (parsedEnd, commandCount) = matcher.parseSingle(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, &table)
         }
-        if !writeMetablock(buffer, from: start, to: parsedEnd, commandCount: commandCount) {
+        let isCompressed = matcher.splitsBlocks
+            ? writeSplitMetablock(buffer, from: start, to: parsedEnd, commandCount: commandCount)
+            : writeMetablock(buffer, from: start, to: parsedEnd, commandCount: commandCount)
+        if !isCompressed {
             // Stored uncompressed: the decoder never sees these commands, so their distances never reach its
             // last distances. Neither may they reach the encoder's.
             matcher.distanceCache = distancesBefore
@@ -431,14 +443,48 @@ struct BrotliEngine: ~Copyable {
         return parsedEnd
     }
 
+    /// Chooses the finder's table for a stream of `byteCount` bytes so far: at its start, and again when it outgrows the
+    /// one it has. Then the history goes into the new one (`BrotliMatcher.parse` inserts it: what `insertedEnd` says is missing).
+    private mutating func prepareFinder(byteCount: Int, isWhole: Bool, start: Int, origin: Int) {
+        guard byteCount > matcher.shape.capacity else { return }
+        let isFirst = matcher.shape.capacity == 0
+        matcher.chooseShape(byteCount: byteCount, isWhole: isWhole)
+        makeTable()
+        guard !isFirst else { return }
+        // This stream's entries were put where the smaller table's hash said: none may look like the new one's.
+        streamEnd = max(streamEnd, origin &+ start)
+        movePositions()
+        matcher.insertedEnd = origin &+ max(0, start &- windowSize)
+    }
+
+    private mutating func makeSingle() {
+        if single.isEmpty { single = UniqueArray(repeating: 0, count: 1 &<< BrotliMatcher.singleBits) }
+    }
+
+    /// Makes the finder's table if there's none as large as the stream's shape.
+    private mutating func makeTable() {
+        let bits = matcher.shape.bits
+        if matcher.quality < 5 {
+            if direct.bits < bits { direct = BrotliDirectTable(bits: bits) }
+        } else if tagged.bucketBits < bits {
+            tagged = BrotliTaggedTable(bucketBits: bits, ways: matcher.ways)
+        }
+    }
+
     /// Inserts `buffer[start..<end]` into the hash table without emitting anything: history for a stream
-    /// that continues at `end` in another engine's output (a parallel encoder's chunk). Call after
+    /// that continues at `end` in another engine's output (a parallel encoder's chunk, which ends with the buffer). Call after
     /// ``reset()``.
     mutating func prime(_ buffer: RawSpan, from start: Int, to end: Int, origin: Int) {
-        var buckets = buckets.mutableSpan
-        var counts = bucketCounts.mutableSpan
-        var tags = bucketTags.mutableSpan
-        matcher.prime(buffer, from: start, to: min(end, buffer.byteCount &- BrotliMatcher.margin(single: matcher.blockBits == 0)), origin: origin, &buckets, &counts, &tags)
+        if matcher.usesFinder {
+            // The parse inserts them: the history is what it's missing.
+            matcher.chooseShape(byteCount: buffer.byteCount &- start, isWhole: true)
+            makeTable()
+            matcher.insertedEnd = origin &+ start
+            return
+        }
+        makeSingle()
+        var table = single.mutableSpan
+        matcher.primeSingle(buffer, from: start, to: min(end, buffer.byteCount &- 8), origin: origin, &table)
     }
 
     /// Starts the next stream's table positions at `base + 1`: tests start a stream just below 2^32 so its positions
@@ -473,11 +519,10 @@ struct BrotliEngine: ~Copyable {
 
 /// The parser's settings and state, a value apart from the engine's tables and buffers: the parse borrows
 /// those mutably, which a method of the engine itself couldn't do.
+///
+/// Here with the parse of qualities 1 and 2, whose table has one entry a hash; `BrotliMatchFinders.swift` has that of 3 to 9.
 struct BrotliMatcher {
     let quality: Int
-    let bucketBits: Int
-    let blockBits: Int
-    let lazyMatching: Bool
     let windowSize: Int
     /// The absolute position of the current stream's byte 0: streams follow each other in the table's
     /// position space, so older streams' entries are out of every window and the table needn't be cleared.
@@ -486,260 +531,104 @@ struct BrotliMatcher {
     /// (`absolute &- entry`), which is the exact distance for anything a window apart, so the wrap is harmless: an
     /// entry 2^32 or more back reads as a nearer position, but every candidate is a position in the window whose bytes
     /// are compared before it's used (as for any stale entry). In the one-entry table (qualities 1 and 2) one position
-    /// in 2^32 is stored as 0 and read as empty; in buckets, empty slots that the tag path reaches read as near
-    /// positions for a window's worth after the wrap, and are compared like the rest. Tests:
-    /// `BrotliEncoderTests.positionsWrapWithinAStream` (from just below 2^32), and a 4.5 GiB stream in the bulk set.
+    /// in 2^32 is stored as 0 and read as empty; in buckets, empty slots read as near positions for a window's worth after
+    /// the wrap, and are compared like the rest (so a stream that wraps may differ by some bytes from a fresh encoder's).
+    /// Tests: `BrotliEncoderTests.positionsWrapWithinAStream` (from just below 2^32), and a 4.5 GiB stream in the bulk set.
     var streamBase: UInt32 = 0
     /// The last four distances, the most recent first.
     var distanceCache: InlineArray<4, Int> = [4, 11, 15, 16]
-    /// Whether searches compare tags before loading candidates, for this meta-block: when, in the last one, the
-    /// tags would have ruled out most of a bucket. Where most candidates match, the tag check only adds a load
-    /// and branches ahead of the candidates' loads (17–30% slower on text at qualities 5 and 9); where most
-    /// don't, it saves a miss per candidate (35% faster on x-ray). Only buckets of 16 or more have tags,
-    /// which are stored either way.
-    var filterByTags = false
+    /// The finder's table for this stream, chosen where it starts and when it outgrows it.
+    var shape = Shape()
+    /// The stream position up to which the finder's parse has inserted positions (or passed over them).
+    var insertedEnd = 0
+    /// The static dictionary's lookups this stream, and how many found a word: it's looked in while one in 128 does (Google's rule).
+    var dictionaryLookups = 0
+    var dictionaryMatches = 0
 
-    /// What the tags ruled out in the searches that compared them.
-    struct TagStatistics {
-        /// Searches in buckets with tags, to sample every 32nd while not filtering.
-        var calls = 0
-        /// Searches that compared tags.
-        var searches = 0
-        /// Filled entries whose tag didn't match, over those searches.
-        var rejected = 0
+    init(quality: Int, windowSize: Int) {
+        self.quality = quality
+        self.windowSize = windowSize
+    }
+
+    /// Whether the parse is that of `BrotliMatchFinders.swift`, with its tables: quality 3 and up.
+    var usesFinder: Bool { quality >= 3 }
+    /// Whether meta-blocks have block types and literal contexts (`writeSplitMetablock`), and so are longer: quality 4 and up.
+    var splitsBlocks: Bool { quality >= 4 }
+
+    /// A finder's table: how much of the one there is a stream uses, and how it hashes. A stream's own data decides, never what the table held
+    /// before: a used encoder writes what a fresh one does.
+    struct Shape {
+        /// log2 of a direct table's entries (qualities 3 and 4), or of a tagged one's buckets.
+        var bits = 0
+        /// How many bytes are hashed.
+        var hashLength = 0
+        /// The stream's length up to which this is its shape; 0 before there is one.
+        var capacity = 0
+    }
+
+    /// The entries of a tagged table's bucket (Google's, but that its quality 5 has 16 and 6 has 32 only from 1 MB on).
+    var ways: Int {
+        switch quality {
+        case ...5: 16
+        case 6: 32
+        case 7: 64
+        case 8: 128
+        default: 256
+        }
+    }
+
+    /// The input from which on quality 4 has 2^20 entries of 7-byte strings, and that from which 5 and up hash 5 bytes, not 4.
+    static var largeInput: Int { 1 << 20 }
+    static var longerHashInput: Int { 100_000 }
+
+    /// Chooses the shape for a stream of `byteCount` bytes so far: of `isWhole`, all of it. Small tables for small streams: making (and zeroing) a large one costs more than compressing a few KB does. A
+    /// stream that goes on gets one for eight times what it has, 64 KB at least, so growing stays a small part of its work.
+    mutating func chooseShape(byteCount: Int, isWhole: Bool) {
+        let expected = min(isWhole ? byteCount : max(byteCount &* 8, 1 << 16), windowSize)
+        let log = 64 &- max(expected &- 1, 1).leadingZeroBitCount
+        // Google's shapes for inputs from 1 MB on: longer inputs have enough longer matches, and buckets of longer strings reach farther back.
+        let isLarge = byteCount >= Self.largeInput
+        let largest: Int
+        switch quality {
+        case 3: (shape.bits, largest, shape.hashLength) = (min(max(log &+ 2, 10), 17), 17, 5)
+        case 4: (shape.bits, largest, shape.hashLength) = isLarge ? (20, 20, 7) : (min(max(log &+ 2, 10), 17), 17, 5)
+        default:
+            // Entries for each position: 4 at quality 5, 2 above, and 1 at 9, whose buckets even them out (2 there make a large text 0.4%
+            // smaller, for 42 MB in place of 21).
+            let spare = quality == 5 ? 2 : quality < 9 ? 1 : 0
+            let wayBits = ways.trailingZeroBitCount
+            (shape.bits, largest, shape.hashLength) = (min(max(log &+ spare, 10) &- wayBits, 15), 15, byteCount >= Self.longerHashInput ? 5 : 4)
+        }
+        if isWhole {
+            shape.capacity = .max
+        } else if shape.bits < largest && expected < windowSize {
+            shape.capacity = expected
+        } else {
+            // A longer hash is still to come, or nothing is.
+            shape.capacity = quality == 4 && !isLarge ? Self.largeInput : quality > 4 && shape.hashLength == 4 ? Self.longerHashInput : .max
+        }
+    }
+
+    /// Forgets the stream before: its last distances and what was chosen for it.
+    mutating func startStream() {
+        distanceCache = [4, 11, 15, 16]
+        shape = Shape()
+        insertedEnd = 0
+        dictionaryLookups = 0
+        dictionaryMatches = 0
     }
 
     // The engine's helpers, by their short names.
-    // An unchecked load (`WordReads.load32`): callers keep 4 bytes inside the buffer.
-    @inline(__always) static func load32(_ buffer: RawSpan, _ offset: Int) -> UInt32 { WordReads.load32(buffer, offset) }
-    @inline(__always) static func hash(_ value: UInt32, bits: Int) -> Int { LZHash.hash(value, bits: bits) }
-    @inline(__always) static func score(length: Int, distance: Int) -> Int { BrotliEngine.score(length: length, distance: distance) }
-    @inline(__always) static func lastDistanceScore(length: Int, cacheIndex: Int) -> Int {
-        BrotliEngine.lastDistanceScore(length: length, cacheIndex: cacheIndex)
-    }
-
     @inline(__always) static func command(insert: Int, copy: Int, distanceCode: Int) -> BrotliCommand {
         BrotliEngine.command(insert: insert, copy: copy, distanceCode: distanceCode)
     }
 
-    static var maximumCommands: Int { BrotliEngine.maximumCommands }
     static var maximumCopy: Int { BrotliEngine.maximumCopy }
-    /// The positions at a copy's end inserted into a one-entry table.
-    static var singleInsertions: Int { 5 }
-    /// Bytes a one-entry table hashes and compares (qualities 1 and 2): its matches' minimum length.
-    static var singleHashLength: Int { 6 }
-    /// Bytes a search or insertion loads at a position: 8 for the one-entry table's hash, 4 otherwise.
-    @inline(__always) static func margin(single: Bool) -> Int { single ? 8 : 4 }
-
-    /// The one-entry table's hash: the first `singleHashLength` bytes, multiplied (Google's `kHashMul64`).
-    @inline(__always)
-    static func singleKey(_ buffer: RawSpan, _ position: Int, bits: Int) -> (key: Int, head: UInt64) {
-        let head = WordReads.load64(buffer, position) & (UInt64.max &>> UInt64(64 &- 8 &* singleHashLength))
-        let key = Int(truncatingIfNeeded: ((head &<< UInt64(64 &- 8 &* singleHashLength)) &* 0x1FE3_5A7B_D357_9BD3) &>> UInt64(64 &- bits))
-        return (key, head)
-    }
-
-    /// The best match at the last distances: the first `checks` of them.
-    @inline(__always)
-    func lastDistanceMatch(_ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, checks: Int) -> (length: Int, distance: Int, score: Int) {
-        var best = (length: 0, distance: 0, score: 0)
-        // A `while`, not `for … in`: unoptimized, a range's iterator is an unspecialized generic call per check, and
-        // this runs per position (`LESSONS.md`, "Debug test time is `for … in` over ranges").
-        var nextIndex = 0
-        while nextIndex < checks {
-            let index = nextIndex
-            nextIndex &+= 1
-            let distance = distanceCache[index]
-            guard distance <= maxDistance else { continue }
-            let length = DeflateCompressor.extend(buffer, position, position &- distance, from: 0, maxLength: maxLength)
-            guard length >= (index == 0 ? 3 : 4) else { continue }
-            let score = Self.lastDistanceScore(length: length, cacheIndex: index)
-            if score > best.score {
-                best = (length, distance, score)
-            }
-        }
-        return best
-    }
-
-    /// The best match at `position` with the one-entry table: the last distance, then the bucket's position
-    /// (``singleHashLength`` bytes hashed and compared). Inserts `position` into its bucket.
-    ///
-    /// One function for this and ``findBucketMatch(_:_:maxLength:maxDistance:origin:_:_:_:_:)``, with the table's kind a
-    /// constant at each call, was left out of line at both calls of the buckets' parse, which cost quality 5 2–8% more
-    /// instructions (x-ray 146 → 156 ms).
-    @inline(always)
-    func findSingleMatch(
-        _ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, origin: Int, _ buckets: inout MutableSpan<UInt32>
-    ) -> (length: Int, distance: Int, score: Int) {
-        var best = lastDistanceMatch(buffer, position, maxLength: maxLength, maxDistance: maxDistance, checks: 1)
-        let absolute = streamBase &+ UInt32(truncatingIfNeeded: origin &+ position) &+ 1
-        let (key, head) = Self.singleKey(buffer, position, bits: bucketBits)
-        let entry = buckets[key]
-        buckets[key] = absolute
-        let distance = Int(absolute &- entry)
-        if entry != 0 && distance <= maxDistance && distance > 0 && maxLength >= Self.singleHashLength {
-            let candidate = position &- distance
-            let mask = UInt64.max &>> UInt64(64 &- 8 &* Self.singleHashLength)
-            if WordReads.load64(buffer, candidate) & mask == head {
-                let length = DeflateCompressor.extend(buffer, position, candidate, from: Self.singleHashLength, maxLength: maxLength)
-                let score = Self.score(length: length, distance: distance)
-                if score > best.score {
-                    best = (length, distance, score)
-                }
-            }
-        }
-        return best
-    }
-
-    /// The best match at `position` with buckets of several entries: the last distances first, then the bucket's
-    /// positions. Inserts `position` into its bucket.
-    ///
-    /// - Parameter statistics: Accumulates what the tags rule out, to choose `filterByTags` for the next meta-block.
-    @inline(always)
-    func findBucketMatch(
-        _ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, origin: Int,
-        _ buckets: inout MutableSpan<UInt32>, _ counts: inout MutableSpan<UInt32>, _ tags: inout MutableSpan<UInt8>,
-        _ statistics: inout TagStatistics
-    ) -> (length: Int, distance: Int, score: Int) {
-        let cacheChecks = quality >= 5 ? 4 : quality >= 3 ? 2 : 1
-        let last = lastDistanceMatch(buffer, position, maxLength: maxLength, maxDistance: maxDistance, checks: cacheChecks)
-        var bestLength = last.length
-        var bestDistance = last.distance
-        var bestScore = last.score
-        let absolute = streamBase &+ UInt32(truncatingIfNeeded: origin &+ position) &+ 1
-        let head = Self.load32(buffer, position)
-        let key = Self.hash(head, bits: bucketBits)
-        let size = 1 &<< blockBits
-        let mask = size &- 1
-        let first = key &<< blockBits
-        let count = Int(counts[key])
-        @inline(__always)
-        func consider(_ index: Int) {
-            let entry = buckets[first &+ index]
-            let distance = Int(absolute &- entry)
-            guard distance <= maxDistance && distance > 0 else { return }
-            let candidate = position &- distance
-            // Worth extending only if it agrees at the byte that would make it longer, and at the start.
-            if bestLength < maxLength
-                && WordReads.byte(buffer, candidate &+ bestLength) == WordReads.byte(buffer, position &+ bestLength)
-                && Self.load32(buffer, candidate) == head {
-                let length = DeflateCompressor.extend(buffer, position, candidate, from: 4, maxLength: maxLength)
-                let score = Self.score(length: length, distance: distance)
-                if score > bestScore {
-                    bestLength = length
-                    bestDistance = distance
-                    bestScore = score
-                }
-            }
-        }
-        let tag = Self.tag(head, bucketBits: bucketBits)
-        // Entries come newest first, and once one is out of the window the rest are: a bucket whose newest is
-        // out holds nothing to check. (Earlier streams' entries stay in the table, out of every window: a short
-        // stream would otherwise check 16 per search. Breaking out of the loops instead cost large inputs 3–5%.)
-        let live = count > 0 && Int(absolute &- buckets[first &+ ((count &- 1) & mask)]) <= maxDistance
-        let scan = live && !filterByTags
-        if live && blockBits >= 4 {
-            // Every search with tags, and every 32nd without, counts the bucket's entries the tags rule out:
-            // the misses they save, which picks the next meta-block's mode (`filterByTags`).
-            statistics.calls &+= 1
-            if filterByTags || statistics.calls & 31 == 0 {
-                let matches = Self.tagMatches(tags.span.bytes, first: first, size: size, tag: tag)
-                statistics.searches &+= 1
-                statistics.rejected &+= min(count, size) &- matches.nonzeroBitCount
-                if filterByTags {
-                    // Most recent first, as the scan: of equal-length candidates the first is kept (the byte
-                    // check after the best length rejects the rest), and the nearest keeps distances repeating,
-                    // which Brotli codes cheaply (in slot order, files came out 4% larger). Rotating the mask
-                    // puts the newest slot in the top bit; the rest follow downward, wrapping.
-                    let shift = size &- 1 &- ((count &- 1) & mask)
-                    let width = UInt64(size)
-                    var order = shift == 0 ? matches : (matches &<< UInt64(shift)) | (matches &>> (width &- UInt64(shift)))
-                    if size < 64 { order &= (1 &<< width) &- 1 }
-                    while order != 0 {
-                        let bit = 63 &- order.leadingZeroBitCount
-                        consider((bit &- shift) & mask)
-                        order &= ~(1 &<< UInt64(bit))
-                    }
-                }
-            }
-        }
-        if scan {
-            // Most recent first; older entries are farther still.
-            var index = count
-            let stop = count &- min(count, size)
-            while index > stop {
-                index &-= 1
-                consider(index & mask)
-            }
-        }
-        buckets[first &+ (count & mask)] = absolute
-        if blockBits >= 4 {
-            tags[first &+ (count & mask)] = tag
-        }
-        counts[key] = UInt32(truncatingIfNeeded: count &+ 1)
-        return (bestLength, bestDistance, bestScore)
-    }
-
-    /// Which of a bucket's slots hold `tag`, slot i in bit i. Google's SIMD hashers' idea: each entry keeps 8
-    /// more bits of its hash, compared 16 at once, so only entries whose tag matches need loading from the
-    /// data (each load a likely cache miss).
-    @inline(__always)
-    static func tagMatches(_ tags: RawSpan, first: Int, size: Int, tag: UInt8) -> UInt64 {
-        let wanted = ByteLanes(SIMD16(repeating: tag))
-        var matches: UInt64 = 0
-        var group = 0
-        while group < size {
-            // Unsafe: an unchecked 16-byte load of tags. Safe: `first + group + 16` is within the bucket.
-            let lanes = unsafe tags.unsafeLoadUnaligned(fromUncheckedByteOffset: first &+ group, as: SIMD16<UInt8>.self)
-            matches |= UInt64(ByteLanes(lanes ^ wanted.vector).matching(0).bitmask) &<< UInt64(group)
-            group &+= 16
-        }
-        return matches
-    }
-
-    /// The 8 hash bits after the bucket's: the entry's tag.
-    @inline(__always)
-    static func tag(_ value: UInt32, bucketBits: Int) -> UInt8 {
-        UInt8(truncatingIfNeeded: (value &* 0x1E35_A7BD) &>> UInt32(24 &- bucketBits))
-    }
-
-    /// Inserts positions `start..<end` (each with 4 bytes after it) without searching.
-    func prime(
-        _ buffer: RawSpan, from start: Int, to end: Int, origin: Int,
-        _ buckets: inout MutableSpan<UInt32>, _ counts: inout MutableSpan<UInt32>, _ tags: inout MutableSpan<UInt8>
-    ) {
-        let single = blockBits == 0
-        var position = start
-        while position < end {
-            insertPosition(buffer, position, origin: origin, &buckets, &counts, &tags, single: single)
-            position &+= 1
-        }
-    }
-
-    /// Inserts `position` into its bucket without searching.
-    @inline(__always)
-    private func insertPosition(
-        _ buffer: RawSpan, _ position: Int, origin: Int,
-        _ buckets: inout MutableSpan<UInt32>, _ counts: inout MutableSpan<UInt32>, _ tags: inout MutableSpan<UInt8>, single: Bool
-    ) {
-        let absolute = streamBase &+ UInt32(truncatingIfNeeded: origin &+ position) &+ 1
-        if single {
-            buckets[Self.singleKey(buffer, position, bits: bucketBits).key] = absolute
-            return
-        }
-        let head = Self.load32(buffer, position)
-        let key = Self.hash(head, bits: bucketBits)
-        let count = Int(counts[key])
-        let slot = (key &<< blockBits) &+ (count & ((1 &<< blockBits) &- 1))
-        buckets[slot] = absolute
-        if blockBits >= 4 { tags[slot] = Self.tag(head, bucketBits: bucketBits) }
-        counts[key] = UInt32(truncatingIfNeeded: count &+ 1)
-    }
 
     /// Google's `ComputeDistanceCode`: a short code for the last distances and the last two plus or minus 1
     /// to 3, or the distance plus 15.
     @inline(__always)
-    private func distanceCode(_ distance: Int) -> Int {
+    static func distanceCode(_ distance: Int, _ distanceCache: InlineArray<4, Int>) -> Int {
         let last = distanceCache[0]
         let second = distanceCache[1]
         if distance == last { return 0 }
@@ -753,101 +642,105 @@ struct BrotliMatcher {
         return distance &+ 15
     }
 
-    /// Parses `buffer[start..<end]` into commands (Google's `CreateBackwardReferences`, lazy for qualities 3
-    /// and up). Ends early if the command store fills.
+    // MARK: Qualities 1 and 2
+
+    /// log2 of the one-entry table's entries.
+    static var singleBits: Int { 17 }
+    /// Bytes the one-entry table hashes and compares: its matches' minimum length.
+    static var singleHashLength: Int { 6 }
+    /// The positions at a copy's end inserted into it.
+    static var singleInsertions: Int { 5 }
+
+    /// The one-entry table's hash: the first `singleHashLength` bytes, multiplied (Google's `kHashMul64`).
+    @inline(__always)
+    static func singleKey(_ buffer: RawSpan, _ position: Int) -> (key: Int, head: UInt64) {
+        let head = WordReads.load64(buffer, position) & (UInt64.max &>> UInt64(64 &- 8 &* singleHashLength))
+        let key = Int(truncatingIfNeeded: ((head &<< UInt64(64 &- 8 &* singleHashLength)) &* 0x1FE3_5A7B_D357_9BD3) &>> UInt64(64 &- singleBits))
+        return (key, head)
+    }
+
+    /// The best match at `position`: the last distance, then the table's position (``singleHashLength`` bytes hashed and
+    /// compared). Inserts `position`.
+    @inline(always)
+    func findSingleMatch(
+        _ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, origin: Int, _ table: inout MutableSpan<UInt32>
+    ) -> (length: Int, distance: Int, score: Int) {
+        var best = (length: 0, distance: 0, score: 0)
+        let last = distanceCache[0]
+        if last <= maxDistance {
+            let length = DeflateCompressor.extend(buffer, position, position &- last, from: 0, maxLength: maxLength)
+            if length >= 3 { best = (length, last, BrotliEngine.lastDistanceScore(length: length, cacheIndex: 0)) }
+        }
+        let absolute = streamBase &+ UInt32(truncatingIfNeeded: origin &+ position) &+ 1
+        let (key, head) = Self.singleKey(buffer, position)
+        let entry = table[key]
+        table[key] = absolute
+        let distance = Int(absolute &- entry)
+        if entry != 0 && distance <= maxDistance && distance > 0 && maxLength >= Self.singleHashLength {
+            let candidate = position &- distance
+            let mask = UInt64.max &>> UInt64(64 &- 8 &* Self.singleHashLength)
+            if WordReads.load64(buffer, candidate) & mask == head {
+                let length = DeflateCompressor.extend(buffer, position, candidate, from: Self.singleHashLength, maxLength: maxLength)
+                let score = BrotliEngine.score(length: length, distance: distance)
+                if score > best.score {
+                    best = (length, distance, score)
+                }
+            }
+        }
+        return best
+    }
+
+    /// Inserts positions `start..<end` (each with 8 bytes after it) without searching.
+    func primeSingle(_ buffer: RawSpan, from start: Int, to end: Int, origin: Int, _ table: inout MutableSpan<UInt32>) {
+        var position = start
+        while position < end {
+            insertSingle(buffer, position, origin: origin, &table)
+            position &+= 1
+        }
+    }
+
+    /// Inserts `position` without searching.
+    @inline(__always)
+    private func insertSingle(_ buffer: RawSpan, _ position: Int, origin: Int, _ table: inout MutableSpan<UInt32>) {
+        table[Self.singleKey(buffer, position).key] = streamBase &+ UInt32(truncatingIfNeeded: origin &+ position) &+ 1
+    }
+
+    /// Parses `buffer[start..<end]` into commands (Google's `CreateBackwardReferences`, not lazy).
     ///
     /// - Returns: Where parsing ended, and the number of commands, the last one literals only.
-    mutating func parse(
-        _ buffer: RawSpan, from start: Int, to end: Int, dataEnd: Int, origin: Int,
-        _ commands: inout MutableSpan<BrotliCommand>, _ buckets: inout MutableSpan<UInt32>, _ counts: inout MutableSpan<UInt32>,
-        _ tags: inout MutableSpan<UInt8>
-    ) -> (end: Int, commandCount: Int) {
-        // A copy for each table: with the buckets' code (and its tags) in the loop, the one-entry table's
-        // (qualities 1 and 2) ran 7–10% more instructions.
-        if blockBits == 0 {
-            return parseSingle(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, &buckets, &counts, &tags)
-        }
-        return parseBuckets(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, &buckets, &counts, &tags)
-    }
-
-    /// `parse` for a one-entry table (qualities 1 and 2).
     @inline(never)
-    private mutating func parseSingle(
+    mutating func parseSingle(
         _ buffer: RawSpan, from start: Int, to end: Int, dataEnd: Int, origin: Int,
-        _ commands: inout MutableSpan<BrotliCommand>, _ buckets: inout MutableSpan<UInt32>, _ counts: inout MutableSpan<UInt32>,
-        _ tags: inout MutableSpan<UInt8>
-    ) -> (end: Int, commandCount: Int) {
-        parse(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, &buckets, &counts, &tags, single: true)
-    }
-
-    /// `parse` for buckets of several entries (quality 3 and up).
-    @inline(never)
-    private mutating func parseBuckets(
-        _ buffer: RawSpan, from start: Int, to end: Int, dataEnd: Int, origin: Int,
-        _ commands: inout MutableSpan<BrotliCommand>, _ buckets: inout MutableSpan<UInt32>, _ counts: inout MutableSpan<UInt32>,
-        _ tags: inout MutableSpan<UInt8>
-    ) -> (end: Int, commandCount: Int) {
-        parse(buffer, from: start, to: end, dataEnd: dataEnd, origin: origin, &commands, &buckets, &counts, &tags, single: false)
-    }
-
-    /// `parse`'s body, for a one-entry table (`single`, a constant at each call) or buckets.
-    @inline(__always)
-    private mutating func parse(
-        _ buffer: RawSpan, from start: Int, to end: Int, dataEnd: Int, origin: Int,
-        _ commands: inout MutableSpan<BrotliCommand>, _ buckets: inout MutableSpan<UInt32>, _ counts: inout MutableSpan<UInt32>,
-        _ tags: inout MutableSpan<UInt8>, single: Bool
+        _ commands: inout MutableSpan<BrotliCommand>, _ table: inout MutableSpan<UInt32>
     ) -> (end: Int, commandCount: Int) {
         var position = start
         var insert = 0
         var count = 0
-        var statistics = TagStatistics()
-        let limit = Self.maximumCommands &- 1
-        let skipWindow = quality < 9 ? 64 : 512
+        let limit = BrotliEngine.maximumCommands &- 1
+        let skipWindow = 64
         var skipFrom = position &+ skipWindow
-        // A match needs 4 bytes to hash and compare; near the end, only literals.
-        while position &+ Self.margin(single: single) <= end && count < limit {
+        // A match needs 8 bytes to hash and compare; near the end, only literals.
+        while position &+ 8 <= end && count < limit {
             // Capped so a meta-block stays far below Brotli's 2^24-byte limit.
             let maxLength = min(dataEnd &- position, Self.maximumCopy)
             let maxDistance = min(origin &+ position, windowSize)
-            var match = single
-                ? findSingleMatch(buffer, position, maxLength: maxLength, maxDistance: maxDistance, origin: origin, &buckets)
-                : findBucketMatch(buffer, position, maxLength: maxLength, maxDistance: maxDistance, origin: origin, &buckets, &counts, &tags, &statistics)
+            let match = findSingleMatch(buffer, position, maxLength: maxLength, maxDistance: maxDistance, origin: origin, &table)
             guard match.length >= 4 || (match.length == 3 && match.distance == distanceCache[0]) else {
                 insert &+= 1
                 position &+= 1
                 // Long without a match: skip ahead, hashing less often (incompressible data).
                 if position > skipFrom {
                     let step = position > skipFrom &+ 4 &* skipWindow ? 4 : 2
-                    let jump = min(position &+ step &* 4, end &- Self.margin(single: single))
+                    let jump = min(position &+ step &* 4, end &- 8)
                     while position < jump {
-                        insertPosition(buffer, position, origin: origin, &buckets, &counts, &tags, single: single)
+                        insertSingle(buffer, position, origin: origin, &table)
                         insert &+= step
                         position &+= step
                     }
                 }
                 continue
             }
-            if lazyMatching {
-                // Look one position ahead (up to four times) for a clearly better match.
-                var delayed = 0
-                while position &+ 5 <= end && delayed < 4 {
-                    // The longest copy from the next position: from `position`, which moves on with each delay
-                    // (`maxLength - 1`, fixed, let a second delay's copy run a byte past `dataEnd`: reading
-                    // past the input, or in a parallel chunk, into the next chunk, which decoded a byte long).
-                    // (Buckets only: lazy matching starts at quality 3.)
-                    let next = findBucketMatch(
-                        buffer, position &+ 1, maxLength: min(dataEnd &- position &- 1, Self.maximumCopy),
-                        maxDistance: min(origin &+ position &+ 1, windowSize),
-                        origin: origin, &buckets, &counts, &tags, &statistics
-                    )
-                    guard next.score >= match.score &+ 175 else { break }
-                    position &+= 1
-                    insert &+= 1
-                    match = next
-                    delayed &+= 1
-                }
-            }
-            let code = distanceCode(match.distance)
+            let code = Self.distanceCode(match.distance, distanceCache)
             if code != 0 {
                 distanceCache[3] = distanceCache[2]
                 distanceCache[2] = distanceCache[1]
@@ -856,14 +749,13 @@ struct BrotliMatcher {
             }
             commands[count] = Self.command(insert: insert, copy: match.length, distanceCode: code)
             count &+= 1
-            // Insert the copy's positions (the first was inserted by the search); for the one-entry table, only
-            // the last 5, as Google's fast qualities do. Against all of them: 4–22% faster, output -10% (xml:
-            // a one-entry bucket keeps a later position) to +4.4% (Main.css); 2 or 8 move further along that
+            // Insert the copy's last 5 positions, as Google's fast qualities do (the search inserted the first). Against all of them: 4–22% faster,
+            // output -10% (xml: an entry keeps a later position) to +4.4% (Main.css); 2 or 8 move further along that
             // curve (see Benchmarks/RESULTS.md).
-            let copyEnd = min(position &+ match.length, end &- Self.margin(single: single))
-            var inserted = single ? max(position &+ 1, copyEnd &- Self.singleInsertions) : position &+ 1
+            let copyEnd = min(position &+ match.length, end &- 8)
+            var inserted = max(position &+ 1, copyEnd &- Self.singleInsertions)
             while inserted < copyEnd {
-                insertPosition(buffer, inserted, origin: origin, &buckets, &counts, &tags, single: single)
+                insertSingle(buffer, inserted, origin: origin, &table)
                 inserted &+= 1
             }
             position &+= match.length
@@ -874,9 +766,6 @@ struct BrotliMatcher {
             insert &+= end &- position
             position = end
         }
-        // Tags when they rule out more than half the bucket. Per search, of 16 entries at quality 5: text 3 to 6
-        // (dickens 3.8, Main.js 4.0, samba 6.1), binaries and tables 10 to 14 (mozilla 10.3, osdb 11.2, x-ray 14.2).
-        filterByTags = !single && statistics.searches > 0 && statistics.rejected &* 2 > statistics.searches &<< blockBits
         commands[count] = BrotliCommand(insert: UInt32(insert), copy: 0, distanceCode: 0, symbol: 0)
         return (position, count &+ 1)
     }
@@ -1011,17 +900,18 @@ extension BrotliEngine {
                 bits &+= Int(counts[symbol]) &* (Int(lengths[symbol]) &+ extra)
             }
         }
-        // The trees cost up to about 300 bytes; data that doesn't shrink by more goes uncompressed.
-        if bits / 8 &+ 300 >= length {
+        // The trees cost about 300 bytes at most; data that doesn't shrink by more goes uncompressed, at qualities 1 and 2 before they're made.
+        if matcher.quality < 3 && bits / 8 &+ 300 >= length {
             writeUncompressedMetablock(buffer, from: start, to: end)
             return false
         }
 
         // Unsafe: unchecked flushes, here and in the functions writing the codes and commands. Safe: the
-        // meta-block is written compressed only when its estimate is smaller than storing it, and the staging
-        // buffer holds that (see `withWriter`).
+        // codes' descriptions take under 1 KB, and the commands are written only when all of it is smaller than the data stored,
+        // which the staging buffer holds (see `withWriter`).
         var span = staging.mutableSpan
         var writer = BitWriter(MutableRawSpan(mutating: &span), byteOffset: stagingEnd, bits: pendingBits, bitCount: pendingBitCount)
+        let firstBit = writer.bitPosition
         Self.writeMetablockLength(length, isUncompressed: false, to: &writer)
         // One block type per category, NPOSTFIX 0, NDIRECT 0, context mode 0 (LSB6), one literal tree, one
         // distance tree: 1 + 1 + 1 + 2 + 4 + 2 + 1 + 1 bits.
@@ -1030,6 +920,12 @@ extension BrotliEngine {
         literalCodes.store(to: &writer)
         commandCodes.store(to: &writer)
         distanceCodes.store(to: &writer)
+        // And what they did cost: all of it, against the data stored (a header of 3 to 4 bytes, and a byte's padding). Nothing before
+        // `stagingEnd` has changed, so the meta-block is forgotten by not moving it.
+        if writer.bitPosition &- firstBit &+ bits >= (length &+ 4) &* 8 {
+            writeUncompressedMetablock(buffer, from: start, to: end)
+            return false
+        }
         Self.writeCommands(
             buffer, from: start, commands.span.extracting(0..<commandCount), lastSymbol: lastSymbol,
             literals: literalCodes, commands: commandCodes, distances: distanceCodes, to: &writer
@@ -1044,7 +940,10 @@ extension BrotliEngine {
     /// bytes, over 99% literals) whose literals, sampled every 13th byte, carry more than 7.92 bits each. Such a
     /// block is stored without counting every literal and building its codes, which incompressible input otherwise
     /// paid for each meta-block before storing it anyway.
-    static func shouldCompress(_ buffer: RawSpan, from start: Int, to end: Int, _ commands: Span<BrotliCommand>) -> Bool {
+    ///
+    /// - Parameter piece: How many bytes to sample at a time, for meta-blocks that change their codes along the way: different alphabets one
+    ///   after the other look like none together (Google's quality 4 stores them). At least 64 KB, for enough samples of 256 values.
+    static func shouldCompress(_ buffer: RawSpan, from start: Int, to end: Int, _ commands: Span<BrotliCommand>, piece: Int = .max) -> Bool {
         let length = end &- start
         guard commands.count < (length &>> 8) &+ 2 else { return true }
         var literals = 0
@@ -1052,6 +951,17 @@ extension BrotliEngine {
             literals &+= Int(commands[index].insert)
         }
         guard literals &* 100 > length &* 99 else { return true }
+        var start = start
+        while (end &- start) / 2 >= piece {
+            if isCompressible(buffer, from: start, to: start &+ piece) { return true }
+            start &+= piece
+        }
+        return isCompressible(buffer, from: start, to: end)
+    }
+
+    /// Whether the bytes, sampled every 13th, carry at most 7.92 bits each.
+    private static func isCompressible(_ buffer: RawSpan, from start: Int, to end: Int) -> Bool {
+        let length = end &- start
         let sampleRate = 13
         var histogram = InlineArray<256, UInt32>(repeating: 0)
         var position = start
@@ -1081,7 +991,7 @@ extension BrotliEngine {
     }
 
     /// ISLAST 0, MNIBBLES, MLEN - 1, ISUNCOMPRESSED.
-    private static func writeMetablockLength(_ length: Int, isUncompressed: Bool, to writer: inout BitWriter) {
+    static func writeMetablockLength(_ length: Int, isUncompressed: Bool, to writer: inout BitWriter) {
         // Unsafe: an unchecked flush. Safe: the writer is the staging buffer's, which has room for the meta-block
         // this header starts (see `withWriter`).
         let value = length &- 1
@@ -1092,7 +1002,7 @@ extension BrotliEngine {
         unsafe writer.unsafeFlush()
     }
 
-    private mutating func writeUncompressedMetablock(_ buffer: RawSpan, from start: Int, to end: Int) {
+    mutating func writeUncompressedMetablock(_ buffer: RawSpan, from start: Int, to end: Int) {
         withWriter { writer in
             Self.writeMetablockLength(end &- start, isUncompressed: true, to: &writer)
             writer.alignToByte()
@@ -1211,20 +1121,30 @@ struct BrotliCode<let size: Int> {
     }
 
     func store(to writer: inout BitWriter) {
+        store(symbolBits: Self.symbolBits, to: &writer)
+    }
+
+    /// `store` for an alphabet of `alphabet` symbols, known at run time, all used ones among them: a simple code's symbols take as many bits as
+    /// that one's last.
+    func store(alphabet: Int, to writer: inout BitWriter) {
+        store(symbolBits: 64 &- (alphabet &- 1).leadingZeroBitCount, to: &writer)
+    }
+
+    private func store(symbolBits: Int, to writer: inout BitWriter) {
         if symbolCount <= 4 {
-            storeSimple(to: &writer)
+            storeSimple(symbolBits: symbolBits, to: &writer)
         } else {
             storeComplex(to: &writer)
         }
     }
 
-    private func storeSimple(to writer: inout BitWriter) {
+    private func storeSimple(symbolBits: Int, to writer: inout BitWriter) {
         // Unsafe: unchecked flushes. Safe: a code's description is part of its meta-block's estimate, which fits
         // the staging buffer (see `BrotliEngine.withWriter`); so for `storeComplex`.
         let count = max(symbolCount, 1)
         writer.add(1 | UInt64(count &- 1) &<< 2, bitCount: 4) // HSKIP 1, NSYM - 1
         for index in 0..<count {
-            writer.add(UInt64(symbols[index]), bitCount: Self.symbolBits)
+            writer.add(UInt64(symbols[index]), bitCount: symbolBits)
             unsafe writer.unsafeFlush()
         }
         if count == 4 {

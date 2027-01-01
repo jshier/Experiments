@@ -12,7 +12,7 @@ This repository's WebTransport client against others', on two servers, so that n
 
 Needs `cargo`, `go`, `node`, `jq`, `gtimeout` (coreutils), and Google Chrome (or `CHROME=PROGRAM`). All versions are pinned (`Rust/Cargo.lock`, `Go/go.sum`, `Node/package-lock.json`); what's built goes to `.build`.
 
-**Ours** (`Ours/`) is SwurlCore's `WebTransportClient`, whose calls wait on the thread they're made on, or with `--runtime async` its `AsyncWebTransport`, for tasks. `OURS=PROGRAM` takes another build of it.
+**Ours** (`Ours/`) is SwurlCore's `WebTransportClient`, whose calls wait on the thread they're made on, or its `AsyncWebTransport`, for tasks: with `--runtime async` on the threads that tasks have without asking, with `--runtime one-thread` on the one that waits for the sockets (`AsyncWebTransport.executor`), as the Rust clients' on `current`. `OURS=PROGRAM` takes another build of it.
 
 ## Clients
 

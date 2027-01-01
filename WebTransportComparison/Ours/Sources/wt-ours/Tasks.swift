@@ -21,10 +21,9 @@ private final class Tally: Sendable {
 
 /// The scenarios with ``AsyncWebTransport``: a task for whatever goes on at once, as the Rust clients have.
 struct Tasks {
-    private static let name = "ours (async)"
     private static let payload = [UInt8](repeating: 0x61, count: 64 << 10)
 
-    let url: String, resumes: Bool, sockets: Sockets, servers: Int
+    let name: String, url: String, resumes: Bool, sockets: Sockets, servers: Int
     private let connections = Connections()
 
     private func connect(_ path: String, server: Int = 0) async throws -> AsyncWebTransport {
@@ -56,11 +55,11 @@ struct Tasks {
             try await stream.write(("hello" as StaticString).bytes, isLast: true)
             try await session.sendDatagram(("datagram" as StaticString).bytes)
             let back = try await stream.readToEnd(), datagram = try await session.readDatagram { [UInt8](copying: $0) }
-            print("\(Self.name)\techo\tstream \(back == Array("hello".utf8) ? "ok" : "WRONG")\tdatagram \(datagram == Array("datagram".utf8) ? "ok" : "WRONG")")
+            print("\(name)\techo\tstream \(back == Array("hello".utf8) ? "ok" : "WRONG")\tdatagram \(datagram == Array("datagram".utf8) ? "ok" : "WRONG")")
         case .setup, .setupResumed, .setupServers:
             for index in 0..<min(max(count / 10, 1), 20) { _ = try await connect("/echo", server: index % servers) }
             let measure = Measure(), trips = try await trips(count) { _ = try await connect("/echo", server: $0 % servers) }
-            measure.end(Self.name, scenario.rawValue, count, trips: trips)
+            measure.end(name, scenario.rawValue, count, trips: trips)
             connections.tell()
         case .setupParallel:
             try await share(count / 10, parallel) { _ in _ = try await connect("/echo") }
@@ -70,7 +69,7 @@ struct Tasks {
                 _ = try await connect("/echo")
                 times.append([time() - start])
             }
-            measure.end(Self.name, scenario.rawValue, count, trips: times.all)
+            measure.end(name, scenario.rawValue, count, trips: times.all)
             connections.tell()
         case .openMany:
             _ = try await connect("/echo")
@@ -81,7 +80,7 @@ struct Tasks {
                 _ = try await session.readDatagram { $0.byteCount }
                 opened.append(session, time() - start)
             }
-            measure.end(Self.name, scenario.rawValue, count, trips: opened.times.all)
+            measure.end(name, scenario.rawValue, count, trips: opened.times.all)
             connections.tell()
         case .downloadSessions:
             var sessions: [AsyncWebTransport] = []
@@ -92,24 +91,24 @@ struct Tasks {
             try await run(count / parallel / 8)
             let measure = Measure()
             try await run(count / parallel)
-            measure.end(Self.name, scenario.rawValue, count / parallel * parallel)
+            measure.end(name, scenario.rawValue, count / parallel * parallel)
             connections.tell()
         case .tripBesideLoad:
             let session = try await connect("/echo"), busy = try await connect("/source")
             let load = Task { while true { try await download(busy, 64 << 20) } }
             defer { load.cancel() }
             let (measure, all, lost) = try await datagramTrips(session, count, size)
-            measure.end(Self.name, scenario.rawValue, count, trips: all, lost: lost)
+            measure.end(name, scenario.rawValue, count, trips: all, lost: lost)
             connections.tell()
         case .datagramTrip:
             let session = try await connect("/echo")
             let (measure, all, lost) = try await datagramTrips(session, count, size)
-            measure.end(Self.name, scenario.rawValue, count, trips: all, lost: lost)
+            measure.end(name, scenario.rawValue, count, trips: all, lost: lost)
         case .streamTrip:
             let session = try await connect("/echo")
             _ = try await trips(count / 10) { _ in try await exchange(session, size) }
             let measure = Measure(), all = try await trips(count) { _ in try await exchange(session, size) }
-            measure.end(Self.name, scenario.rawValue, count, trips: all)
+            measure.end(name, scenario.rawValue, count, trips: all)
         case .messageTrip:
             let session = try await connect("/echo"), stream = try await session.openStream()
             func trip(_: Int) async throws {
@@ -119,7 +118,7 @@ struct Tasks {
             }
             _ = try await trips(count / 10, trip)
             let measure = Measure(), all = try await trips(count, trip)
-            measure.end(Self.name, scenario.rawValue, count, trips: all)
+            measure.end(name, scenario.rawValue, count, trips: all)
         case .streams:
             let session = try await connect("/echo")
             func run(_ count: Int) async throws {
@@ -132,7 +131,7 @@ struct Tasks {
             try await run(count / 10)
             let measure = Measure()
             try await run(count)
-            measure.end(Self.name, scenario.rawValue, count)
+            measure.end(name, scenario.rawValue, count)
         case .download, .upload:
             let isDownload = scenario == .download, session = try await connect(isDownload ? "/source" : "/sink")
             func run(_ count: Int) async throws {
@@ -143,7 +142,7 @@ struct Tasks {
             try await run(count / 8)
             let measure = Measure()
             try await run(count)
-            measure.end(Self.name, "\(scenario.rawValue)-\(parallel)", count / parallel * parallel)
+            measure.end(name, "\(scenario.rawValue)-\(parallel)", count / parallel * parallel)
         case .datagramsIn:
             let session = try await connect("/datagram-source")
             func run(_ count: Int) async throws -> (Int, last: UInt64) {
@@ -166,7 +165,7 @@ struct Tasks {
             }
             _ = try await run(count / 10)
             let measure = Measure(), (got, last) = try await run(count)
-            measure.end(Self.name, scenario.rawValue, got, last: last, lost: count - got)
+            measure.end(name, scenario.rawValue, got, last: last, lost: count - got)
         case .datagramsOut:
             let session = try await connect("/datagram-sink")
             func run(_ count: Int, whole: Int) async throws -> (Int, last: UInt64) {
@@ -182,7 +181,7 @@ struct Tasks {
                 return (told, at)
             }
             let (before, _) = try await run(count / 10, whole: count / 10), measure = Measure(), (got, last) = try await run(count, whole: before + count)
-            measure.end(Self.name, scenario.rawValue, got - before, last: last, lost: max(0, count - (got - before)))
+            measure.end(name, scenario.rawValue, got - before, last: last, lost: max(0, count - (got - before)))
         }
     }
 

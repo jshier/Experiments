@@ -623,6 +623,20 @@ enum LZBitmapStream {
                 unsafe out += 128
                 group &+= 16
             } else if group &+ 16 <= wholeGroups, flag == 0, unsafe chunkEnd - literal >= 16 &* 8 &+ 8 {
+                let resolved = unsafe UnsafeRawPointer(bitmaps + group)
+                if unsafe resolved.loadUnaligned(as: UInt64.self) & resolved.loadUnaligned(fromByteOffset: 8, as: UInt64.self) == .max {
+                    // Literals only (every bitmap 0xFF): 128 bytes as they are.
+                    let target = UnsafeMutableRawPointer(out), source = unsafe UnsafeRawPointer(literal)
+                    for offset in stride(from: 0, to: 128, by: 16) {
+                        unsafe target.storeBytes(
+                            of: source.loadUnaligned(fromByteOffset: offset, as: SIMD16<UInt8>.self), toByteOffset: offset, as: SIMD16<UInt8>.self
+                        )
+                    }
+                    unsafe literal += 128
+                    unsafe out += 128
+                    group &+= 16
+                    continue
+                }
                 let blockEnd = group &+ 16
                 repeat {
                     let bitmap = unsafe Int(bitmaps[group])

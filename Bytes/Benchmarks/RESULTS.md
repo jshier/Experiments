@@ -19,6 +19,49 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2027-01-01: a simulated connection that timed out (`BytesQUIC`)
+
+**`SendingSimulationBulkTests`, seed 956, ended by its idle timeout: the simulation's rules, not the client's.** A network that loses a fifth of the datagrams each way. Near the end little was under way, and the client did what RFC 9002 asks: seven probe timeouts without an acknowledgement, each twice as long after the one before, two packets each; six times the
+answer was lost, once both probes (the trace is below). One pair of probes in four gets no answer there, so seven in a row come once in some ten thousands of such pauses, and the bulk set has that many. No timer, window, or limit was missing. The simulation now has no idle timeout: a client that stops asking shows as a run that never ends, and
+everything written has to arrive. Seed 956 is in the fast set; 20,000 seeds pass (70 s).
+
+Real connections: one that loses a fifth of its packets both ways and has little under way can end like that after 30 s without a word, as any QUIC client's would. RFC 9002 has the pause between probes double, and no limit to it; ours follows it, so there are only four probes in the last 30 s. A limit would help such a connection, and go against the RFC's words: not done.
+
+    65.7, 66.0, 66.5 s  two probes each    their one acknowledgement lost each time
+    66.6 s              a small packet of the server's arrives, no acknowledgement
+    67.5, 69.5 s        one probe lost     acknowledgement lost
+    73.6 s              both probes lost
+    81.7 s              two probes         acknowledgement lost
+    97.5 s              30 s since the first packet after the last that came: over
+
+## 2027-01-01: Base64 encoded and in lines, ahead of simdutf or level (`BytesBase64`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`Tools/bench-rivals Bytes Base64Benchmarks`, three rounds in turn, others building beside it (load 10 to 35). Cycles of the row's iteration in thousands, before (two rounds, the same day) and now:
+
+| | Before | Now | simdutf | Now, simdutf = 1 (before) |
+|---|--:|--:|--:|--:|
+| Encode 40 B | 3,837 | 1,805 | 2,939 | **0.61** (1.31) |
+| Encode 47 B | 3,269 | 1,537 | 2,769 | **0.56** (1.18) |
+| Encode 64 B | 2,886 | 1,443 | 1,902 | **0.76** (1.52) |
+| Encode 95 B | 1,989 | 1,171 | 1,723 | **0.68** (1.15) |
+| Encode 1000 B | 864 | 716 | 769 | **0.93** (1.12) |
+| Encode 1 KB | 874 | 709 | 755 | **0.94** (1.16) |
+| Encode 16 KB | 785 | 694 | 704 | **0.99** (1.12) |
+| Encode 1 MB | 780 | 708 | 709 | level (1.11) |
+| Encode 64 MB | 13,013 | 11,788 | 11,346 | level: 1.04, rounds 4% apart (1.10) |
+| Decode 16 KB, 76-column lines | 2,044 | 1,452 | 1,788 | **0.81** (1.15) |
+
+Decoding without whitespace is as it was, 0.47 to 0.87.
+
+
+- **The encoder's block**: 30 vector instructions for 34. A core starts four a cycle, and a lookup counts by its registers: four are three instructions, three are two, **two are one**. So each group's bytes are paired by lookups in two registers as numbers of 16 bits, where one shift by 2 puts one value of each pair in its byte and the other 2 bits beside it, and a lookup in two registers puts the characters in order. 7.9 cycles for 48 bytes (8.9 before, simdutf 8.1; 7.5 would be the least).
+- **Short input and the end** stay in registers: 12 bytes to 16 characters at a time, the last 12 overlapping those before. Before, the bytes went through a block of 48 on the stack, and 54 to 64 characters were copied out of one.
+- **Lines** of the same length, 16 to 256 characters in whole groups, are decoded where they are, 16 characters at a time, the last 16 of each overlapping. Before, they were gathered into a buffer of 1,024 first, 10 cycles a line.
+- The same output, errors, and places of errors as before, and nothing written outside: every length from 0 to 300 at 16 alignments in four alphabets, every byte value in every position of 13 lengths (1.3 million texts), and 356,000 texts in lines of 1 to 300, whole and damaged.
+- No allocations, as before (the three rows' limits hold).
+
+**JSON's numbers**, `Float`s, and the index: `JSONComparison/RESULTS.md`, the same day. New in Bytes for these: `ByteLanes.lookup(in:)` in 32 bytes, `shiftedHalfWords(by:)`, `doubledProductsHigh(_:_:)`, `InterleavedByteBlock.combinedBits`; each is one instruction but the last (three).
+
 ## 2026-12-31, evening: Base64 against simdutf and Foundation (`BytesBase64`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 falling to 4)
 
 `Tools/bench-rivals Bytes Base64Benchmarks`, three rounds in turn. One pass, everyone in turn, nothing else running; raw output `~/Scratch/comparisons-1231.noindex/first`. By cycles of our best form against the best other, which is simdutf in every row that isn't won:

@@ -1,15 +1,18 @@
 import ArgumentParser
+import ArgumentParserMacros
 import Darwin
 import Foundation
 import FuzzCore
 import FuzzTargets
 
 /// Tools/fuzz builds this with a sanitizer and coverage, and runs it.
+@DirectParsing
 @main
 struct Fuzz: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "fuzz", abstract: "Fuzzes this repository's decoders and parsers.", subcommands: [Run.self, Work.self], defaultSubcommand: Run.self)
 }
 
+@DirectParsing
 struct Run: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "run", abstract: "Runs targets, or lists them.")
 
@@ -93,6 +96,7 @@ struct Run: ParsableCommand {
 }
 
 /// The process that runs inputs: started by the other command.
+@DirectParsing
 struct Work: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "worker", shouldDisplay: false)
 

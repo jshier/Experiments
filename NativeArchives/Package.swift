@@ -22,9 +22,8 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "NativeArchives", targets: ["NativeArchives"]),
-        // `unwrap`'s command, for the Unwrap app's embedded copy (its own Xcode target, an `@main` type calling it).
-        .library(name: "UnwrapCommand", targets: ["UnwrapCommand"]),
         // ArchiveCommandLine is the two tools' own (`package`): no product.
+        // (The Unwrap app embeds `unwrap` too, built from here: Unwrap/Scripts/build-tool.)
         .executable(name: "unwrap", targets: ["unwrap"]),
         .executable(name: "nunzip", targets: ["nunzip"]),
     ],
@@ -156,6 +155,7 @@ let package = Package(
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "ArgumentParserMacros", package: "swift-argument-parser"),
             ],
             path: "Fixtures/DecoderWidths",
             // Extern: `proc_reset_footprint_interval` declared from Swift.

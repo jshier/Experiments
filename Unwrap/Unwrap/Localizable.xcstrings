@@ -337,6 +337,18 @@
         }
       }
     },
+    "compressionLz4" : {
+      "comment" : "Settings, Compression: a compression method's name (not translated) and its traits. Files stored this way can't be read by older versions of macOS.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LZ4 (faster, only for macOS 27 and later)"
+          }
+        }
+      }
+    },
     "compressionLzbitmap" : {
       "comment" : "Settings, Compression: a compression method's name (not translated) and its trait.",
       "extractionState" : "manual",
@@ -1871,6 +1883,30 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "To move the map, scroll holding"
+          }
+        }
+      }
+    },
+    "settingsNoDates" : {
+      "comment" : "Settings, General: toggle's label. Off, expanded items get the dates they have in their archive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Don't keep the archive's dates"
+          }
+        }
+      }
+    },
+    "settingsNoDatesExplanation" : {
+      "comment" : "Settings, General: explanation under “Don't keep the archive's dates”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Everything is dated when it’s expanded, which is a little faster for many small files."
           }
         }
       }

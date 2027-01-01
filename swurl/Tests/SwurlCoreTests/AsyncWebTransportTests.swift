@@ -3,6 +3,7 @@ import BytesQUICTestSupport
 import BytesSockets
 import BytesTesting
 import BytesTestSupport
+import Darwin
 import SwurlCore
 import Synchronization
 import Testing
@@ -209,6 +210,31 @@ import WebTransport
         #expect(received == message)
         await session.close()
         _ = server.stop()
+    }
+
+    /// Tasks on the thread that waits for the sockets: many streams at once, and much more than any buffer holds, which takes the session's own task too. None has another thread.
+    @Test(.ownThreads(timeLimit: .minutes(1))) func onTheSharedThread() async throws {
+        let server = try Tests.server([Tests.accepts, .echo(skipping: 3)])
+        let threads = try await withTaskExecutorPreference(AsyncWebTransport.executor) {
+            let session = try await Self.connect(server)
+            let threads = try await withThrowingTaskGroup(of: Set<UInt>.self) { group in
+                for index in 0..<20 {
+                    group.addTask {
+                        let message = SampleBytes.random(index == 0 ? 3_000_000 : index * 3_000, seed: UInt64(index)), stream = try await session.openStream()
+                        async let sent: Void = stream.write(message.span.bytes, isLast: true)
+                        #expect(try await stream.readToEnd() == message)
+                        try await sent
+                        return [UInt(bitPattern: pthread_self())]
+                    }
+                }
+                return try await group.reduce(into: Set<UInt>()) { $0.formUnion($1) }
+            }
+            await session.close()
+            return threads
+        }
+        #expect(threads.count == 1)
+        let client = try #require(server.stop().first)
+        #expect(client.violations.isEmpty, "\(client.violations)")
     }
 
     /// Letting go of a session closes it.

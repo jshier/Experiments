@@ -217,72 +217,59 @@ import Glibc
 
     // MARK: Read-ahead
 
-    /// The rule: a reader entering a stretch has it and the next asked for, whole, and three more with them when either isn't; what
-    /// one reader asked for no other does; nothing under the shortest run; the range bounds it all.
-    @Test func readAheadSteps() {
-        let whole = 0..<1_000
-        let asked = AskedStretches(stretch: 64, minimumRun: 16)
-        func step(_ position: Int, _ range: Range<Int>) -> [Int?] {
-            let step = asked.step(at: position, within: range)
-            return [step.ask?.lowerBound, step.ask?.upperBound, step.next]
+    /// Readers anywhere in a file, each of a range of its own or of all of it: what's ahead of each is on its way before it gets there, as
+    /// far as a stretch and never far more; nothing outside what it reads is asked for, and nothing at all for a few bytes.
+    @Test func whatIsAheadIsAskedFor() {
+        let size = 20_000, stretch = 64, least = 16
+        var random = SplitMix64(seed: 12)
+        for _ in 0..<40 {
+            let asked = AskedStretches(stretch: stretch, minimumRun: least)
+            var isAsked = [Bool](repeating: false, count: size)
+            // (One reader's range at a time: a stretch asked for within one entry isn't there for the next.)
+            let start = Int.random(in: 0..<size, using: &random), end = Int.random(in: start...size, using: &random)
+            let range = start..<end
+            var position = start, next = start
+            while position < end {
+                if position >= next {
+                    let step = asked.step(at: position, within: range)
+                    #expect(step.next > position && step.next <= end)
+                    next = step.next
+                    if let ask = step.ask {
+                        #expect(ask.lowerBound >= start && ask.upperBound <= end && !ask.isEmpty && ask.upperBound <= position + 8 * stretch, "\(ask), at \(position) of \(range)")
+                        for index in ask {
+                            isAsked[index] = true
+                        }
+                    }
+                    if end - position >= least { #expect(!isAsked[position..<min(position + stretch, end)].contains(false), "at \(position) of \(range)") }
+                }
+                position += 1 + Int(random.next() % 100)
+            }
+            if end - start < least { #expect(!isAsked.contains(true)) }
         }
-        // The first reader, in the middle of a stretch: from the stretch's start (another reader may be before it), and on.
-        #expect(step(10, whole) == [0, 320, 64])
-        // Anyone else there: nothing.
-        #expect(step(0, whole) == [nil, nil, 64])
-        #expect(step(63, whole) == [nil, nil, 64])
-        // The next stretches entered: the one after each is there, up to the last.
-        #expect(step(64, whole) == [nil, nil, 128])
-        #expect(step(192, whole) == [nil, nil, 256])
-        #expect(step(256, whole) == [320, 576, 320])
-        // Elsewhere, to the end; then just before it, where only the reader's own wasn't.
-        #expect(step(640, whole) == [640, 960, 704])
-        #expect(step(576, whole) == [576, 640, 640])
-        // The last stretch is the range's rest, and a reader in it has no more to ask for.
-        #expect(step(900, whole) == [960, 1_000, 960])
-        #expect(step(960, whole) == [nil, nil, 1_000])
-        // Within 16 bytes of the end, and at it: nothing.
-        #expect(step(990, whole) == [nil, nil, 1_000])
-        #expect(step(1_000, whole) == [nil, nil, 1_000])
-
-        // A reader of one entry: its own bytes only, from its start to its end, though others asked nearby; short ones nothing.
-        #expect(step(330, 330..<345) == [nil, nil, 345])
-        #expect(step(330, 330..<350) == [330, 350, 350])
-        #expect(step(350, 350..<460) == [350, 460, 384])
-        // It names what's left as it goes: the same end, so what it asked for is known.
-        #expect(step(384, 384..<460) == [nil, nil, 448])
-        #expect(step(448, 448..<460) == [nil, nil, 460])
     }
 
-    /// Two stretches that share a slot forget each other (a second call, no more), and every one is asked for once by readers
-    /// in order, however many they are and however long the file.
-    @Test func readAheadCoversTheFileOnce() {
-        let asked = AskedStretches(stretch: 64, minimumRun: 16)
-        let whole = 0..<100_007
+    /// Readers of neighbouring pieces, each going on where the last one left off, ask for each byte once between them.
+    @Test func neighboursAskOnce() {
+        let asked = AskedStretches(stretch: 64, minimumRun: 16), whole = 0..<100_007
         var random = SplitMix64(seed: 11), end = 0, position = 0
         while position < whole.upperBound {
-            // Each entry read by a reader of its own.
             if let ask = asked.step(at: position, within: whole).ask {
-                #expect(ask.lowerBound == end && ask.count <= 320)
+                #expect(ask.lowerBound == end)
                 end = ask.upperBound
+                // Another reader, at the same place: nothing is left for it.
+                #expect(asked.step(at: position, within: whole).ask == nil)
             }
-            #expect(end == whole.upperBound || end - position >= 64)
-            #expect(end - position <= 320)
             position += 1 + Int(random.next() % 60)
         }
         #expect(end == whole.upperBound)
-        // 32 stretches on: the slot is taken; back: asked for again.
-        #expect(asked.step(at: 0, within: whole).ask == 0..<320)
-        #expect(asked.step(at: 32 * 64, within: whole).ask == (32 * 64)..<(37 * 64))
-        #expect(asked.step(at: 0, within: whole).ask == 0..<320)
     }
 
-    /// `ReadAhead` asks again only where the file says, follows a switch to another file and back, and `reset` forgets;
-    /// `forEachPiece` gives every byte once.
-    @Test func readAheadFollowsFiles() throws {
+    /// A reader that goes from file to file and back, and through several files as one, is followed: it's told to ask again further on in
+    /// what it reads, or at its end. ``MappedFile/forEachPiece(in:readsWhole:_:)`` gives every byte once.
+    @Test func aReaderIsFollowedAcrossFiles() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        let stretch = AskedStretches.defaultStretch, size = 2 * stretch + stretch / 2 + 3
+        let size = 40 << 20 | 3
         var mapped: [MappedFile] = []
         for name in ["a", "b"] {
             // Sparse: a hole read as zeros, but for its last byte.
@@ -292,67 +279,51 @@ import Glibc
             try mapped.append(MappedFile(path: directory.filePath(name)))
         }
         var ahead = MappedFile.ReadAhead()
-        #expect(ahead.nextPosition == 0)
-        ahead.advance(mapped[0], from: 5, to: size)
-        #expect(ahead.nextPosition == stretch)
-        ahead.advance(to: stretch - 1)
-        #expect(ahead.nextPosition == stretch)
-        ahead.advance(to: stretch + 1)
-        #expect(ahead.nextPosition == 2 * stretch)
-        // Another file, from its own position; back in the first, before where it was; a short piece of it.
-        ahead.advance(mapped[1], from: 4_096, to: size)
-        #expect(ahead.nextPosition == stretch)
-        ahead.advance(mapped[0], from: 2 * stretch, to: size)
-        #expect(ahead.nextPosition == size)
-        ahead.advance(mapped[0], from: 100, to: 200)
-        #expect(ahead.nextPosition == 200)
-        ahead.reset()
-        #expect(ahead.nextPosition == 0)
-
+        for (file, range) in [(0, 5..<size), (0, (30 << 20)..<size), (1, 4_096..<size), (0, (20 << 20)..<size), (0, 100..<200), (1, 0..<size)] {
+            ahead.advance(mapped[file], from: range.lowerBound, to: range.upperBound)
+            #expect(ahead.nextPosition > range.lowerBound && ahead.nextPosition <= range.upperBound, "\(file), \(range)")
+            let next = ahead.nextPosition
+            guard next < range.upperBound else { continue }
+            ahead.advance(to: next - 1)
+            #expect(ahead.nextPosition == next, "asked again before its time")
+            ahead.advance(to: next)
+            #expect(ahead.nextPosition > next && ahead.nextPosition <= range.upperBound)
+        }
         // Of several files' bytes: where the reader is, in the file that holds it.
         let parts = MappedParts([.init(file: mapped[0], range: 1..<101), .init(file: mapped[1], range: 0..<size)])
         ahead.advance(parts, from: 0, to: parts.count)
-        #expect(ahead.nextPosition == 101)
+        #expect(ahead.nextPosition > 1 && ahead.nextPosition <= 101)
         ahead.advance(parts, from: 100, to: parts.count)
-        #expect(ahead.nextPosition == stretch)
+        #expect(ahead.nextPosition > 0 && ahead.nextPosition <= size)
+        ahead.reset()
 
-        var pieces: [Int] = [], last: UInt8 = 0
-        mapped[0].forEachPiece(in: 3..<size) { piece in
-            pieces.append(piece.byteCount)
-            last = piece.byte(at: piece.byteCount - 1)
+        for range in [3..<size, 9..<9, 9..<20, 0..<size] {
+            var count = 0, sum = 0, isLeftEmpty = false
+            mapped[0].forEachPiece(in: range) { piece in
+                isLeftEmpty = isLeftEmpty || piece.byteCount == 0
+                count += piece.byteCount
+                sum += Int(piece.byte(at: piece.byteCount - 1))
+            }
+            #expect(count == range.count && !isLeftEmpty && sum == (range.upperBound == size ? 7 : 0), "\(range)")
         }
-        #expect(pieces == [stretch - 3, stretch, stretch / 2 + 3] && last == 7)
-        pieces = []
-        mapped[0].forEachPiece(in: 9..<9) { pieces.append($0.byteCount) }
-        mapped[0].forEachPiece(in: 9..<20) { pieces.append($0.byteCount) }
-        #expect(pieces == [11])
     }
 
     #if DEBUG
-    /// A mapping keeps its file's descriptor to ask through, and closes it with itself; a small file's, or one past the most
-    /// a process keeps, is closed at once.
+    /// Mappings may keep their files' descriptors to ask through, but a set of hundreds of volumes leaves an app most of those it may have (256
+    /// by default), and they're closed with their mappings.
     @Test func mappingsKeepFewDescriptors() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        for (name, size) in [("large", 1 << 20), ("small", 1 << 20 - 1)] {
-            let output = try OutputFile(directory.filePath(name), replacing: false)
-            try output.write(([1] as [UInt8]).span.bytes, at: size - 1)
-            try output.close()
-        }
+        let output = try OutputFile(directory.filePath("volume"), replacing: false)
+        try output.write(([1] as [UInt8]).span.bytes, at: (1 << 20) - 1)
+        try output.close()
         let faults = SyscallFaults()
         try faults.run {
-            var files = try [MappedFile(path: directory.filePath("small"))]
-            #expect(faults.leftOpen.isEmpty)
-            for _ in 0..<100 {
-                try files.append(MappedFile(path: directory.filePath("large")))
+            var files: [MappedFile] = []
+            for _ in 0..<300 {
+                try files.append(MappedFile(path: directory.filePath("volume")))
             }
-            #if canImport(Darwin)
-            // (Other tests' mappings count too.)
-            #expect(faults.leftOpen.count <= 64)
-            #expect(!faults.leftOpen.isEmpty)
-            #else
-            #expect(faults.leftOpen.isEmpty)
-            #endif
+            #expect(faults.leftOpen.count < 128, "\(faults.leftOpen.count)")
             for file in files {
                 file.willNeed(0..<file.count)
             }

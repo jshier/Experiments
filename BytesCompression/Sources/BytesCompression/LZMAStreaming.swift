@@ -102,8 +102,9 @@ struct LZMAWindow: ~Copyable {
         if capacity < target {
             // The whole window at once. Not zeroed: the decode loops read only bytes they wrote, so pages beyond
             // the output aren't touched (or made resident). A window outgrown by a later stream at least doubles
-            // (up to the size with no stated size), so streams of growing sizes reallocate only a few times.
-            let size = capacity == 0 ? target : max(target, min(capacity &* 2, fullTarget))
+            // (up to the size with no stated size), so streams of growing sizes reallocate only a few times; but not past
+            // the least size, if there is one: the caller's largest stream's, and what it counts for the window.
+            let size = capacity == 0 ? target : max(target, min(capacity &* 2, fullTarget, minimumSize > 0 ? minimumSize : .max))
             memory.grow(to: size, preserving: position, zeroed: false)
             if capacity &- position >= needed { return }
         }
@@ -436,6 +437,10 @@ public struct LZMADecoder: ~Copyable {
     /// Whether the stream has ended and all its output has been delivered.
     package var isFinished: Bool { stage == .finished && window.delivered == registers.position }
 
+    /// The most that LZMA (or LZMA2) can expand a byte to, rounded up: how far a stated size is believable. Nothing takes fewer bits than a match of 273 bytes at the last
+    /// distance, 14 decisions, and none of them less than 0.022 (a probability of 2,017 in 2,048, the most there is): 7,090 bytes for each byte stored.
+    package static var maximumExpansion: Int { 1 << 13 }
+
     /// The most unconsumed input a call may need before it can make progress: 20 bytes, the most one symbol
     /// reads.
     public static var maximumUnitByteCount: Int { 20 }
@@ -540,8 +545,7 @@ public struct LZMADecoder: ~Copyable {
                     return TransformProgress(consumed: consumed, produced: produced, status: .needsInput)
                 }
                 var decoder = unsafe LZMARangeDecoder(
-                    range: range, code: code, input: input + consumed, end: input + count, probabilities: workspace.base,
-                    careful: true
+                    range: range, code: code, input: input + consumed, end: input + count, probabilities: workspace.base
                 )
                 try LZMALoop.decodeEndMarker(&registers, &decoder, model: model)
                 guard decoder.code == 0 else { throw .invalidValue }
@@ -556,8 +560,7 @@ public struct LZMADecoder: ~Copyable {
                     return TransformProgress(consumed: consumed, produced: produced, status: .needsInput)
                 }
                 var decoder = unsafe LZMARangeDecoder(
-                    range: range, code: code, input: input + consumed, end: input + count, probabilities: workspace.base,
-                    careful: true
+                    range: range, code: code, input: input + consumed, end: input + count, probabilities: workspace.base
                 )
                 // Any failure: more than the container states.
                 try rethrowing(as: { _ in BytesError.mismatch }) { () throws(BytesError) in
@@ -584,7 +587,7 @@ public struct LZMADecoder: ~Copyable {
         let dictionary = unsafe window.base!
         let end = unsafe input + count
         var decoder = unsafe LZMARangeDecoder(
-            range: range, code: code, input: input + consumed, end: end, probabilities: workspace.base, careful: true
+            range: range, code: code, input: input + consumed, end: end, probabilities: workspace.base
         )
         let sizeEnd = (uncompressedSize ?? markerSize).map { $0 &- window.discarded } ?? .max
         let limit = min(window.capacity, sizeEnd)

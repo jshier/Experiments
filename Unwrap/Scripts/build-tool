@@ -1,0 +1,102 @@
+#!/bin/bash
+# build-tool — build the `unwrap` command-line tool as the app embeds it: what Xcode's UnwrapTool target runs, through
+# `mise run tool`.
+#
+# usage: Scripts/build-tool [--debug]
+#
+# The program is NativeArchives' own `unwrap`. For a Release app, to test or to distribute, Tools/build-cli builds it as it does
+# swurl, swing, and swerf. Xcode can't do that: it links each package's module by itself first, which marks everything in it as
+# used, and the program looks up 500 symbols more at every launch (Tools/build-cli --help). Linking that way takes a minute on one
+# core, so a Debug app gets a debug build (--debug, or Xcode's CONFIGURATION), with its symbols.
+#
+# Xcode says where the program goes and how it's signed (TARGET_BUILD_DIR, EXPANDED_CODE_SIGN_IDENTITY, …): it signs only
+# what it links. Without Xcode, the program goes to .build/tool, signed for this Mac alone. SwiftPM has build folders of its own
+# for this (NativeArchives/.build-cli, and .build-app for debug builds), so what didn't change isn't built again, and nobody waits
+# for `swift test` in NativeArchives.
+#
+# build-tool.xcfilelist has what the target watches, as Xcode runs it only when something there changed. This fails if a
+# package that NativeArchives depends on isn't in it: the app would go on with an old tool.
+set -u -o pipefail
+cd "$(dirname "$0")/.." || exit 2
+configuration=${CONFIGURATION:-Release}
+case "${1:-}" in
+  '') ;;
+  --debug) configuration=Debug ;;
+  -h | --help) sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p;}' "$0"; exit 0 ;;
+  *) echo "usage: Scripts/build-tool [--debug]" >&2; exit 2 ;;
+esac
+
+# (Xcode shows a line that begins like this as the target's error.)
+fail() { echo "error: $*" >&2; exit 1; }
+
+# NativeArchives and every local package it needs, each once.
+packages=' ' left='NativeArchives'
+while [ -n "$left" ]; do
+  package=${left%% *}
+  left=${left#"$package"}
+  left=${left# }
+  case "$packages" in *" $package "*) continue ;; esac
+  [ -f "../$package/Package.swift" ] || fail "no package at ../$package"
+  packages="$packages$package "
+  left="$left$(perl -ne 'print " $1" while m{\.package\((?:name: "[^"]*", )?path: "\.\./([^"/]+)"}g' "../$package/Package.swift")"
+  left=${left# }
+done
+for package in $packages; do
+  for input in Package.swift Sources; do
+    grep -qxF "\$(SRCROOT)/../$package/$input" Scripts/build-tool.xcfilelist ||
+      fail "Scripts/build-tool.xcfilelist doesn't have \$(SRCROOT)/../$package/$input: a change there wouldn't reach the app's tool"
+  done
+done
+
+# Without Xcode's settings, which SwiftPM and the compiler would take for theirs (SDKROOT, TOOLCHAINS, …). The Xcode is the same.
+# Homebrew is there for its `pkg-config`, which finds the libraries of some packages' tests: without it SwiftPM warns, and builds
+# everything again that a `Tools/build-cli` from a shell has built.
+environment=(HOME="$HOME" USER="${USER:-}" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin)
+for name in DEVELOPER_DIR SSH_AUTH_SOCK; do
+  [ -z "${!name:-}" ] || environment+=("$name=${!name}")
+done
+if [ "$configuration" = Debug ]; then
+  options=()
+  # (Nothing when there is no swift-syntax built beforehand for this compiler.)
+  while IFS= read -r option; do
+    [ -z "$option" ] || options+=("$option")
+  done < <(env -i "${environment[@]}" ../Tools/swift-syntax-prebuilt flags 2> /dev/null | tr ' ' '\n')
+  env -i "${environment[@]}" swift build --package-path ../NativeArchives --scratch-path ../NativeArchives/.build-app --product unwrap \
+    ${options[@]+"${options[@]}"} 2>&1 || fail "unwrap doesn't build"
+  built=../NativeArchives/.build-app/debug/unwrap
+else
+  # (SwiftPM says of every build that its older build system will go, which Tools/tests watches for: no warning of the app's.)
+  env -i "${environment[@]}" ../Tools/build-cli ../NativeArchives unwrap 2>&1 |
+    { grep -v "warning: '--build-system native' has been deprecated" || true; } || fail "unwrap doesn't build"
+  built=../NativeArchives/.build/release/unwrap
+fi
+
+directory=${TARGET_BUILD_DIR:-$PWD/.build/tool}
+mkdir -p "$directory" || exit
+case "${DEBUG_INFORMATION_FORMAT:-}" in
+  *dsym) xcrun dsymutil "$built" -o "$DWARF_DSYM_FOLDER_PATH/unwrap.dSYM" || fail "no debug information for unwrap" ;;
+esac
+
+# Made beside the old one and put in its place: macOS remembers a file's signature, and ends a program whose bytes changed
+# under it.
+new="$directory/unwrap.new"
+if [ "$configuration" = Debug ]; then
+  cp "$built" "$new" || exit
+else
+  # (It warns that the linker's signature is gone. What follows makes another.)
+  xcrun strip -o "$new" "$built" 2> /dev/null || fail "couldn't strip unwrap"
+fi
+flags=(-o runtime)
+# Without an entitlements file, exporting the app would give the tool a provisioning profile's (LESSONS.md, 2026-12-11).
+[ -z "${CODE_SIGN_ENTITLEMENTS:-}" ] || flags+=(--entitlements "$CODE_SIGN_ENTITLEMENTS" --generate-entitlement-der)
+[ "${ACTION:-}" = install ] || flags+=(--timestamp=none)
+# Xcode's setting is written for a shell: an identifier, and a requirement in quotation marks.
+eval "flags+=(${OTHER_CODE_SIGN_FLAGS:-})"
+codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" "${flags[@]}" "$new" 2> "$new.log" ||
+  { cat "$new.log" >&2; rm "$new.log"; fail "couldn't sign unwrap"; }
+rm "$new.log"
+mv -f "$new" "$directory/unwrap" || exit
+# An archive has its products elsewhere, and links to them where the app looks for them.
+products=${BUILT_PRODUCTS_DIR:-$directory}
+[ "$products" -ef "$directory" ] || ln -sf "$directory/unwrap" "$products/unwrap" || exit
+echo "$directory/unwrap: $("$directory/unwrap" --version)"

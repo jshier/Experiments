@@ -74,6 +74,21 @@ struct ByteLaneArithmeticTests {
         }
     }
 
+    /// Divisions by constants, and products at the lanes' limits.
+    @Test func doubledProducts() {
+        for first in stride(from: UInt32(0), through: 99_999_999, by: 99_991) {
+            let numbers = SIMD4<UInt32>(first, 99_999_999 - first, first / 7, .max >> 1), by = SIMD4<UInt32>(109_951_163, 109_951_163, 3, .max >> 1)
+            let high = ByteLanes.doubledProductsHigh(numbers, by)
+            for lane in 0..<4 { #expect(high[lane] == UInt32((UInt64(numbers[lane]) * UInt64(by[lane])) >> 31)) }
+        }
+        for first in UInt16(0)..<100 {
+            let numbers = SIMD8<UInt16>(first, 99 - first, first * 300, .max >> 1, 0, 1, 9, 10), by = SIMD8<UInt16>(3296, 3296, 77, .max >> 1, 3296, 3296, 3296, 3296)
+            let high = ByteLanes.doubledProductsHigh(numbers, by)
+            for lane in 0..<8 { #expect(high[lane] == UInt16((UInt32(numbers[lane]) * UInt32(by[lane])) >> 15)) }
+            #expect(high[0] == first / 10)
+        }
+    }
+
     /// Shifts by every count, and what else is done to bits, against the same with integers.
     @Test func shiftsAndSums() {
         let lanes = ByteLanes(SIMD16<UInt8>(1, 0x80, 0xC3, 0x5A, 0xFF, 7, 0x10, 0x3C, 2, 0x81, 0x99, 0x66, 0xFE, 0, 0x7F, 0xE1))
@@ -82,6 +97,8 @@ struct ByteLaneArithmeticTests {
         for count in -70...70 {
             let counts = ByteLanes(SIMD16(repeating: UInt8(bitPattern: Int8(count))))
             #expect(lanes.shifted(by: counts).vector.indices.map { lanes.shifted(by: counts).vector[$0] } == (0..<16).flatMap { bytes(UInt64(UInt8(truncatingIfNeeded: value($0, 1) << count)), 1) })
+            let halfWords = lanes.shiftedHalfWords(by: counts).vector
+            #expect(halfWords.indices.map { halfWords[$0] } == (0..<8).flatMap { bytes(UInt64(UInt16(truncatingIfNeeded: value($0 * 2, 2) << count)), 2) })
             let words = lanes.shiftedWords(by: counts).vector
             #expect(words.indices.map { words[$0] } == (0..<4).flatMap { bytes(UInt64(UInt32(truncatingIfNeeded: value($0 * 4, 4) << count)), 4) })
             let doubleWords = lanes.shiftedDoubleWords(by: counts).vector

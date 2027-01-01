@@ -214,7 +214,7 @@ struct UnwrapCommandLineTests {
     @Test(arguments: [
         ["test", "a.zip"], ["test", "--authenticate", "a.aea"], ["list", "-l", "a.zip"], ["info", "a.zip"],
         ["extract", "-d", "o", "--existing", "replace", "a.zip"], ["extract", "-d", "o", "--existing", "skip", "--duplicates", "first", "a.zip"],
-        ["expand", "--no-quarantine", "a.zip"], ["a.zip", "--quarantine"], ["--decoders", "2", "--writers", "3", "a.zip"],
+        ["expand", "--no-quarantine", "a.zip"], ["--no-dates", "a.zip"], ["extract", "-d", "o", "--no-dates", "a.zip"], ["a.zip", "--quarantine"], ["--decoders", "2", "--writers", "3", "a.zip"],
         ["--read-mode", "map", "a.zip"], ["list", "--recipient-key-file", "k", "a.aea"], ["test", "--signer-key-file", "k", "a.aea"],
         ["decrypt", "--wkms-key-file", "k", "a.aea"], ["decrypt", "--fetch-wkms-key", "a.aea"], ["info", "--no-trust-evaluation", "a.aea"],
         ["decrypt", "-o", "out", "-r", "0:4K", "a.aea"], ["extract", "-d", "o", "--keep-going", "--owners", "--special-bits", "--archive-utility", "a"],

@@ -3,7 +3,7 @@
 # and peak memory per process, from `/usr/bin/time -l` (no attaching, no prompts). For comparing a driver with
 # reference tools (`7zz t -mmt1`, `unrar t`) on the same input, where package-benchmark can't run the other program.
 #
-# usage: Tools/compare-runs [--rounds N] [--keep-output] NAME=COMMAND...
+# usage: Tools/compare-runs [--rounds N] [--keep-output] [--fresh DIR [--settle S]] NAME=COMMAND...
 #
 # Each COMMAND is run by `/bin/bash -c` (quote it as one argument; it may use globs), its stdout and stderr discarded
 # unless --keep-output (then they go to stderr). Every round runs every command once, the order rotated by one each
@@ -14,6 +14,10 @@
 # tool`, a pipeline) keeps bash as the measured process: times are still the whole tree's, but instructions, cycles,
 # and peak memory are bash's own (~21 M, 1.9 MiB for every command). End it with `exec tool …` to measure the tool.
 #
+# --fresh DIR is for commands that fill a folder, such as extractions: before each run DIR is made empty (and `sync` run, then S seconds
+# waited, 2 unless told: deleting a large tree goes on after `rm` ends, and slows what comes next), outside the timing. Name it in
+# the commands. DIR must not exist before, and is removed at the end.
+#
 # Output, tab-separated, one line per command in the order given:
 #   name  rounds  wall min  wall max  cpu min (user+sys)  instructions min  cycles min  peak memory max
 # Times in seconds (3 decimals), counts in G (billions, 3 significant digits) when at least 1 G, else M; memory in MiB
@@ -22,7 +26,7 @@
 # counts don't (AGENTS.md, Benchmarks).
 source "$(dirname "$0")/lib/common.sh" || exit 2
 
-rounds=3
+rounds=3 fresh='' settle=2
 keep=
 names=()
 commands=()
@@ -30,6 +34,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --rounds) need_value "$@"; need_number "$1" "$2"; rounds="$2"; shift ;;
         --keep-output) keep=1 ;;
+        --fresh) need_value "$@"; fresh="$2"; shift ;;
+        --settle) need_value "$@"; need_decimal "$1" "$2"; settle="$2"; shift ;;
         -h|--help) usage ;;
         -*) die "unknown option $1" ;;
         *=*) names+=("${1%%=*}"); commands+=("${1#*=}") ;;
@@ -43,8 +49,21 @@ for name in "${names[@]}"; do
     [[ -n "$name" && "$name" != *$'\t'* ]] || die "a NAME is non-empty, without tabs"
 done
 
+if [[ -n "$fresh" ]]; then
+    [[ "$fresh" == /* ]] || fresh="$PWD/$fresh"
+    [[ ! -e "$fresh" ]] || die "--fresh $fresh exists: it's emptied before every run, so it has to be a new folder"
+    [[ -d "${fresh%/*}" ]] || die "--fresh: there's no folder ${fresh%/*}"
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/compare-runs.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+# The folder is this tool's own (it didn't exist before): a few `rm` side by side, since a large tree takes one of them long.
+empty_fresh() {
+    [[ -n "$fresh" && -d "$fresh" ]] || return 0
+    chflags -R nouchg "$fresh" 2> /dev/null || true
+    find "$fresh" -mindepth 3 -maxdepth 6 -type d -prune -print0 2> /dev/null | xargs -0 -n 4 -P 6 rm -rf 2> /dev/null || true
+    chmod -R u+rwx "$fresh" 2> /dev/null || true
+    rm -rf "$fresh"
+}
+trap 'rm -rf "$work"; empty_fresh' EXIT
 
 # timed COMMAND: runs it under `time -l`, with the wall time by a finer clock than its 10 ms (`time` itself, about 1 ms, is
 # in every command's).
@@ -64,6 +83,12 @@ for ((round = 0; round < rounds; round++)); do
     for ((step = 0; step < count; step++)); do
         index=$(((step + round) % count))
         note "round $((round + 1))/$rounds: ${names[$index]}"
+        if [[ -n "$fresh" ]]; then
+            empty_fresh
+            mkdir "$fresh"
+            sync
+            sleep "$settle"
+        fi
         if [[ -n "$keep" ]]; then
             timed "${commands[$index]}" >&2 && rc=0 || rc=$?
         else

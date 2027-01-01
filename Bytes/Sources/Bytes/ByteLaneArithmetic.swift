@@ -106,6 +106,19 @@ public extension ByteLanes {
         #endif
     }
 
+    /// As ``shifted(by:)`` with eight words of 16 bits, each by what the lowest byte of the word of `counts` says.
+    @inlinable @inline(__always)
+    func shiftedHalfWords(by counts: Self) -> Self {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        Self(bytes_ushl_halfwords(vector, counts.vector))
+        #else
+        // Unsafe: the bits of one vector as another's, there and back. Safe: both are 16 bytes, of which every pattern is valid.
+        var words = unsafe unsafeBitCast(vector, to: SIMD8<UInt16>.self)
+        for lane in 0..<8 { words[lane] = words[lane] << Int(Int8(bitPattern: counts.vector[lane &* 2])) }
+        return unsafe Self(unsafeBitCast(words, to: SIMD16<UInt8>.self))
+        #endif
+    }
+
     /// As ``shifted(by:)`` with four words of 32 bits, each by what the lowest byte of the word of `counts` says.
     @inlinable @inline(__always)
     func shiftedWords(by counts: Self) -> Self {
@@ -185,6 +198,29 @@ public extension ByteLanes {
         // Unsafe and safe as above.
         let pairs = unsafe unsafeBitCast(vector, to: SIMD8<UInt16>.self)
         return sums &+ (pairs & SIMD8(repeating: 255)) &+ (pairs &>> SIMD8(repeating: 8))
+        #endif
+    }
+
+    /// The upper halves of twice the products of two numbers of 32 bits in each lane (`sqdmulh`), for numbers below 2^31: `a * b / 2^31`. With the right `b`, that's
+    /// `a` divided by a constant.
+    @inlinable @inline(__always)
+    static func doubledProductsHigh(_ a: SIMD4<UInt32>, _ b: SIMD4<UInt32>) -> SIMD4<UInt32> {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        // Unsafe: the bits of one vector as another's, there and back. Safe: both are 16 bytes, of which every pattern is valid.
+        unsafe unsafeBitCast(bytes_sqdmulh_words(unsafeBitCast(a, to: SIMD16<UInt8>.self), unsafeBitCast(b, to: SIMD16<UInt8>.self)), to: SIMD4<UInt32>.self)
+        #else
+        SIMD4<UInt32>(truncatingIfNeeded: (SIMD4<UInt64>(truncatingIfNeeded: a) &* SIMD4<UInt64>(truncatingIfNeeded: b)) &>> SIMD4<UInt64>(repeating: 31))
+        #endif
+    }
+
+    /// As ``doubledProductsHigh(_:_:)-(SIMD4<UInt32>,_)`` with numbers of 16 bits below 2^15: `a * b / 2^15`.
+    @inlinable @inline(__always)
+    static func doubledProductsHigh(_ a: SIMD8<UInt16>, _ b: SIMD8<UInt16>) -> SIMD8<UInt16> {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        // Unsafe and safe as above.
+        unsafe unsafeBitCast(bytes_sqdmulh_halfwords(unsafeBitCast(a, to: SIMD16<UInt8>.self), unsafeBitCast(b, to: SIMD16<UInt8>.self)), to: SIMD8<UInt16>.self)
+        #else
+        SIMD8<UInt16>(truncatingIfNeeded: (SIMD8<UInt32>(truncatingIfNeeded: a) &* SIMD8<UInt32>(truncatingIfNeeded: b)) &>> SIMD8<UInt32>(repeating: 15))
         #endif
     }
 

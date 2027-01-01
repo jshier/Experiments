@@ -226,6 +226,9 @@ func extract(
     if ordering == .underWay {
         settings.onJobWait = { _ in releaseHeld() }
     }
+    // A file whose content is released may still be a lane's to make: it's done once no lane runs.
+    let slots = settings.volumeSlots ?? VolumeSlots(width: settings.fileSystemWidth)
+    settings.volumeSlots = slots
     let source = GatedSource(all, gates: gates)
     let planned = all
     let writers = settings.writers
@@ -244,6 +247,7 @@ func extract(
                 held.withLock { $0 = source.wasReleased(index) ? nil : index }
             case .done:
                 await source.events.until { $0.released.contains(index) }
+                await slots.idle()
             }
         }
         releaseHeld()

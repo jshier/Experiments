@@ -8,6 +8,7 @@ Bytes	CRC32\._hardwareUpdate\(	vector128,pmull,pmull2,eor3	bl	CRC-32 of 64–255
 Bytes	specialized static Adler32\.checksum\(_:continuing:\)	vector128,udot	bl	Adler-32: byte sums and weighted sums by udot
 BytesBase64	Base64\.encodeBlocks\(	vector128,tbl	bl	Base64 encoding: the alphabet by tbl lookups
 BytesBase64	Base64\.decodeBlocks\(	vector128,tbl,tbx	bl	Base64 decoding: the alphabet back by tbl/tbx lookups
+BytesBase64	Base64\._decodeLines\(	-	blr,umov.b,mov.b,ins.b	Base64 in lines, every loop: 16 characters a step from the line to the output, none by itself
 BytesCrypto	AES\.CBCDecryptor\.decrypt\(_:_:count:\)	vector128,aesd,aesimc,eor3	bl	AES-CBC decryption: aesd/aesimc, 16 blocks in flight, then 8 and fewer (80/96/112 aesd a loop for 128/192/256-bit keys)
 BytesCrypto	AES\.counterModeBatches\(	vector128,aese,aesmc	bl	AES-CTR: aese/aesmc on batches of counters
 BytesCrypto	AES\.counterModeBatches12\(	vector128,aese,aesmc	bl	AES-CTR with 12-byte nonces: aese/aesmc batches
@@ -33,6 +34,8 @@ BytesCrypto	ChaCha20\.xor\(	vector128,add,eor,usra	bl	ChaCha20: blocks in vector
 BytesCrypto	ChaCha20\.seal\(	vector128,add,eor,usra	bl	ChaCha20-Poly1305 sealing: ChaCha20 in vector lanes
 BytesCrypto	RSAModulus\.multiply\(	umulh,adcs,cinc	bl,brk	RSA's Montgomery product: CIOS, two limbs of b a pass, 16 products a four-limb window (84–85 instructions, 8 cinc: its rows' top limbs), no spills in the window loop (the pass loop has 6–8, once a pass)	\[sp
 BytesCrypto	RSAModulus\.square\(	umulh,adcs,cinc	bl,brk	RSA's square: the cross products' window and the reduction's, four rows each (85 instructions, 8 cinc; cinc keeps the doubling loop, which has none, from meeting the gate), no spills in the window loops (the pass loops have 6–8, once a pass)	\[sp
+BytesCrypto	RSALanes\.(multiply|square)\(	smlal.2d,smlal2.2d	bl,brk	RSA signing's products modulo both primes at once (2027-01-01): 16 products of limbs a turn and two loads for the multiple of P, no spills in the products' loops	\[sp
+BytesCrypto	RSALanes\.readTable\(	bit,cmeq.4s	bl,brk	The table read for both, an entry for each lane: every entry visited in vectors, the wanted ones selected by masks, no spills	\[sp
 BytesCrypto	RSAModulus\.readTable\(	bit,cmeq	bl,brk	RSA signing's constant-time table read: every entry visited in vectors, the wanted one selected by a mask, no spills	\[sp
 BytesCrypto	RSAModulus\.reduce\(	umulh,adcs,cinc	bl,brk	RSA's Montgomery reduction: four rows of n to a window (85 instructions, 8 cinc), no spills in the window loop (the pass loop has 6–8, once a pass)	\[sp
 BytesCrypto	RSAModulus\.toMontgomery\(	umulh,adcs,sbcs	bl,brk	RSA's long division into Montgomery form: x·2⁶⁴ − q·n′ four limbs at a time (the only loop with sbcs and umulh), no spills in that loop (the digit loop around it has 4)	\[sp
@@ -47,7 +50,9 @@ BytesCrypto	(P256Scalar|P256Field|Curve25519Field)\.inverted\.getter	nobranch	b\
 BytesCrypto	static WideSafeGCD\.invert\(words:\)	-	mrs,msr,bl	Safegcd inversions of more than 256 bits (P-384's and P-521's fields and orders): no calls or saved flags in any loop
 BytesCrypto	static WideSafeGCD\.invert\(words:\)	nobranch	b\.(lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	The same, constant time: no conditional branch but the loop counters' b.ne and b.eq
 BytesCrypto	signedCombDigits\b	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	The signed combs' recoding of a secret scalar: k or n − k, made odd, by masks
-BytesCrypto	X25519\.multiply\(	umulh,adcs	mrs,msr,bl	X25519's ladder step (885 instructions): straight-line carry chains, no calls, no saved flags; its five points don't fit in registers, so stack operands are allowed (2026-12-23)
+BytesCrypto	X25519\.multiply\(	umulh,adcs,smlal.2d,smlal2.2d,uzp1.4s	mrs,msr,bl	X25519's ladder step (970 instructions): the doubling in carry chains, the addition in vectors of two products (2027-01-01), no calls, no saved flags; its points don't fit in registers, so stack operands are allowed
+BytesCrypto	X25519\.multiplyInWords\(	umulh,adcs	mrs,msr,bl	The ladder of builds without the vector instructions (885 instructions a step), which the tests compare with: the same
+BytesCrypto	X25519\.multiplyInWords\(	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	The same: its only conditional branches are the bit counter's and the stack guard's
 BytesCrypto	X25519\.multiply\(	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	X25519's ladder: its only conditional branches are the bit counter's and the stack guard's, both b.ne (2026-12-23)
 BytesCrypto	Ed25519\.multiplyBase\(by:comb:\)	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|tbz|tbnz	Ed25519 key generation and signing ([k]B for the secret seed scalar and nonce): only the public pass, block, and entry counters (b.ne, cbz, cbnz) and the stack guard (b.ne) branch, each looked at (2026-12-31, the comb)
 BytesCrypto	Ed25519\.multiplyBase\(by:comb:\)	cmeq.2d,bit.16b	bl,blr,tbz,tbnz	Ed25519's comb: every entry of a block loaded and kept or not by a cmeq mask, no calls
@@ -113,7 +118,7 @@ BytesJSON	JSONScanner\.longEnd\(	vector128,cmeq,cmhi	bl,blr	A long string's end:
 BytesJSON	JSONScanner\.escapes\(	-	blr,umov.b,mov.b,ld1.b	A string's escapes checked and counted by masks of 64 bytes
 BytesJSON	JSONTextWriter\.write\(utf8:	vector128,cmeq,cmhi	bl,blr	JSON's strings written: 64 bytes a step while none needs an escape
 BytesJSON	JSONTextWriter\.writeEscapes\(	-	blr,umov.b,mov.b,ld1.b	The rest of a string with escapes: 64 bytes at a time
-BytesJSON	static JSONDigits\.store\(	none	^(?!(specialized )?static JSONDigits|___stack_chk_fail|l___unnamed)	JSON's numbers written: nothing called but the way for the few that aren't as others
+BytesJSON	(static JSONDigits\.store|store(Double|Float))\(	none	^(?!(specialized )?static JSONDigits|store(Double|Float)\(|___stack_chk_fail|l___unnamed)	JSON's numbers written: nothing called but the way for the few that aren't as others
 BytesJSON	JSONTextWriter\.|JSONValue\.write\(	none	swift_once|etadata|_swift_retain|swift_allocObject	JSON written: no allocation, reference count, or lazy table
 BytesJSON	JSONEscapes\.unescape\(	none	^(?!___stack_chk_fail|_memmove|_memcpy|specialized static JSONEscapes)	JSON's escapes replaced: nothing called
 Bytes	append\(jsonEscapingUTF8:	vector128,cmeq,cmhi,shrn	bl	JSON's strings written: 16 bytes a step up to the next one to escape

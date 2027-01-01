@@ -239,8 +239,8 @@ public extension RSA {
         /// m^d mod n for the encoded message m (k bytes, below n), checked against the public key.
         func sign(_ encoded: RawSpan) throws(BytesError) -> [UInt8] {
             // (A faulty result among what's left on the stack: with a good one, or alone, it gives a prime away. The powers' tables and the copies of the
-            // primes beside them take more of it than other operations.)
-            try erasingDeadStack(depth: 48 << 10) { () throws(BytesError) in try signed(encoded) }
+            // primes beside them take more of it than other operations: 62 KB, `SecretScan` says.)
+            try erasingDeadStack(depth: 80 << 10) { () throws(BytesError) in try signed(encoded) }
         }
 
         /// m^d mod n for m below n: a signature, or a decrypted block. Its caller checks it against the public key, and clears the stack
@@ -363,6 +363,27 @@ enum RSAPrimeArithmetic {
     }
 }
 
+package extension RSALimbs {
+    /// value^dp mod p and value^dq mod q, for p and q odd with as many limbs (16, 24, or 32) and `value` (twice as many) below p · 2^(64 · limbs) and q times that: in lanes,
+    /// where the build has them, or one after the other in the general registers. For the tests.
+    static func powers(inLanes: Bool, of value: [UInt64], p: [UInt64], q: [UInt64], dp: [UInt64], dq: [UInt64]) -> [[UInt64]] {
+        func limbs(_ words: [UInt64]) -> InlineArray<32, UInt64> { InlineArray { $0 < words.count ? words[$0] : 0 } }
+        let count = p.count, wide = InlineArray<64, UInt64> { $0 < value.count ? value[$0] : 0 }
+        let key = RSA.PrivateKey.Secret(
+            p: limbs(p), q: limbs(q), dp: limbs(dp), dq: limbs(dq), qInverse: limbs([]), pRSquared: RSAPrimeArithmetic.rSquared(limbs(p), count),
+            qRSquared: RSAPrimeArithmetic.rSquared(limbs(q), count), pNegativeInverse: negativeInverse(p[0]), qNegativeInverse: negativeInverse(q[0]),
+            exponentDigest: InlineArray(repeating: 0)
+        )
+        var sp = InlineArray<32, UInt64>(repeating: 0), sq = sp
+        switch count {
+        case 16: RSAModulus<16>.powers(wide, key, inLanes: inLanes, &sp, &sq)
+        case 24: RSAModulus<24>.powers(wide, key, inLanes: inLanes, &sp, &sq)
+        default: RSAModulus<32>.powers(wide, key, inLanes: inLanes, &sp, &sq)
+        }
+        return [(0..<count).map { sp[$0] }, (0..<count).map { sq[$0] }]
+    }
+}
+
 extension RSAModulus {
     /// The signature m^d mod n by CRT, for a prime size of `limbs` limbs (n of 2·`limbs`): sp = m^dp mod p, sq = m^dq
     /// mod q, h = qinv·(sp − sq) mod p, s = sq + q·h. Constant time.
@@ -372,8 +393,7 @@ extension RSAModulus {
         for index in 0..<(2 &* limbs) {
             wide[index] = m[index]
         }
-        privatePower(wide, prime: key.p, inverse: key.pNegativeInverse, rSquared: key.pRSquared, exponent: key.dp, into: &sp)
-        privatePower(wide, prime: key.q, inverse: key.qNegativeInverse, rSquared: key.qRSquared, exponent: key.dq, into: &sq)
+        powers(wide, key, inLanes: true, &sp, &sq)
         // sq mod p, as a product with 1 (sq may be above p: `multiplyMod` takes any a its limbs hold).
         var one = InlineArray<32, UInt64>(repeating: 0)
         one[0] = 1
@@ -403,6 +423,137 @@ extension RSAModulus {
         secureZero(&h)
         return s
     }
+
+    /// value^dp mod p and value^dq mod q, for `value` below p·R and q·R (2·`limbs` limbs): at once in the vector registers, where there are any. Constant time.
+    @inline(__always)
+    static func powers(
+        _ value: InlineArray<64, UInt64>, _ key: RSA.PrivateKey.Secret, inLanes: Bool, _ sp: inout InlineArray<32, UInt64>, _ sq: inout InlineArray<32, UInt64>
+    ) {
+        #if HardwareCrypto && arch(arm64) && !Portable
+        if inLanes {
+            powersInLanes(value, key, &sp, &sq)
+            return
+        }
+        #endif
+        privatePower(value, prime: key.p, inverse: key.pNegativeInverse, rSquared: key.pRSquared, exponent: key.dp, into: &sp)
+        privatePower(value, prime: key.q, inverse: key.qNegativeInverse, rSquared: key.qRSquared, exponent: key.dq, into: &sq)
+    }
+
+    #if HardwareCrypto && arch(arm64) && !Portable
+    /// value^dp mod p and value^dq mod q at once (RSALanes.swift), for `value` below p·R and q·R (2·`limbs` limbs). Constant time.
+    static func powersInLanes(
+        _ value: InlineArray<64, UInt64>, _ key: RSA.PrivateKey.Secret, _ sp: inout InlineArray<32, UInt64>, _ sq: inout InlineArray<32, UInt64>
+    ) {
+        // Limbs of 29 bits where 40 of them have room for a prime of 1,024 bits, four limbs, and 20 bits more; a multiple of 4 limbs of 28 for the longer ones.
+        let count = limbs == 16 ? 40 : limbs == 24 ? 60 : 80, bits = limbs == 16 ? 29 : 28
+        var p = laneModulus(value, prime: key.p, inverse: key.pNegativeInverse, rSquared: key.pRSquared, exponent: key.dp, count: count, bits: bits)
+        var q = laneModulus(value, prime: key.q, inverse: key.qNegativeInverse, rSquared: key.qRSquared, exponent: key.dq, count: count, bits: bits)
+        switch limbs {
+        case 16: RSALanes<40, 29>.powers(&p, &q, words: limbs)
+        case 24: RSALanes<60, 28>.powers(&p, &q, words: limbs)
+        default: RSALanes<80, 28>.powers(&p, &q, words: limbs)
+        }
+        residue(of: p.base, prime: key.p, inverse: key.pNegativeInverse, rSquared: key.pRSquared, into: &sp)
+        residue(of: q.base, prime: key.q, inverse: key.qNegativeInverse, rSquared: key.qRSquared, into: &sq)
+        p.wipe()
+        q.wipe()
+    }
+
+    /// `value` mod `prime`, for a value below prime · 2^(64 · `limbs`) (2 · `limbs` limbs): two Montgomery reductions, with a product by R² between them.
+    private static func residue(
+        of value: InlineArray<64, UInt64>, prime: InlineArray<32, UInt64>, inverse: UInt64, rSquared: InlineArray<32, UInt64>, into result: inout InlineArray<32, UInt64>
+    ) {
+        // Blocks: 0 prime, 1 R², 2 the residue, 3–4 scratch (t, 2·limbs), 5–6 the value (2·limbs).
+        var blocks = InlineArray<7, Limbs>(repeating: Limbs(repeating: 0))
+        for index in 0..<limbs {
+            blocks[0][index] = prime[index]
+            blocks[1][index] = rSquared[index]
+            blocks[5][index] = value[index]
+            blocks[6][index] = value[limbs &+ index]
+        }
+        var span = blocks.mutableSpan
+        // Unsafe: the blocks as one buffer of 7·limbs limbs, inside the closure only.
+        span.withUnsafeMutableBufferPointer { buffer in
+            unsafe buffer.withMemoryRebound(to: UInt64.self) { words in
+                // Unsafe (throughout): the blocks named above, each `limbs` limbs (t and the value 2·limbs).
+                let base = unsafe words.baseAddress.unsafelyUnwrapped
+                let p = unsafe UnsafePointer(base), r2 = unsafe UnsafePointer(base + limbs), plain = unsafe base + 2 &* limbs
+                unsafe reduceWide(base + 5 &* limbs, p, inverse, into: plain, finish: .withinLimbs)
+                unsafe multiply(plain, r2, p, inverse, base + 3 &* limbs, into: plain, finish: .constantTime)
+                for index in 0..<limbs {
+                    result[index] = unsafe plain[index]
+                }
+                // Unsafe: the same buffer, wiped of the prime and the value.
+                unsafe secureZero(UnsafeMutableRawBufferPointer(words))
+            }
+        }
+    }
+
+    /// abR⁻¹ mod `prime`, for a and b below it.
+    private static func montgomeryProduct(
+        _ a: InlineArray<32, UInt64>, _ b: InlineArray<32, UInt64>, _ prime: InlineArray<32, UInt64>, _ inverse: UInt64
+    ) -> InlineArray<32, UInt64> {
+        // Blocks: 0 prime, 1 a and the product, 2 b, 3–4 scratch (t, 2·limbs).
+        var blocks = InlineArray<5, Limbs>(repeating: Limbs(repeating: 0))
+        for index in 0..<limbs {
+            blocks[0][index] = prime[index]
+            blocks[1][index] = a[index]
+            blocks[2][index] = b[index]
+        }
+        var result = InlineArray<32, UInt64>(repeating: 0)
+        var span = blocks.mutableSpan
+        // Unsafe: the blocks as one buffer of 5·limbs limbs, inside the closure only.
+        span.withUnsafeMutableBufferPointer { buffer in
+            unsafe buffer.withMemoryRebound(to: UInt64.self) { words in
+                // Unsafe (throughout): the blocks named above, each `limbs` limbs (t 2·limbs).
+                let base = unsafe words.baseAddress.unsafelyUnwrapped
+                unsafe multiply(base + limbs, base + 2 &* limbs, base, inverse, base + 3 &* limbs, into: base + limbs, finish: .constantTime)
+                for index in 0..<limbs {
+                    result[index] = unsafe base[limbs &+ index]
+                }
+                // Unsafe: the same buffer, wiped of the prime.
+                unsafe secureZero(UnsafeMutableRawBufferPointer(words))
+            }
+        }
+        return result
+    }
+
+    /// One prime's side of the exponentiations, in `count` limbs of `bits` bits.
+    private static func laneModulus(
+        _ value: InlineArray<64, UInt64>, prime: InlineArray<32, UInt64>, inverse: UInt64, rSquared: InlineArray<32, UInt64>, exponent: InlineArray<32, UInt64>, count: Int,
+        bits: Int
+    ) -> RSALaneModulus {
+        var result = RSALaneModulus(multiple: InlineArray(repeating: 0), toMontgomery: InlineArray(repeating: 0), base: InlineArray(repeating: 0), exponent: exponent)
+        // −1/prime mod 2¹²⁸, from that mod 2⁶⁴ (Newton's y(2 + py)), and mod 2^(4 · bits); the multiple is the prime times that.
+        let low = UInt128(prime[0]) | UInt128(prime[1]) &<< 64, y = UInt128(inverse)
+        let factor = y &* (2 &+ low &* y) & (1 &<< UInt128(4 &* bits) &- 1)
+        let factors = (UInt64(truncatingIfNeeded: factor), UInt64(truncatingIfNeeded: factor &>> 64))
+        var carry: UInt64 = 1 // P + 1.
+        for index in 0..<limbs {
+            (carry, result.multiple[index]) = multiplyAdd(prime[index], factors.0, 0, carry)
+        }
+        result.multiple[limbs] = carry
+        carry = 0
+        for index in 0..<limbs {
+            (carry, result.multiple[index &+ 1]) = multiplyAdd(prime[index], factors.1, result.multiple[index &+ 1], carry)
+        }
+        result.multiple[limbs &+ 1] = carry
+
+        // R⁴R⁻¹ (R = 2^(64 · `limbs`) here) times 2^k R⁻¹ is 2^(2 · bits · count) for this k, 272 to 384.
+        var power = InlineArray<32, UInt64>(repeating: 0)
+        let k = 2 &* bits &* count &- 128 &* limbs
+        power[k &>> 6] = 1 &<< UInt64(k & 63)
+        let square = montgomeryProduct(montgomeryProduct(rSquared, rSquared, prime, inverse), power, prime, inverse)
+        var base = InlineArray<32, UInt64>(repeating: 0)
+        residue(of: value, prime: prime, inverse: inverse, rSquared: rSquared, into: &base)
+        for index in 0..<limbs {
+            result.toMontgomery[index] = square[index]
+            result.base[index] = base[index]
+        }
+        secureZero(&base)
+        return result
+    }
+    #endif
 
     /// a·b mod p for b below p and any a of `limbs` limbs: a into Montgomery form (·R² then R⁻¹), then a Montgomery
     /// product with the plain b.

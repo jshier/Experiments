@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -31,8 +32,9 @@ import Testing
         )
     }
 
-    @Test func everyCharacterIsFoundations() {
-        for text in Self.everyCharacter { Self.check(text) }
+    /// One in sixteen of them, and all of the first planes' letters and marks; all there are in ``UnicodeFormsBulkTests``.
+    @Test func charactersAreFoundations() {
+        for (index, text) in Self.everyCharacter.enumerated() where index < 400 || index % 16 == 0 { Self.check(text) }
     }
 
     @Test func sequencesAreFoundations() {
@@ -74,5 +76,11 @@ import Testing
         #expect(Array(UnicodeForms.caseless("É").utf8) == Array(UnicodeForms.caseless("e\u{301}").utf8))
         #expect(UnicodeForms.caseless("Data1.CAB") == "data1.cab")
         #expect(UnicodeForms.caseless("a") != UnicodeForms.caseless("á"))
+    }
+}
+
+@Suite(.bulk) struct UnicodeFormsBulkTests {
+    @Test func everyCharacterIsFoundations() {
+        for text in UnicodeFormsTests.everyCharacter { UnicodeFormsTests.check(text) }
     }
 }

@@ -243,11 +243,11 @@ import Glibc
 
     /// The mismatches between ours and Foundation's for a name: one knows it and the other doesn't, or their offsets
     /// differ.
-    static func identifierMismatch(_ name: String) -> String? {
+    static func identifierMismatch(_ name: String, every step: Int = 1) -> String? {
         let ours = TimeZoneRules(identifier: name)
         let theirs = TimeZone(identifier: name)
         guard let ours, let theirs else { return (ours == nil) == (theirs == nil) ? nil : "\(name): ours \(ours != nil), Foundation's \(theirs != nil)" }
-        for instant in instants where ours.offset(atSecondsSince1970: instant) != theirs.secondsFromGMT(for: Date(timeIntervalSince1970: Double(instant))) {
+        for instant in stride(from: 0, to: instants.count, by: step).lazy.map({ instants[$0] }) where ours.offset(atSecondsSince1970: instant) != theirs.secondsFromGMT(for: Date(timeIntervalSince1970: Double(instant))) {
             return "\(name): offsets differ at \(instant)"
         }
         return nil
@@ -282,16 +282,26 @@ import Glibc
     /// Every zone file Foundation knows by name, the same names in other cases, offsets, and names that aren't zones
     /// (or reach outside the zone directory): known to us exactly when Foundation knows them, with its offsets. (The zone
     /// files only where Foundation reads them too; everywhere, ``zonesByIdentifierMatchTheSystem()``.)
+    ///
+    /// Of the names made of offsets, and of the instants, some: all of them in ``everyIdentifierMatchesFoundation()``.
     @Test func zonesByIdentifierMatchFoundation() {
-        var names = Self.foundationReadsSystemZones ? TimeZone.knownTimeZoneIdentifiers + ["localtime"] : []
+        let offsets = Self.offsetNames
+        Self.compareIdentifiers(offsets.indices.filter { offsets[$0].utf8.count < 7 || $0 % 23 == 0 }.map { offsets[$0] }, everyInstant: 9)
+        #expect(DOSTimeConverter(timeZoneIdentifier: "Nowhere/Invalid") == nil)
+    }
+
+    @Test(.bulk) func everyIdentifierMatchesFoundation() {
+        #expect(Self.offsetNames.count > 10_000)
+        Self.compareIdentifiers(Self.offsetNames, everyInstant: 1)
+    }
+
+    static func compareIdentifiers(_ offsets: [String], everyInstant step: Int) {
+        var names = foundationReadsSystemZones ? TimeZone.knownTimeZoneIdentifiers + ["localtime"] : []
         names += ["posixrules", "+VERSION", "zone.tab"]
         names += ["america/new_york", "AMERICA/New_York", "America/new_york", "us/Eastern", "utc", "Gmt", "est"]
         names += ["", "Nowhere/Invalid", "../zoneinfo/UTC", "America/../UTC", "./UTC", "America//New_York", "/etc/localtime", "America/", "/usr/share/zoneinfo/Asia/Tokyo"]
-        names += Self.offsetNames
-        let mismatches = names.compactMap(Self.identifierMismatch)
+        let mismatches = (names + offsets).compactMap { identifierMismatch($0, every: step) }
         #expect(mismatches == [])
-        #expect(names.count > 10_000)
-        #expect(DOSTimeConverter(timeZoneIdentifier: "Nowhere/Invalid") == nil)
     }
 
     /// Where Foundation has zones of its own: every one it knows by name, against the C library's `localtime_r`, which
