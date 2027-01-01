@@ -11,6 +11,9 @@ while (<>) {
     my $group = $kind =~ /photo/ ? 'photos' : $kind =~ /screenshot/ ? 'screenshots' : $kind =~ /icon|pngimg/ ? 'drawings' : 'textures';
     $sums{$name}{$group}[0] += $count; $sums{$name}{$group}[1] += $size; $sums{$name}{$group}[2] += $ns;
 }
+# Everybody's sums are of the same images, or they say nothing.
+my ($most) = sort { $b <=> $a } map { $_->[0] } values %of;
+for my $name (sort keys %of) { if ($of{$name}[0] != $most) { print "$name didn't encode every image\n"; $isBad = 1 } }
 my @groups = qw(photos screenshots drawings textures);
 for my $threads (0, 1) {
     my @names = sort { $of{$a}[1] / $of{$a}[0] <=> $of{$b}[1] / $of{$b}[0] } grep { (/threads/ ? 1 : 0) == $threads } keys %of; next unless @names;

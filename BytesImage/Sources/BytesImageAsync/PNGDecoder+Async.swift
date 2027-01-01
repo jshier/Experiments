@@ -18,7 +18,8 @@ private struct LentDecoder: @unchecked Sendable {
 }
 
 public extension PNGDecoder {
-    /// Creates a decoder with as many lanes as pay on a machine: its performance cores, up to 8. More than that wait for the one that unfilters.
+    /// Creates a decoder with as many lanes as pay on a machine: its performance cores, up to 12. More than that wait for the one that unfilters. (On an M3 Ultra
+    /// photos take 11% less time with 12 than with 8, everything else the same within 3%, for 2 to 12% more CPU time.)
     ///
     /// That's for one image at a time, soon. Who decodes many images side by side does best with a decoder of one lane for each.
     ///
@@ -30,7 +31,7 @@ public extension PNGDecoder {
     init(resources: SystemResources, maximumPixelCount: Int = 1 << 28, maximumRowByteCount: Int = 1 << 26, verifiesChecksums: Bool = true) {
         self.init(
             maximumPixelCount: maximumPixelCount, maximumRowByteCount: maximumRowByteCount, verifiesChecksums: verifiesChecksums,
-            lanes: min(8, max(1, resources.performanceCores))
+            lanes: min(12, max(1, resources.performanceCores))
         )
     }
 

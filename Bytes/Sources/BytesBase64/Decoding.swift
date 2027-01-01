@@ -266,7 +266,12 @@ extension Base64 {
     /// - Returns: The lanes holding whitespace.
     @inlinable @inline(__always)
     static func _whitespace(_ lanes: ByteLanes) -> ByteMatches {
-        (lanes.matching(0x20) | lanes.matching(0x0A)) | (lanes.matching(0x0D) | lanes.matching(0x09))
+        guard ByteLanes.isLookupVectorized else {
+            return (lanes.matching(0x20) | lanes.matching(0x0A)) | (lanes.matching(0x0D) | lanes.matching(0x09))
+        }
+        // Each byte looked up by its low four bits: whitespace finds itself, everything else some other byte. Three operations for the comparisons' seven.
+        let table: Byte16 = 0x20_00_00_00_00_00_00_00_00_09_0A_00_00_0D_00_00
+        return ByteMatches(ByteLanes(lanes.vector & SIMD16(repeating: 0x0F)).lookup(in: table.vector) .== lanes.vector)
     }
 
     /// Whether `byte` is whitespace (space, tab, line feed, carriage return).
@@ -279,7 +284,7 @@ extension Base64 {
     }
 
     /// ``decode(ignoringWhitespaceIn:into:alphabet:padding:)`` for text with whitespace: runs of characters
-    /// gathered into 1,024 on the stack (a multiple of 4, so every buffer but the last is whole groups), each full
+    /// gathered 64 bytes at a time into 1,024 on the stack (a multiple of 4, so every buffer but the last is whole groups), each full
     /// buffer decoded without padding once more characters follow it (so an `=` in it is misplaced), and the last
     /// with `padding`. Compiled once, here: text in lines is a cold path (keys, certificates).
     ///
@@ -294,50 +299,99 @@ extension Base64 {
         _ text: RawSpan, into writer: inout AlignedBytesWriter, alphabet: Alphabet, padding: Bool
     ) throws(LocatedBytesError) {
         let writerStart = writer.position
-        let count = text.byteCount
-        var characters = InlineArray<1024, UInt8>(repeating: 0)
-        var gathered = 0 // Characters in `characters`.
-        var gatheredStart = 0 // Where the first of them is in `text`, for errors' offsets.
-        var offset = 0
         do throws(LocatedBytesError) {
-            while offset < count {
-                // The run of characters up to the next whitespace (or the end).
-                let runEnd = text.extracting(droppingFirst: offset).firstByteOffset(where: { _whitespace($0) })
-                    .map { offset &+ $0 } ?? count
-                var start = offset
-                while start < runEnd {
-                    if gathered == characters.count {
-                        // More characters follow: these 1,024 aren't the last, so they're whole groups, no padding.
-                        try _decodeGathered(characters.span.bytes, at: gatheredStart, in: text, into: &writer,
-                                            alphabet: alphabet, padding: false)
-                        gathered = 0
-                    }
-                    if gathered == 0 { gatheredStart = start }
-                    let moved = min(runEnd &- start, characters.count &- gathered)
-                    var span = characters.mutableSpan
-                    span.copyBytes(from: text.extracting(start..<(start &+ moved)), toByteOffset: gathered)
-                    gathered &+= moved
-                    start &+= moved
-                }
-                // The whitespace: usually a line break, one or two bytes. (Checked loads: `offset < count`.)
-                offset = runEnd
-                while offset < count, _isWhitespace(text.byte(at: offset)) {
-                    offset &+= 1
+            try _decodeSkippingWhitespace(text, inLines: true, into: &writer, alphabet: alphabet, padding: padding)
+        } catch {
+            // Perhaps only a line that isn't as long as the first: again, looking at every character, for the bytes or the error there really is.
+            writer.rewind(to: writerStart)
+            do throws(LocatedBytesError) {
+                try _decodeSkippingWhitespace(text, inLines: false, into: &writer, alphabet: alphabet, padding: padding)
+            } catch {
+                writer.rewind(to: writerStart)
+                throw error
+            }
+        }
+    }
+
+    /// ``_decodeSkippingWhitespace(_:into:alphabet:padding:)``'s work, without rewinding.
+    ///
+    /// - Parameter inLines: Whether lines as long as the first, with the same line break, are taken whole, unseen. Whitespace in one of them is an invalid
+    ///   character to the decoder, so what's decoded is right, but an error may not be: then it has to be decoded again without this.
+    ///   (Looking for the next whitespace from where the last one ended is a chain of 25 cycles, twice for a line of 76: 2.3 times simdutf's time.)
+    @inline(__always)
+    private static func _decodeSkippingWhitespace(
+        _ text: RawSpan, inLines: Bool, into writer: inout AlignedBytesWriter, alphabet: Alphabet, padding: Bool
+    ) throws(LocatedBytesError) {
+        let count = text.byteCount
+        // Whole buffers of 1,024, and room for what fills one: a line, or a block.
+        var characters = InlineArray<1296, UInt8>(repeating: 0)
+        var gathered = 0 // Characters in `characters`.
+        var decoded = 0 // Characters decoded before those, for errors' offsets.
+        var offset = 0
+        // The first line's length, and the two bytes after it: a line break and perhaps the next line's first character.
+        var lineLength = 0, lineBreak: UInt16 = 0, breakMask: UInt16 = 0, lineStride = 0
+        if inLines, let end = text.firstByteOffset(where: { _whitespace($0) }), end >= 16, end <= 256, end &+ 2 <= count {
+            breakMask = _isWhitespace(text.byte(at: end &+ 1)) ? 0xFFFF : 0x00FF
+            lineBreak = UInt16(littleEndian: text.load(fromByteOffset: end, as: UInt16.self)) & breakMask
+            lineLength = end
+            lineStride = end &+ (breakMask == 0xFFFF ? 2 : 1)
+        }
+        while offset < count {
+            if lineLength > 0, count &- offset >= lineLength &+ 16,
+               UInt16(littleEndian: text.load(fromByteOffset: offset &+ lineLength, as: UInt16.self)) & breakMask == lineBreak {
+                // A line like the first, 16 bytes at a time (up to 15 after it too, which don't count).
+                precondition(gathered >= 0 && gathered <= 1024 && lineLength <= 256)
+                var span = characters.mutableSpan
+                var bytes = span.mutableBytes
+                var moved = 0
+                repeat {
+                    // Unsafe: an unchecked load and store. Safe: `moved` is a multiple of 16 below `lineLength`, so the load ends at most 15 bytes after the
+                    // line, and `count` is 16 or more past it; the store ends at most at 1,024 + 256 of the buffer's 1,296.
+                    unsafe bytes.storeBytes(of: text.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ moved, as: SIMD16<UInt8>.self),
+                                            toUncheckedByteOffset: gathered &+ moved, as: SIMD16<UInt8>.self)
+                    moved &+= 16
+                } while moved < lineLength
+                gathered &+= lineLength
+                offset &+= lineStride
+            } else {
+                // 64 bytes (whitespace after the text's end), all of them stored, and those up to the first whitespace kept.
+                let block = text.byteBlock(at: offset, padding: 0x20)
+                _store(block, in: &characters, at: gathered)
+                let whitespace = block.mask { _whitespace($0) }
+                let run = whitespace.trailingZeroBitCount
+                gathered &+= run
+                // Past the characters and the whitespace after them. (All 64 were characters: nothing after them.)
+                offset &+= run == 64 ? 64 : run &+ (~(whitespace &>> UInt64(run))).trailingZeroBitCount
+            }
+            if gathered > 1024 {
+                // More characters follow these 1,024, so they aren't the last: whole groups, no padding.
+                try _decodeGathered(characters.span.bytes.extracting(first: 1024), after: decoded, in: text, into: &writer, alphabet: alphabet, padding: false)
+                decoded &+= 1024
+                gathered &-= 1024
+                for start in stride(from: 0, to: gathered, by: 64) {
+                    _store(characters.span.bytes.byteBlock(at: 1024 &+ start), in: &characters, at: start)
                 }
             }
-            try _decodeGathered(characters.span.bytes.extracting(first: gathered), at: gatheredStart, in: text,
-                                into: &writer, alphabet: alphabet, padding: padding)
-        } catch {
-            writer.rewind(to: writerStart)
-            throw error
         }
+        try _decodeGathered(characters.span.bytes.extracting(first: gathered), after: decoded, in: text, into: &writer, alphabet: alphabet, padding: padding)
+    }
+
+    /// Stores a block in the buffer of ``_decodeSkippingWhitespace(_:into:alphabet:padding:)``. (Checked: `offset` is at most 1,024.)
+    @inline(__always)
+    static func _store(_ block: ByteBlock, in characters: inout InlineArray<1296, UInt8>, at offset: Int) {
+        var span = characters.mutableSpan
+        var bytes = span.mutableBytes
+        bytes.storeBytes(of: block.lanes0.vector, toByteOffset: offset, as: SIMD16<UInt8>.self)
+        bytes.storeBytes(of: block.lanes1.vector, toByteOffset: offset &+ 16, as: SIMD16<UInt8>.self)
+        bytes.storeBytes(of: block.lanes2.vector, toByteOffset: offset &+ 32, as: SIMD16<UInt8>.self)
+        bytes.storeBytes(of: block.lanes3.vector, toByteOffset: offset &+ 48, as: SIMD16<UInt8>.self)
     }
 
     /// Decodes characters gathered from `text`, with errors' offsets moved to where the characters are in it.
     ///
     /// - Parameters:
     ///   - characters: The characters, whitespace removed.
-    ///   - start: Where the first of them is in `text`.
+    ///   - before: How many characters of `text` came before them, not counting whitespace.
     ///   - text: The text they came from.
     ///   - writer: Where the bytes go.
     ///   - alphabet: The characters for 62 and 63.
@@ -345,30 +399,29 @@ extension Base64 {
     /// - Throws: `LocatedBytesError`, with offsets in `text` (0 for `BytesError.insufficientCapacity`).
     @inlinable @inline(__always)
     static func _decodeGathered(
-        _ characters: RawSpan, at start: Int, in text: RawSpan, into writer: inout AlignedBytesWriter,
+        _ characters: RawSpan, after before: Int, in text: RawSpan, into writer: inout AlignedBytesWriter,
         alphabet: Alphabet, padding: Bool
     ) throws(LocatedBytesError) {
         do throws(LocatedBytesError) {
             try _decode(characters, at: 0, into: &writer, alphabet: alphabet, padding: padding)
         } catch {
-            throw _locate(error, from: start, in: text)
+            throw _locate(LocatedBytesError(error.error, byteOffset: before &+ error.byteOffset), in: text)
         }
     }
 
-    /// `error`, at an offset among characters gathered from `start` in `text`, moved to that character's offset
+    /// `error`, at an offset among `text`'s characters without its whitespace, moved to that character's offset
     /// in `text`; the end of `text` for an offset past the last character, and 0 for
     /// `BytesError.insufficientCapacity`. For errors only.
     ///
     /// - Parameters:
-    ///   - error: The error, its offset counting characters (not whitespace) from `start`.
-    ///   - start: Where the characters were gathered from.
+    ///   - error: The error, its offset counting characters, not whitespace.
     ///   - text: The text, with its whitespace.
     /// - Returns: The error at its offset in `text`.
     @usableFromInline @inline(never)
-    static func _locate(_ error: LocatedBytesError, from start: Int, in text: RawSpan) -> LocatedBytesError {
+    static func _locate(_ error: LocatedBytesError, in text: RawSpan) -> LocatedBytesError {
         guard error.error != .insufficientCapacity else { return LocatedBytesError(.insufficientCapacity, byteOffset: 0) }
         var remaining = error.byteOffset
-        for offset in start..<text.byteCount where !_isWhitespace(text.byte(at: offset)) {
+        for offset in 0..<text.byteCount where !_isWhitespace(text.byte(at: offset)) {
             if remaining == 0 { return LocatedBytesError(error.error, byteOffset: offset) }
             remaining &-= 1
         }

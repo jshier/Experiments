@@ -22,6 +22,195 @@ To update this file: run every set (`mise run compare` and `mise run compare xco
 add a dated section on top with `summary.md`'s two tables (old against new; new against the others, in the README's
 form). Times are means; at the loads these run under, compare rows within one run, not across runs.
 
+## 2026-12-31: 1.6.0, against 1.5.0 and every other tool
+
+`~/Scratch/unwrap-compare.noindex/2026-12-31-first` and `-first-xcode`. Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2.5–8, archives in the page
+cache. New: 1.6.0 (13)'s helper, built 2026-12-31 16:48. Old: the installed 1.5.0 (12). One pass. New in this run: each tool's own memory (footprint), our tool with one
+decoder beside the tools that use one thread, what each tool wrote compared item by item, and rivals that weren't compared before (ripunzip, unxip, xaea, lbzip2,
+rapidgzip, plzip, pigz, libdeflate, pzstd, lz4).
+
+**One regression from 1.5.0, fixed before the release.** `big.7z`, 3% slower here and not flagged, was 20% slower in more runs, now and then by seconds: today's writing of large files in any order, where the archive had no need of it (`Native7z/RESULTS.md`, "Later the same day").
+Fixed in the released build: 0.76 s against 0.76. Nothing else: five rows were flagged; run again 20 times each (`2026-12-31-recheck`), four came out level: cpgz 0.169 s both, tar.gz by the median 0.208 → 0.198, tar.lz4
+0.177 → 0.180 (σ 0.014), MITgcm 0.163 → 0.160 (one run of the first pass had taken far longer). cpgz and tar.gz do run 4% more instructions, which fits decoding a large stream on
+several cores. The fifth, one `.gz` file, runs 57% more instructions on purpose: 0.191 → 0.067 s. Xcode's `.xip`, six runs of each in turn: 10.52 s and 10.61, instructions −5%, CPU −2%.
+
+**1.5.0 against 1.6.0.** Mean ± σ seconds; the fewest instructions. (Formats that 1.5.0's rows were never made for have no old figures and are only in the next table.)
+
+| Section | old s | new s | Time | old instructions | new | Instructions | CPU s old → new | Footprint old → new |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| SDK zip (ditto -c -k) | 0.194 ± 0.014 | 0.186 ± 0.015 | -3.9% | 6.93 G | 6.9 G | -0.4% | 0.92 → 0.92 | 45 MiB → 45 MiB |
+| SDK zip (zip -ry) | 0.204 ± 0.016 | 0.206 ± 0.015 | +0.6% | 7.21 G | 7.2 G | -0.1% | 0.96 → 0.96 | 44 MiB → 43 MiB |
+| SDK 7z | 0.258 ± 0.013 | 0.245 ± 0.011 | -4.8% | 8.85 G | 8.37 G | -5.4% | 1.00 → 0.98 | 79 MiB → 78 MiB |
+| SDK aar | 0.190 ± 0.015 | 0.186 ± 0.018 | -2.1% | 7.01 G | 6.98 G | -0.4% | 0.89 → 0.87 | 122 MiB → 113 MiB |
+| SDK cpgz (!) | 0.196 ± 0.020 | 0.185 ± 0.013 | -5.2% | 6.84 G | 7.14 G | +4.4% | 0.89 → 0.89 | 64 MiB → 62 MiB |
+| SDK tar | 0.198 ± 0.019 | 0.203 ± 0.018 | +2.3% | 6.65 G | 6.73 G | +1.2% | 0.84 → 0.86 | 64 MiB → 63 MiB |
+| SDK tar.gz (!) | 0.212 ± 0.014 | 0.202 ± 0.014 | -5.0% | 7.07 G | 7.39 G | +4.5% | 0.89 → 0.91 | 66 MiB → 64 MiB |
+| SDK tar.bz2 | 0.218 ± 0.015 | 0.216 ± 0.015 | -0.7% | 10.7 G | 10.6 G | -0.9% | 1.26 → 1.25 | 283 MiB → 275 MiB |
+| SDK tar.xz | 0.253 ± 0.014 | 0.253 ± 0.016 | -0.0% | 9.22 G | 8.77 G | -4.9% | 1.07 → 1.07 | 169 MiB → 168 MiB |
+| SDK tar.lzma | 0.262 ± 0.008 | 0.248 ± 0.009 | -5.3% | 8.93 G | 8.49 G | -4.9% | 1.03 → 1.01 | 44 MiB → 44 MiB |
+| SDK tar.lz4 (!) | 0.197 ± 0.017 | 0.204 ± 0.014 | +3.6% | 6.89 G | 7.1 G | +3.0% | 0.85 → 0.87 | 74 MiB → 70 MiB |
+| SDK tar.lzfse | 0.202 ± 0.019 | 0.206 ± 0.015 | +1.9% | 7.09 G | 7.11 G | +0.3% | 0.86 → 0.89 | 66 MiB → 66 MiB |
+| SDK tar.Z | 0.239 ± 0.014 | 0.231 ± 0.011 | -3.4% | 8.24 G | 8.24 G | +0.0% | 0.99 → 0.98 | 37 MiB → 47 MiB |
+| SDK tar.zst | 0.208 ± 0.017 | 0.214 ± 0.015 | +3.0% | 7.31 G | 7.38 G | +1.0% | 0.88 → 0.89 | 73 MiB → 73 MiB |
+| SDK tar.br | 0.215 ± 0.018 | 0.203 ± 0.016 | -5.8% | 7.48 G | 7.38 G | -1.3% | 0.92 → 0.88 | 110 MiB → 110 MiB |
+| SDK tar.lz (one member) | 0.263 ± 0.006 | 0.250 ± 0.007 | -4.6% | 9.09 G | 8.69 G | -4.4% | 1.03 → 1.01 | 44 MiB → 44 MiB |
+| SDK tar.lz (16 MiB members) | 0.246 ± 0.016 | 0.226 ± 0.013 | -8.0% | 9.18 G | 8.75 G | -4.7% | 1.07 → 1.02 | 169 MiB → 168 MiB |
+| SDK XAR (gzip) | 0.200 ± 0.012 | 0.196 ± 0.018 | -1.9% | 7.3 G | 7.41 G | +1.5% | 0.94 → 0.93 | 52 MiB → 50 MiB |
+| one file, gz (!) | 0.191 ± 0.002 | 0.067 ± 0.000 | -64.9% | 1.61 G | 2.52 G | +56.5% | 0.21 → 0.28 | 41 MiB → 40 MiB |
+| one file, bz2 | 0.065 ± 0.004 | 0.062 ± 0.002 | -3.9% | 12.8 G | 12.8 G | +0.0% | 1.11 → 1.11 | 284 MiB → 282 MiB |
+| one file, xz | 0.235 ± 0.004 | 0.217 ± 0.003 | -8.0% | 14.4 G | 12 G | -16.7% | 1.31 → 1.22 | 289 MiB → 288 MiB |
+| one file, zst | 0.151 ± 0.003 | 0.136 ± 0.002 | -9.7% | 2.17 G | 2.09 G | -3.7% | 0.17 → 0.16 | 12 MiB → 13 MiB |
+| one file, zst in frames (pzstd) | 0.047 ± 0.001 | 0.046 ± 0.002 | -2.6% | 2.04 G | 2.03 G | -0.5% | 0.18 → 0.18 | 240 MiB → 240 MiB |
+| one file, lz4 | 0.084 ± 0.001 | 0.048 ± 0.001 | -42.7% | 1.16 G | 1.15 G | -0.9% | 0.10 → 0.09 | 18 MiB → 15 MiB |
+| one file, br | 0.323 ± 0.006 | 0.275 ± 0.005 | -14.8% | 3.68 G | 3.12 G | -15.2% | 0.34 → 0.30 | 59 MiB → 60 MiB |
+| one file, lz | 0.184 ± 0.002 | 0.168 ± 0.001 | -8.3% | 14.7 G | 12.3 G | -16.3% | 1.34 → 1.24 | 290 MiB → 289 MiB |
+| one 2 GB file, xz -9 | 9.181 ± 0.035 | 2.303 ± 0.020 | -74.9% | 103 G | 83.3 G | -19.1% | 9.44 → 10.41 | 91 MiB → 1958 MiB |
+| one 2 GB file, one-bcj2.7z | 10.062 ± 0.036 | 1.725 ± 0.009 | -82.9% | 140 G | 94.1 G | -32.8% | 10.28 → 11.30 | 52 MiB → 1190 MiB |
+| one 2 GB file, one-delta.7z | 17.921 ± 0.087 | 2.939 ± 0.015 | -83.6% | 210 G | 156 G | -25.7% | 18.15 → 20.96 | 48 MiB → 1209 MiB |
+| big.7z | 0.740 ± 0.007 | 0.766 ± 0.028 | +3.4% | 112 G | 98.9 G | -11.7% | 9.02 → 8.97 | 765 MiB → 672 MiB |
+| big.7z, verify | 0.322 ± 0.005 | 0.316 ± 0.006 | -1.8% | 108 G | 95.6 G | -11.5% | 9.32 → 9.24 | 71 MiB → 71 MiB |
+| one 2 GB file.7z | 7.020 ± 0.040 | 1.060 ± 0.010 | -84.9% | 103 G | 86.7 G | -15.8% | 9.32 → 11.44 | 775 MiB → 642 MiB |
+| VTK RAR5 solid | 0.941 ± 0.048 | 0.936 ± 0.013 | -0.6% | 10.2 G | 10.3 G | +1.0% | 1.08 → 1.09 | 60 MiB → 60 MiB |
+| sg2 RAR5, 7 volumes | 0.429 ± 0.021 | 0.424 ± 0.008 | -1.1% | 46.5 G | 46.5 G | +0.0% | 4.61 → 4.60 | 64 MiB → 64 MiB |
+| RAR 2.9 howfar.rar | 1.180 ± 0.134 | 1.132 ± 0.202 | -4.1% | 50.2 G | 48.5 G | -3.4% | 5.59 → 5.50 | 194 MiB → 194 MiB |
+| RAR 2.9 MITgcm_c67k.rar (!) | 0.155 ± 0.010 | 0.184 ± 0.154 | +18.7% | 9.76 G | 9.63 G | -1.3% | 1.04 → 1.05 | 311 MiB → 317 MiB |
+| RAR 2.9 S3.rar | 0.113 ± 0.009 | 0.110 ± 0.009 | -3.0% | 15.9 G | 15.9 G | +0.0% | 1.73 → 1.71 | 111 MiB → 110 MiB |
+| RAR 2.9 code4bench.rar | 2.668 ± 0.045 | 2.671 ± 0.011 | +0.1% | 43.1 G | 43.2 G | +0.2% | 4.12 → 4.14 | 136 MiB → 67 MiB |
+| StuffIt BirdFluWAVE.sitx | 0.305 ± 0.006 | 0.303 ± 0.006 | -0.7% | 4.63 G | 4.62 G | -0.2% | 0.51 → 0.51 | 39 MiB → 39 MiB |
+| StuffIt iGlasses.sitx | 0.080 ± 0.002 | 0.079 ± 0.002 | -1.6% | 755 M | 746 M | -1.2% | 0.09 → 0.08 | 14 MiB → 14 MiB |
+| StuffIt OrgPlus1.0.sit | 0.009 ± 0.001 | 0.007 ± 0.000 | -22.1% | 111 M | 97.5 M | -12.2% | 0.01 → 0.01 | 11 MiB → 11 MiB |
+| StuffIt YellowView_2.1.2.sit | 0.014 ± 0.001 | 0.012 ± 0.000 | -15.4% | 290 M | 278 M | -4.1% | 0.03 → 0.03 | 11 MiB → 10 MiB |
+| Xcode_27.3_Release_Candidate.xip | 10.891 ± 0.185 | 11.140 ± 0.643 | +2.3% | 1421 G | 1347 G | -5.2% | 144.16 → 141.14 | 1343 MiB → 1257 MiB |
+| Xcode_27.3_Release_Candidate.aea | 9.212 ± 0.320 | 8.814 ± 0.479 | -4.3% | 1028 G | 950 G | -7.6% | 113.86 → 111.02 | 1239 MiB → 1237 MiB |
+
+**1.6.0 against the other tools.** Mean seconds (CPU seconds over them: about 1 is one thread), and the memory each needed for itself; the fastest in bold. `new, one decoder` is one decoder
+and one writer: planning and checksums still overlap. Some rivals do less, as their names say; `7zz (XAR only)` unpacks a package's outer archive and leaves its payload packed.
+
+| Section | new | new, one decoder | Others, fastest first | Fastest other | Fastest on one thread |
+|---|---:|---:|---|---:|---:|
+| SDK zip (ditto -c -k) | **0.186** (4.9), 45 MiB | 0.480 (1.0), 12 MiB | `ripunzip (links as files)` 0.466 (8.6), 13 MiB; `bsdtar` 0.774 (1.0), 5 MiB; `7zz` 0.790 (1.0), 7 MiB; `unar` 0.888 (1.0), 21 MiB; `unzip` 1.091 (1.0), 4 MiB; `ditto` 1.690 (1.0), 3 MiB | 2.50x | 1.61x (`bsdtar`) |
+| SDK zip (zip -ry) | **0.206** (4.7), 43 MiB | 0.489 (1.0), 12 MiB | `ripunzip (links as files)` 0.482 (8.4), 14 MiB; `bsdtar` 0.749 (1.0), 5 MiB; `7zz` 0.803 (1.0), 7 MiB; `unar` 0.900 (1.0), 21 MiB; `unzip` 1.052 (1.0), 4 MiB; `ditto` 1.569 (1.0), 3 MiB | 2.35x | 1.53x (`bsdtar`) |
+| SDK 7z | **0.245** (4.0), 78 MiB | 0.461 (1.4), 78 MiB | `7zz` 0.785 (1.0), 101 MiB; `7zz, one thread` 0.807 (1.0), 38 MiB; `bsdtar` 0.956 (1.0), 37 MiB | 3.20x | 1.70x (`7zz`) |
+| SDK aar | **0.186** (4.7), 113 MiB | 0.446 (1.1), 54 MiB | `aa` 1.053 (12.8), 210 MiB | 5.66x |  |
+| SDK cpgz | **0.185** (4.8), 62 MiB | 0.450 (1.1), 24 MiB | `ditto` 1.035 (1.0), 19 MiB | 5.58x | 2.30x (`ditto`) |
+| SDK tar | **0.203** (4.2), 63 MiB | 0.464 (1.1), 21 MiB | `gtar` 0.503 (1.0), 2 MiB; `7zz` 0.582 (1.0), 8 MiB; `bsdtar (macOS)` 0.647 (1.0), 3 MiB; `bsdtar` 0.702 (1.0), 2 MiB | 2.48x | 1.09x (`gtar`) |
+| SDK tar.gz | **0.202** (4.5), 64 MiB | 0.462 (1.1), 23 MiB | `gtar` 0.543 (1.1), 2 MiB; `pigz+gtar` 0.562 (1.2); `libdeflate+gtar` 0.570 (1.0); `rapidgzip+gtar` 0.577 (1.6); `bsdtar (macOS)` 0.644 (1.0), 3 MiB; `bsdtar` 0.784 (1.0), 3 MiB | 2.69x | 1.17x (`gtar`) |
+| SDK tar.bz2 | **0.216** (5.8), 275 MiB | 0.511 (1.5), 28 MiB | `lbzip2+gtar` 0.575 (3.1); `7zz+gtar` 1.149 (1.2); `gtar` 1.247 (1.3), 2 MiB; `bsdtar (macOS)` 1.620 (1.0), 7 MiB; `bsdtar` 1.694 (1.0), 6 MiB | 2.66x | 3.17x (`bsdtar (macOS)`) |
+| SDK tar.xz | **0.253** (4.2), 168 MiB | 0.479 (1.5), 35 MiB | `gtar` 0.570 (1.7), 2 MiB; `xz+gtar` 0.572 (1.7); `bsdtar (macOS)` 0.953 (1.0), 11 MiB; `bsdtar` 1.042 (1.0), 11 MiB | 2.25x | 1.99x (`bsdtar (macOS)`) |
+| SDK tar.lzma | **0.248** (4.1), 44 MiB | 0.477 (1.5), 35 MiB | `xz+gtar` 0.589 (1.4); `bsdtar` 0.983 (1.0), 11 MiB | 2.38x | 2.06x (`bsdtar`) |
+| SDK tar.lz4 | **0.204** (4.3), 70 MiB | 0.458 (1.1), 31 MiB | `lz4+gtar` 0.528 (1.1); `bsdtar` 0.716 (1.0), 3 MiB | 2.59x | 1.15x (`lz4+gtar`) |
+| SDK tar.lzfse | **0.206** (4.3), 66 MiB | 0.466 (1.1), 24 MiB | `compression_tool+gtar` 0.539 (1.1) | 2.62x | 1.16x (`compression_tool+gtar`) |
+| SDK tar.Z | **0.231** (4.2), 47 MiB | 0.471 (1.3), 24 MiB | `gzip+gtar` 0.688 (1.4); `bsdtar` 1.023 (1.0), 3 MiB | 2.98x | 2.17x (`bsdtar`) |
+| SDK tar.zst | **0.214** (4.2), 73 MiB | 0.467 (1.1), 31 MiB | `gtar` 0.541 (1.1), 2 MiB; `zstd+gtar` 0.541 (1.1); `bsdtar (macOS)` 0.680 (1.1), 3 MiB; `bsdtar` 0.815 (1.0), 11 MiB | 2.53x | 1.16x (`gtar`) |
+| SDK tar.br | **0.203** (4.3), 110 MiB | 0.462 (1.2), 68 MiB | `brotli+gtar` 0.591 (1.0) | 2.92x | 1.28x (`brotli+gtar`) |
+| SDK tar.lz (one member) | **0.250** (4.0), 44 MiB | 0.480 (1.4), 35 MiB | `xz+gtar` 0.598 (1.4); `plzip+gtar` 0.648 (1.7) | 2.39x |  |
+| SDK tar.lz (16 MiB members) | **0.226** (4.5), 168 MiB | 0.480 (1.5), 35 MiB | `plzip+gtar` 0.588 (1.9); `xz+gtar` 0.599 (1.4) | 2.60x |  |
+| SDK XAR (gzip) | **0.196** (4.7), 50 MiB | 0.520 (1.0), 17 MiB | `7zz` 0.827 (1.0), 39 MiB; `xar` 1.367 (1.0), 24 MiB | 4.21x | 1.59x (`7zz`) |
+| one file, gz | **0.067** (4.1), 40 MiB | 0.165 (1.1), 18 MiB | `rapidgzip` 0.091 (8.3); `libdeflate` 0.188 (0.9); `gzip (macOS)` 0.229 (1.0); `pigz` 0.251 (1.4); `7zz` 0.588 (1.0), 3 MiB | 1.36x | 1.13x (`libdeflate`) |
+| one file, bz2 | **0.062** (17.8), 282 MiB | 0.736 (1.0), 14 MiB | `lbzip2` 0.143 (27.9); `7zz` 1.672 (1.5), 8 MiB; `bzip2` 3.379 (1.0) | 2.31x | 4.59x (`bzip2`) |
+| one file, xz | **0.217** (5.6), 288 MiB | 1.079 (1.0), 20 MiB | `7zz` 0.230 (5.9), 257 MiB; `xz` 0.393 (5.0); `xz, one thread` 1.792 (1.0) | 1.06x | 1.66x (`xz, one thread`) |
+| one file, zst | **0.136** (1.1), 13 MiB | **0.136** (1.1), 13 MiB | `zstd` 0.157 (1.2) | 1.16x |  |
+| one file, zst in frames (pzstd) | **0.046** (4.0), 240 MiB | 0.131 (1.1), 14 MiB | `pzstd` 0.051 (4.5), 292 MiB; `zstd` 0.151 (1.2) | 1.11x |  |
+| one file, lz4 | 0.048 (1.9), 15 MiB | 0.073 (1.3), 18 MiB | `lz4` **0.045** (2.1) | 0.94x |  |
+| one file, br | **0.275** (1.1), 60 MiB | 0.276 (1.1), 59 MiB | `brotli` 0.327 (1.0) | 1.19x | 1.18x (`brotli`) |
+| one file, lz | **0.168** (7.4), 289 MiB | 1.075 (1.0), 23 MiB | `plzip` 0.360 (7.8); `xz` 1.641 (1.0) | 2.14x | 1.53x (`xz`) |
+| one 2 GB file, xz -9 | 2.303 (4.5), 1958 MiB | 8.373 (1.0), 86 MiB | `7zz` **1.575** (7.2), 2635 MiB; `xz` 2.685 (6.0) | 0.68x |  |
+| one 2 GB file, one-bcj2.7z | **1.725** (6.6), 1190 MiB | 7.895 (1.1), 87 MiB | `7zz` 1.971 (6.1), 2623 MiB | 1.14x |  |
+| one 2 GB file, one-delta.7z | **2.939** (7.1), 1209 MiB | 15.131 (1.0), 62 MiB | `7zz` 3.198 (7.2), 2921 MiB | 1.09x |  |
+| big.7z | **0.766** (11.7), 672 MiB | 7.590 (1.1), 16 MiB | `7zz` 1.192 (7.6), 45 MiB; `7zz, one thread` 8.324 (1.0), 3 MiB | 1.56x | 1.10x (`7zz, one thread`) |
+| big.7z, verify | **0.316** (29.2), 71 MiB | 7.516 (1.0), 5 MiB | `7zz` 0.557 (15.5), 45 MiB; `7zz, one thread` 7.741 (1.0), 3 MiB | 1.76x | 1.03x (`7zz, one thread`) |
+| one 2 GB file.7z | **1.060** (10.8), 642 MiB | 7.896 (1.0), 55 MiB | `7zz` 1.267 (8.7), 2638 MiB; `7zz, one thread` 8.418 (1.0), 35 MiB | 1.20x | 1.07x (`7zz, one thread`) |
+| VTK RAR5 solid | **0.936** (1.2), 60 MiB | **0.931** (1.2), 100 MiB | `unrar` 1.244 (2.1), 43 MiB; `unrar, one thread` 1.994 (1.0), 34 MiB; `unar` 3.767 (1.0), 38 MiB | 1.33x | 2.14x (`unrar, one thread`) |
+| sg2 RAR5, 7 volumes | **0.424** (10.9), 64 MiB | 3.799 (1.0), 11 MiB | `unrar` 7.505 (1.6), 10 MiB; `unar` 11.805 (1.0), 28 MiB | 17.71x | 3.11x (`unar`) |
+| RAR 2.9 howfar.rar | **1.132** (4.9), 194 MiB | 3.611 (1.0), 70 MiB | `7zz` 5.379 (1.0), 16 MiB; `unrar` 6.068 (1.1), 7 MiB; `unar` 9.029 (1.0), 82 MiB | 4.75x | 1.49x (`7zz`) |
+| RAR 2.9 MITgcm_c67k.rar | **0.184** (5.7), 317 MiB | 0.445 (1.8), 217 MiB | `7zz` 1.194 (1.0), 9 MiB; `unrar` 1.407 (1.1), 12 MiB; `unar` 2.074 (1.0), 19 MiB | 6.50x | 2.68x (`7zz`) |
+| RAR 2.9 S3.rar | **0.110** (15.7), 110 MiB | 1.309 (1.0), 17 MiB | `7zz` 1.812 (1.0), 9 MiB; `unrar` 2.264 (1.1), 12 MiB; `unar` 2.578 (1.0), 17 MiB | 16.55x | 1.38x (`7zz`) |
+| RAR 2.9 code4bench.rar | **2.671** (1.5), 67 MiB | 3.364 (1.2), 77 MiB | `7zz` 7.701 (1.0), 8 MiB; `unrar` 7.791 (1.1), 7 MiB; `unar` 12.345 (1.0), 9 MiB | 2.88x | 2.29x (`7zz`) |
+| StuffIt BirdFluWAVE.sitx | **0.303** (1.7), 39 MiB | 0.485 (1.0), 30 MiB | `unar` 1.032 (1.0), 27 MiB | 3.41x | 2.13x (`unar`) |
+| StuffIt iGlasses.sitx | **0.079** (1.1), 14 MiB | 0.081 (1.0), 13 MiB | `unar` 0.127 (1.0), 8 MiB | 1.60x | 1.58x (`unar`) |
+| StuffIt OrgPlus1.0.sit | **0.007** (1.6), 11 MiB | 0.009 (0.9), 5 MiB | `unar` 0.020 (0.9), 4 MiB | 2.73x | 2.30x (`unar`) |
+| StuffIt YellowView_2.1.2.sit | **0.012** (2.7), 10 MiB | 0.030 (1.0), 5 MiB | `unar` 0.056 (1.0), 5 MiB | 4.63x | 1.89x (`unar`) |
+| deb golang-1.22-src | **0.349** (4.8), 87 MiB | 0.869 (1.2), 41 MiB | `dpkg-deb` 1.125 (1.1), 2 MiB | 3.22x | 1.30x (`dpkg-deb`) |
+| deb linux-headers-6.8.0-31 | **0.465** (5.0), 75 MiB | 1.172 (1.2), 44 MiB | `dpkg-deb` 1.382 (1.1), 2 MiB | 2.97x | 1.18x (`dpkg-deb`) |
+| deb perl-modules-5.36 | **0.086** (2.8), 28 MiB | 0.111 (1.6), 23 MiB | `dpkg-deb` 0.166 (1.5), 2 MiB | 1.92x |  |
+| rpm git-core | **0.023** (2.3), 37 MiB | 0.029 (1.3), 22 MiB | `bsdtar` 0.039 (1.0), 11 MiB; `rpm2cpio+bsdcpio` 0.156 (1.3) | 1.73x | 1.36x (`bsdtar`) |
+| cab lzx | **0.122** (1.1), 13 MiB | 0.122 (1.1), 7 MiB | `7zz` 0.209 (1.0), 4 MiB; `cabextract` 0.315 (1.0), 4 MiB; `bsdtar` 0.359 (1.0), 4 MiB; `unar` 0.439 (1.0), 6 MiB | 1.71x | 1.71x (`7zz`) |
+| cab mszip | **0.087** (1.1), 5 MiB | **0.087** (1.1), 5 MiB | `unar` 0.120 (1.0), 4 MiB; `bsdtar` 0.125 (1.0), 2 MiB; `cabextract` 0.255 (1.0), 2 MiB; `7zz` 0.269 (1.0), 2 MiB | 1.37x | 1.38x (`unar`) |
+| cab small-10000 | **0.211** (4.8), 20 MiB | 0.610 (1.0), 17 MiB | `7zz` 0.716 (1.0), 4 MiB; `bsdtar` 0.759 (1.0), 3 MiB; `unar` 0.906 (1.0), 21 MiB; `cabextract` 0.966 (1.0), 3 MiB | 3.39x | 1.17x (`7zz`) |
+| cab folders | **0.010** (3.5), 26 MiB | 0.027 (1.1), 7 MiB | `7zz` 0.064 (1.0), 4 MiB; `bsdtar` 0.078 (1.0), 4 MiB; `unar` 0.079 (1.0), 6 MiB; `cabextract` 0.085 (1.0), 4 MiB | 6.17x | 2.35x (`7zz`) |
+| cab Aug2009_d3dcsx_42_x86 | **0.014** (1.0), 5 MiB | **0.013** (1.0), 5 MiB | `bsdtar` 0.014 (1.0), 2 MiB; `unar` 0.017 (0.9), 4 MiB; `cabextract` 0.022 (1.0), 2 MiB; `7zz` 0.026 (1.0), 2 MiB | 1.04x | 1.04x (`bsdtar`) |
+| lha silesia-lh5 | **0.075** (1.7), 12 MiB | 0.110 (1.1), 5 MiB | `bsdtar` 0.393 (1.0), 2 MiB; `7zz` 0.456 (1.0), 2 MiB; `unar` 0.685 (1.0), 4 MiB; `lha` 1.135 (1.0), 2 MiB | 5.26x | 3.58x (`bsdtar`) |
+| lha silesia-lh7 | **0.068** (1.6), 12 MiB | 0.094 (1.1), 5 MiB | `bsdtar` 0.357 (1.0), 2 MiB; `7zz` 0.433 (1.0), 2 MiB; `unar` 0.620 (1.0), 4 MiB; `lha` 1.063 (1.0), 2 MiB | 5.24x | 3.81x (`bsdtar`) |
+| lha silesia-lh1 | **0.061** (1.3), 7 MiB | 0.072 (1.0), 5 MiB | `lha` 0.243 (1.0), 2 MiB; `unar` 0.249 (1.0), 4 MiB | 4.00x | 3.35x (`lha`) |
+| lha small-lh5 | **0.061** (4.6), 10 MiB | 0.157 (1.0), 4 MiB | `7zz` 0.219 (1.0), 3 MiB; `bsdtar` 0.222 (1.0), 2 MiB; `unar` 0.312 (1.0), 8 MiB; `lha` 0.351 (1.0), 2 MiB | 3.60x | 1.40x (`7zz`) |
+| SDK 7z in 2 parts (.001) | **0.242** (4.0), 73 MiB | 0.461 (1.4), 79 MiB | `7zz` 0.830 (1.0), 101 MiB; `unar` 1.124 (1.0), 58 MiB | 3.43x | 1.80x (`7zz`) |
+| SDK zip in 4 parts (.001) | **0.183** (5.0), 43 MiB | 0.474 (1.1), 12 MiB | `7zz` 0.802 (1.0), 7 MiB; `unar` 1.039 (1.0), 22 MiB | 4.39x | 1.69x (`7zz`) |
+| SDK zip in 4 parts (.z01) | **0.179** (5.1), 43 MiB | 0.479 (1.1), 12 MiB | `7zz` 0.790 (1.0), 7 MiB | 4.42x | 1.65x (`7zz`) |
+| SDK 7z (zstd) | **0.195** (4.1), 52 MiB | 0.466 (1.1), 78 MiB | `7zz-zstd` 0.616 (1.0), 8 MiB; `7zz-zstd, one thread` 0.621 (1.0), 8 MiB | 3.15x | 1.32x (`7zz-zstd`) |
+| SDK 7z (brotli) | **0.197** (4.2), 117 MiB | 0.463 (1.1), 81 MiB | `7zz-zstd` 0.600 (1.2), 233 MiB; `7zz-zstd, one thread` 0.678 (1.0), 16 MiB | 3.05x | 1.46x (`7zz-zstd, one thread`) |
+| SDK 7z (lz4) | **0.201** (4.0), 119 MiB | 0.462 (1.0), 91 MiB | `7zz-zstd` 0.599 (1.1), 110 MiB; `7zz-zstd, one thread` 0.602 (1.0), 11 MiB | 2.97x | 1.30x (`7zz-zstd`) |
+| tar sparse gnu | 0.067 (0.9), 24 MiB | 0.071 (0.9), 10 MiB | `7zz` **0.054** (1.0), 3 MiB; `bsdtar` 0.102 (1.0), 3 MiB; `gtar` 0.193 (1.0), 2 MiB | 0.81x | 0.76x (`7zz`) |
+| tar sparse pax10 | **0.067** (1.0), 23 MiB | **0.065** (0.9), 14 MiB | `bsdtar` 0.104 (1.0), 3 MiB; `gtar` 0.194 (1.0), 2 MiB | 1.56x | 1.60x (`bsdtar`) |
+| tar sparse pax10-ok | 0.005 (0.9), 3 MiB | 0.005 (0.9), 3 MiB | `gtar` **0.003** (0.8), 2 MiB; `bsdtar` 0.003 (0.9), 2 MiB | 0.50x | 0.51x (`gtar`) |
+| pkg gzip | **0.011** (1.8), 15 MiB | 0.013 (1.3), 11 MiB | `7zz (XAR only)` 0.016 (0.9), 4 MiB; `pkgutil` 0.024 (0.9), 5 MiB | 1.42x | 1.28x (`7zz (XAR only)`) |
+| pkg latest-12 | 0.029 (1.2), 10 MiB | 0.029 (1.1), 9 MiB | `7zz (XAR only)` **0.025** (1.0), 8 MiB; `pkgutil` 0.046 (1.0), 16 MiB | 0.87x | 0.86x (`7zz (XAR only)`) |
+| pkg product-3 | 0.014 (1.7), 16 MiB | 0.015 (1.2), 11 MiB | `7zz (XAR only)` **0.006** (0.9), 2 MiB; `pkgutil` 0.035 (0.9), 10 MiB | 0.44x | 0.43x (`7zz (XAR only)`) |
+| pkg links | 0.006 (0.9), 3 MiB | 0.006 (0.9), 3 MiB | `7zz (XAR only)` **0.004** (0.8), 2 MiB; `pkgutil` 0.009 (0.8), 4 MiB | 0.68x | 0.68x (`7zz (XAR only)`) |
+| sfx 7z2606-x64.exe | **0.041** (1.6), 20 MiB | 0.049 (1.2), 16 MiB | `7zz` 0.051 (1.1), 12 MiB | 1.25x | 1.05x (`7zz`) |
+| sfx elf-7z | 0.006 (1.0), 4 MiB | 0.006 (0.9), 4 MiB | `7zz` **0.005** (0.8), 3 MiB | 0.81x | 0.81x (`7zz`) |
+| sfx macho-7z | 0.006 (1.0), 4 MiB | 0.006 (0.9), 4 MiB | `7zz` **0.005** (0.8), 3 MiB | 0.74x | 0.77x (`7zz`) |
+| sfx elf-rar5 | 0.008 (0.9), 5 MiB | 0.007 (0.9), 4 MiB | `unrar` **0.003** (1.1), 7 MiB; `unar` 0.008 (0.8), 4 MiB | 0.45x | 0.47x (`unrar`) |
+| sfx rar5-linux.sfx | 0.005 (0.9), 3 MiB | 0.005 (0.9), 3 MiB | `unrar` **0.003** (0.9), 11 MiB; `unar` 0.006 (0.8), 4 MiB | 0.50x | 0.50x (`unrar`) |
+| tnef big | **0.014** (0.9), 3 MiB | 0.015 (0.9), 3 MiB | `tnef` 0.051 (0.8), 102 MiB | 3.56x | 3.34x (`tnef`) |
+| tnef many | **0.047** (4.5), 5 MiB | 0.125 (1.0), 4 MiB | `tnef` 0.121 (1.0), 2 MiB | 2.56x | 0.97x (`tnef`) |
+| tnef one | 0.005 (0.9), 3 MiB | 0.005 (0.8), 3 MiB | `tnef` **0.002** (0.7), 2 MiB | 0.30x | 0.31x (`tnef`) |
+| cpt robsmovie | **0.006** (0.9), 3 MiB | **0.006** (0.9), 3 MiB | `unar` 0.012 (0.9), 4 MiB | 1.92x | 2.05x (`unar`) |
+| cpt dvorak | 0.008 (0.8), 3 MiB | 0.007 (0.8), 3 MiB | `unar` **0.007** (0.8), 3 MiB | 0.87x | 0.93x (`unar`) |
+| zip implode-8k-3-text-large | **0.045** (1.0), 5 MiB | **0.044** (1.0), 5 MiB | `7zz` 0.126 (1.0), 3 MiB; `unzip` 0.130 (1.0), 3 MiB; `unar` 0.137 (1.0), 4 MiB | 2.81x | 2.89x (`7zz`) |
+| zip implode-8k-3-binary-large | **0.035** (1.0), 5 MiB | 0.036 (1.0), 5 MiB | `7zz` 0.103 (1.0), 3 MiB; `unzip` 0.111 (1.0), 3 MiB; `unar` 0.123 (1.0), 4 MiB | 2.92x | 2.90x (`7zz`) |
+| zip implode-8k-3-text-small | 0.005 (0.9), 3 MiB | 0.005 (0.9), 3 MiB | `unzip` **0.002** (0.6), 3 MiB; `7zz` 0.004 (0.8), 2 MiB; `unar` 0.006 (0.8), 3 MiB | 0.38x | 0.40x (`unzip`) |
+| zip shrink-text-large | **0.029** (1.0), 5 MiB | **0.029** (1.0), 5 MiB | `7zz` 0.143 (1.0), 3 MiB; `unzip` 0.195 (1.0), 3 MiB | 4.88x | 4.98x (`7zz`) |
+| Xcode_27.3_Release_Candidate.xip | **11.140** (12.7), 1257 MiB | 79.313 (1.5), 276 MiB | `unxip -c (nor compresses)` 20.572 (6.1), 2755 MiB; `unxip (checks nothing, no dates)` 22.725 (8.7), 2854 MiB; `xip` 50.049 (3.8) | 1.85x |  |
+| Xcode_27.3_Release_Candidate.aea | 8.814 (12.6), 1237 MiB | 54.325 (1.6), 279 MiB | `xaea (LZ4 too, no dates)` **7.262** (13.6), 4932 MiB; `xaea, LZBITMAP (no dates)` 7.401 (13.8), 4854 MiB; `aa` 42.923 (9.7), 1277 MiB | 0.82x |  |
+
+**Where it's behind**, by the median and by the least of the runs, both:
+
+| Section | | new s | Other s | Times |
+|---|---|---:|---:|---:|
+| one file, lz4 | every core | 0.0480 | `lz4` 0.0448 | 1.07 |
+| one 2 GB file, xz -9 | every core | 2.3044 | `7zz` 1.5748 | 1.46 |
+| tar sparse gnu | every core | 0.0658 | `7zz` 0.0525 | 1.25 |
+| tar sparse gnu | one decoder | 0.0698 | `7zz` 0.0525 | 1.33 |
+| tar sparse pax10-ok | every core | 0.0050 | `gtar` 0.0025 | 2.00 |
+| tar sparse pax10-ok | one decoder | 0.0048 | `gtar` 0.0025 | 1.92 |
+| pkg latest-12 | every core | 0.0289 | `7zz (XAR only)` 0.0250 | 1.16 |
+| pkg latest-12 | one decoder | 0.0294 | `7zz (XAR only)` 0.0250 | 1.18 |
+| pkg product-3 | every core | 0.0141 | `7zz (XAR only)` 0.0063 | 2.24 |
+| pkg product-3 | one decoder | 0.0147 | `7zz (XAR only)` 0.0063 | 2.33 |
+| pkg links | every core | 0.0063 | `7zz (XAR only)` 0.0042 | 1.50 |
+| pkg links | one decoder | 0.0061 | `7zz (XAR only)` 0.0042 | 1.45 |
+| sfx elf-7z | every core | 0.0058 | `7zz` 0.0048 | 1.21 |
+| sfx elf-7z | one decoder | 0.0058 | `7zz` 0.0048 | 1.21 |
+| sfx macho-7z | every core | 0.0062 | `7zz` 0.0046 | 1.35 |
+| sfx macho-7z | one decoder | 0.0059 | `7zz` 0.0046 | 1.28 |
+| sfx elf-rar5 | every core | 0.0075 | `unrar` 0.0034 | 2.21 |
+| sfx elf-rar5 | one decoder | 0.0072 | `unrar` 0.0034 | 2.12 |
+| sfx rar5-linux.sfx | every core | 0.0050 | `unrar` 0.0026 | 1.92 |
+| sfx rar5-linux.sfx | one decoder | 0.0049 | `unrar` 0.0026 | 1.88 |
+| tnef many | one decoder | 0.1212 | `tnef` 0.1144 | 1.06 |
+| tnef one | every core | 0.0050 | `tnef` 0.0015 | 3.33 |
+| tnef one | one decoder | 0.0047 | `tnef` 0.0015 | 3.13 |
+| cpt dvorak | every core | 0.0078 | `unar` 0.0067 | 1.16 |
+| cpt dvorak | one decoder | 0.0072 | `unar` 0.0067 | 1.07 |
+| zip implode-8k-3-text-small | every core | 0.0050 | `unzip` 0.0019 | 2.63 |
+| zip implode-8k-3-text-small | one decoder | 0.0048 | `unzip` 0.0019 | 2.53 |
+| Xcode_27.3_Release_Candidate.aea | every core | 8.8426 | `xaea (LZ4 too, no dates)` 7.2617 | 1.22 |
+
+- Most of these are archives that take every tool a few milliseconds: ours needs about 5 ms for the smallest, `unzip`, `tnef`, `gtar` and `unrar` 2 to 3.
+- **One 2 GB file by `xz -9`**: the 2 GiB it may take for blocks is what holds it back (1,958 MiB against `7zz`'s 2,635; `BytesCompression/RESULTS.md`, ".xz files in blocks of 192 MiB").
+- **Xcode's `.aea`**: `xaea` may use LZ4 for what it writes compressed, sets no dates, and takes 4.9 GB of memory against 1.2.
+- The sparse tar: `7zz` writes 88 MB to the disk where ours writes the 20 that aren't holes.
+
 ## 2026-12-29: Xcode's archives on the M1 Max (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 at the start)
 
 `Scripts/compare-cli xcode`: the installed 1.5.0 against this tree's release build (also 1.5.0 (12); TCA26 `da4df76`, the other dependencies already at their newest). Three runs each, one of Apple's tools; mean ± σ in seconds, 10 GB written a run, archives in the page cache. Output: `~/Scratch/unwrap-compare.noindex/2026-12-29-2144`.

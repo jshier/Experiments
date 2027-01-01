@@ -1,4 +1,5 @@
 internal import BytesCrypto
+internal import CAWSLC
 internal import CCryptoBoringSSL
 internal import Crypto
 internal import CryptoKit
@@ -82,6 +83,12 @@ public final class CurveContest: @unchecked Sendable {
     let boringKey: OpaquePointer
     let boringPeer: OpaquePointer
     let boringSignature: Buffer
+    // AWS-LC, its signature in DER.
+    let awsKey: UnsafeMutableRawPointer
+    let awsPeer: UnsafeMutableRawPointer
+    let awsSignature = Buffer(count: 112)
+    let awsSignatureCount: Int
+    let privateBuffer: Buffer
     // Security.
     let securityPrivate: SecKey
     let securityPublic: SecKey
@@ -166,6 +173,12 @@ public final class CurveContest: @unchecked Sendable {
         boringSignature = Buffer(count: 2 * n)
         var signatureLength = 0
         precondition(ECDSA_sign_p1363(digest.typed, digestCount, boringSignature.typed, &signatureLength, 2 * n, boringKey) == 1)
+        privateBuffer = Buffer(raw)
+        awsKey = awslc_ec_new(Int32(n), raw, ourPublic)
+        awsPeer = awslc_ec_new(Int32(n), nil, peerX963)
+        var awsCount = 0
+        precondition(awslc_ecdsa_sign(awsKey, digest.typed, digestCount, awsSignature.typed, &awsCount) == 1)
+        awsSignatureCount = awsCount
         // Security: X9.63 private keys (04 ‖ x ‖ y ‖ d).
         let bits = n * 8
         let privateAttributes = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPrivate, kSecAttrKeySizeInBits: bits] as CFDictionary
@@ -184,15 +197,21 @@ public final class CurveContest: @unchecked Sendable {
     deinit {
         EC_KEY_free(boringKey)
         EC_KEY_free(boringPeer)
+        awslc_ec_free(awsKey)
+        awslc_ec_free(awsPeer)
     }
 
     /// The implementations of each operation.
-    /// (Security can't derive a public key: its private form with the scalar carries the point, which it copies.)
-    public func implementations(_ operation: CurveOperation) -> [Implementation] {
-        operation == .publicKey ? [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] : [.bytes, .cryptoKit, .security, .boringSSL, .swiftCrypto]
+    /// (Security can't derive a public key: its private form with the scalar carries the point, which it copies: 6 µs for either curve. Its row would
+    /// compare nothing.)
+    public static func implementations(_ operation: CurveOperation) -> [Implementation] {
+        operation == .publicKey ? [.bytes, .cryptoKit, .boringSSL, .awsLC, .swiftCrypto] : [.bytes, .cryptoKit, .security, .boringSSL, .awsLC, .swiftCrypto]
     }
 
-    /// The result `recording` stored: a public key (X9.63), a secret, or a signature (raw, or DER from Security).
+    /// Whether an implementation's signatures are in DER: the only form its API has.
+    public static func signsInDER(_ implementation: Implementation) -> Bool { implementation == .security || implementation == .awsLC }
+
+    /// The result `recording` stored: a public key (X9.63), a secret, or a signature (raw, or DER from Security and AWS-LC).
     public var recorded: [UInt8] { output.bytes(outputCount) }
 
     /// Our verifier's answer for a recorded signature (raw r ‖ s, or Security's DER), over the fixture's message.
@@ -242,6 +261,7 @@ public final class CurveContest: @unchecked Sendable {
         case .cryptoKit: cryptoKit(operation)
         case .swiftCrypto: swiftCrypto(operation)
         case .boringSSL: boringSSL(operation)
+        case .awsLC: awsLC(operation)
         case .security: security(operation)
         case .commonCrypto: preconditionFailure("no CommonCrypto curves")
         }
@@ -359,6 +379,28 @@ public final class CurveContest: @unchecked Sendable {
         case .verifyMessage:
             boringHash()
             precondition(ECDSA_verify_p1363(hashScratch.typed, digestCount, boringSignature.typed, 2 * n, boringKey) == 1)
+        }
+    }
+
+    /// BoringSSL's rows, with AWS-LC's functions.
+    func awsLC(_ operation: CurveOperation) {
+        let n = curve.byteCount
+        switch operation {
+        case .keyGeneration: precondition(awslc_ec_generate(Int32(n), output.typed) == 1)
+        case .publicKey:
+            precondition(awslc_ec_public(Int32(n), privateBuffer.typed, output.typed) == 1)
+            outputCount = 1 + 2 * n
+        case .ecdh:
+            precondition(awslc_ecdh(awsKey, awsPeer, output.typed, n) == 1)
+            outputCount = n
+        case .signDigest: precondition(awslc_ecdsa_sign(awsKey, digest.typed, digestCount, output.typed, &outputCount) == 1)
+        case .signMessage:
+            awslc_hash(Int32(digestCount), messageBuffer.typed, 64, hashScratch.typed)
+            precondition(awslc_ecdsa_sign(awsKey, hashScratch.typed, digestCount, output.typed, &outputCount) == 1)
+        case .verifyDigest: precondition(awslc_ecdsa_verify(awsKey, digest.typed, digestCount, awsSignature.typed, awsSignatureCount) == 1)
+        case .verifyMessage:
+            awslc_hash(Int32(digestCount), messageBuffer.typed, 64, hashScratch.typed)
+            precondition(awslc_ecdsa_verify(awsKey, hashScratch.typed, digestCount, awsSignature.typed, awsSignatureCount) == 1)
         }
     }
 

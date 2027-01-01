@@ -3,6 +3,7 @@ import Bytes
 import BytesBase64
 import BytesBenchmarking
 import BytesTestSupport
+import CSIMDUTF
 import Foundation
 
 // MARK: - Fixtures
@@ -231,6 +232,63 @@ func decodeToArray(_ fixture: Fixture) {
     }
 }
 
+// MARK: - simdutf
+
+// Its C API, which chooses the CPU's kernel as its C++ one does, into the same preallocated buffers.
+
+func encodeWithSIMDUTF(_ fixture: Fixture) {
+    fixture.input.withUnsafeBytes { input in
+        for _ in 0..<fixture.repetitions {
+            // Unsafe: the C function writes to the fixture's buffer. Safe: that has room for the text, which is as long as `base64_length_from_binary` says.
+            blackHole(unsafe simdutf_binary_to_base64(
+                input.baseAddress!.assumingMemoryBound(to: CChar.self), input.count, UnsafeMutableRawPointer(fixture.encoded.baseAddress!).assumingMemoryBound(to: CChar.self),
+                SIMDUTF_BASE64_DEFAULT
+            ))
+        }
+    }
+}
+
+/// Decodes `text` as strictly as Bytes does (padding required, unused bits zero), but for whitespace, which simdutf always skips.
+@inline(__always)
+func decodeWithSIMDUTF(_ text: UnsafeRawBufferPointer, into output: UnsafeMutableBufferPointer<UInt8>) -> simdutf_result {
+    // Unsafe: the C function writes to `output`. Safe: it writes as much as the text decodes to, and the callers' buffers have room for as much as
+    // `maximal_binary_length_from_base64` says.
+    unsafe simdutf_base64_to_binary(
+        text.baseAddress!.assumingMemoryBound(to: CChar.self), text.count, UnsafeMutableRawPointer(output.baseAddress!).assumingMemoryBound(to: CChar.self),
+        SIMDUTF_BASE64_DEFAULT, SIMDUTF_LAST_CHUNK_STRICT
+    )
+}
+
+func decodeWithSIMDUTF(_ fixture: Fixture) {
+    fixture.text.withUnsafeBytes { text in
+        for _ in 0..<fixture.repetitions {
+            precondition(decodeWithSIMDUTF(text, into: fixture.decoded).error == SIMDUTF_ERROR_SUCCESS)
+        }
+    }
+}
+
+func decodeLinesWithSIMDUTF(_ fixture: LinedText) {
+    fixture.lines.withUnsafeBytes { text in
+        for _ in 0..<fixture.base.repetitions {
+            precondition(decodeWithSIMDUTF(text, into: fixture.room).error == SIMDUTF_ERROR_SUCCESS)
+        }
+    }
+}
+
+/// simdutf has the room it asks for, and refuses what Bytes refuses: another character, no padding, and unused bits that aren't zero.
+func checkSIMDUTF(_ fixture: Fixture) {
+    fixture.text.withUnsafeBytes { text in
+        precondition(unsafe simdutf_maximal_binary_length_from_base64(text.baseAddress!.assumingMemoryBound(to: CChar.self), text.count) <= fixture.decoded.count)
+    }
+    let room = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 64)
+    defer { room.deallocate() }
+    for (text, isValid) in [("QUJDRA==", true), ("QUJ*RA==", false), ("QUJDRA", false), ("QUJDRB==", false)] {
+        let bytes = Array(text.utf8)
+        precondition(((try? Base64.decodedBytes(bytes.span.bytes)) != nil) == isValid, "Bytes: \(text)")
+        precondition(bytes.withUnsafeBytes { decodeWithSIMDUTF($0, into: room).error == SIMDUTF_ERROR_SUCCESS } == isValid, "simdutf: \(text)")
+    }
+}
+
 // MARK: - Benchmarks
 
 let benchmarks: @Sendable () -> Void = { registerBenchmarks() }
@@ -266,6 +324,7 @@ func registerBenchmarks() {
         ("Bytes (BytesReader → BytesWriter)", encodeWithBytes, { encodeWithBytes($0); return $0.encodedBytes == $0.text }),
         ("Scalar table", encodeWithScalarTable, { encodeWithScalarTable($0); return $0.encodedBytes == $0.text }),
         ("Foundation base64EncodedData", encodeWithFoundation, { Array($0.inputData.base64EncodedData()) == $0.text }),
+        ("simdutf", encodeWithSIMDUTF, { encodeWithSIMDUTF($0); return $0.encodedBytes == $0.text }),
         ("Bytes encodedString", encodeToString, nil),
     ]
     let decoders: [Codec] = [
@@ -273,6 +332,7 @@ func registerBenchmarks() {
         ("Bytes portable groups", decodeWithGroups, nil),
         ("Scalar table", decodeWithScalarTable, { decodeWithScalarTable($0); return $0.decodedBytes == $0.input }),
         ("Foundation Data(base64Encoded:)", decodeWithFoundation, { Data(base64Encoded: $0.textData).map(Array.init) == $0.input }),
+        ("simdutf", decodeWithSIMDUTF, { checkSIMDUTF($0); decodeWithSIMDUTF($0); return $0.decodedBytes == $0.input }),
         ("Bytes decodedBytes", decodeToArray, { try! Base64.decodedBytes($0.text.span.bytes) == $0.input }),
     ]
     for (label, count) in sizes {
@@ -317,6 +377,16 @@ func registerBenchmarks() {
     }, setup: {
         let fixture = lined.value
         precondition(Data(base64Encoded: fixture.linesData, options: .ignoreUnknownCharacters).map(Array.init) == fixture.base.input)
+    })
+    Benchmark("Decode 16 KB, 76-column lines: simdutf", closure: { (benchmark: Benchmark) in
+        let fixture = lined.value
+        for _ in benchmark.scaledIterations {
+            decodeLinesWithSIMDUTF(fixture)
+        }
+    }, setup: {
+        let fixture = lined.value
+        decodeLinesWithSIMDUTF(fixture)
+        precondition(fixture.room.prefix(fixture.base.count).elementsEqual(fixture.base.input), "Decode 16 KB, 76-column lines: the output differs")
     })
     let urlSafe = fixtures[16 << 10]!
     Benchmark("Encode 16 KB: Bytes, URL-safe unpadded", closure: { (benchmark: Benchmark) in
@@ -378,6 +448,8 @@ struct LinedText: @unchecked Sendable {
     let base: Fixture
     let lines: [UInt8]
     let linesData: Data
+    /// Where simdutf decodes the lines: it asks for room for as much as if the line breaks were characters.
+    let room: UnsafeMutableBufferPointer<UInt8>
 
     init(_ base: Fixture) {
         self.base = base
@@ -389,6 +461,8 @@ struct LinedText: @unchecked Sendable {
         }
         self.lines = lines
         linesData = Data(lines)
+        room = .allocate(capacity: lines.count / 4 * 3 + 3)
+        room.initialize(repeating: 0)
     }
 }
 

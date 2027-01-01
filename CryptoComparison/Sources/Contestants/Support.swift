@@ -19,6 +19,8 @@ public enum Implementation: String, CaseIterable, Sendable {
     case security = "Security"
     case commonCrypto = "CommonCrypto"
     case boringSSL = "BoringSSL"
+    /// Homebrew's, through `CAWSLC`: what rustls and aws-lc-rs use.
+    case awsLC = "AWS-LC"
     case swiftCrypto = "swift-crypto"
 }
 

@@ -199,6 +199,8 @@ private func chunkedRow(_ name: String, _ size: Int?) -> Row {
             // `copy` is as long as the text.
             let run = { unsafe UnsafeMutableRawPointer(copy.start).withMemoryRebound(to: CChar.self, capacity: copy.count) { unsafe read(text.characters, text.count, $0) } }
             return Contestant(name, run: run, answer: {
+                // (Without what the one before left there, which is the same body.)
+                unsafe copy.memory.update(repeating: 0)
                 let total = run()
                 return Array(copy.elements.prefix(body.count)) == body ? total : 1
             })
@@ -207,7 +209,7 @@ private func chunkedRow(_ name: String, _ size: Int?) -> Row {
         return [
             Contestant("HTTPBytes") { readChunked(text, &slices) },
             slicing("llhttp", llhttp_chunked), slicing("httparse's sizes", httparse_chunked),
-            inPlace("picohttpparser (copies)", pico_chunked), inPlace("verilith-http (copies)", verilith_chunked),
+            inPlace("picohttpparser (copies)", pico_chunked), inPlace("cursed-http (copies)", cursed_chunked), inPlace("verilith-http (copies)", verilith_chunked),
         ]
     }
 }

@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesCrypto
+internal import CAWSLC
 internal import CCryptoBoringSSL
 internal import Crypto
 internal import CryptoKit
@@ -21,6 +22,7 @@ public final class MLKEMContest: @unchecked Sendable {
     let kit: CryptoKit.MLKEM768.PrivateKey
     let swift: Crypto.MLKEM768.PrivateKey
     let boring = UnsafeMutablePointer<MLKEM768_private_key>.allocate(capacity: 1)
+    let aws: UnsafeMutableRawPointer
     let publicKey: Buffer
     let publicData: Data
     let ciphertext: Buffer
@@ -35,6 +37,7 @@ public final class MLKEMContest: @unchecked Sendable {
         kit = try! CryptoKit.MLKEM768.PrivateKey(seedRepresentation: seed, publicKey: nil)
         swift = try! Crypto.MLKEM768.PrivateKey(seedRepresentation: seed, publicKey: nil)
         precondition(MLKEM768_private_key_from_seed(boring, seed, 64) == 1)
+        aws = awslc_mlkem768_new(seed)
         let bytes = ours.publicKey.rawRepresentation
         publicKey = Buffer(bytes)
         publicData = Data(bytes)
@@ -44,9 +47,12 @@ public final class MLKEMContest: @unchecked Sendable {
         expectedSecret = result.sharedSecret.withUnsafeBytes { Array($0) }
     }
 
-    deinit { boring.deallocate() }
+    deinit {
+        boring.deallocate()
+        awslc_mlkem768_free(aws)
+    }
 
-    public var implementations: [Implementation] { [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] }
+    public static let implementations: [Implementation] = [.bytes, .cryptoKit, .boringSSL, .awsLC, .swiftCrypto]
     /// The secret in the ciphertext the decapsulation row takes.
     public let expectedSecret: [UInt8]
     public var lastSecret: [UInt8] { secret.bytes(32) }
@@ -102,6 +108,9 @@ public final class MLKEMContest: @unchecked Sendable {
             }
         case (.boringSSL, .decapsulate):
             precondition(MLKEM768_decap(secret.typed, ciphertext.typed, 1088, boring) == 1)
+        case (.awsLC, .generate): precondition(awslc_mlkem768_generate(output.typed) == 1)
+        case (.awsLC, .encapsulate): precondition(awslc_mlkem768_encapsulate(publicKey.typed, output.typed, secret.typed) == 1)
+        case (.awsLC, .decapsulate): precondition(awslc_mlkem768_decapsulate(aws, ciphertext.typed, secret.typed) == 1)
         default:
             preconditionFailure("no ML-KEM in \(implementation)")
         }

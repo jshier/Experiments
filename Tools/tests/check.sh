@@ -32,6 +32,13 @@ check "a good package" "$(lines good)" "ok good EmptyTests no tests;ok good LibT
 check "a failing test" "$(lines wrong | sed 's/Test run[^;]*//')" "FAIL wrong LibTests ;ok wrong EmptyTests no tests;ok wrong build ;1"
 check "its words are shown" "$(grep -c 'recorded an issue' "$work/errors")" 1
 check "a warning" "$(lines warned | grep -o 'FAIL warned build warnings')" "FAIL warned build warnings"
+# A package outside the root is somebody else's, with its warnings.
+mkdir -p "$work/inside" && package inside/user '@_exported import Theirs
+public let two = 2' 'two == 2' && mkdir -p "$work/theirs/Sources/Theirs"
+printf '// swift-tools-version: 6.2\nimport PackageDescription\nlet package = Package(name: "theirs", products: [.library(name: "Theirs", targets: ["Theirs"])], targets: [.target(name: "Theirs")])\n' > "$work/theirs/Package.swift"
+echo 'public func three() { let unused = 3 }' > "$work/theirs/Sources/Theirs/Theirs.swift"
+sed -i "" -e 's|name: "Lib", targets|name: "Lib", dependencies: [.package(path: "../../theirs")], targets|' -e 's|.target(name: "Lib")|.target(name: "Lib", dependencies: [.product(name: "Theirs", package: "theirs")])|' "$work/inside/user/Package.swift"
+check "a warning of a package outside" "$("$tool" --only tests --jobs 2 --root "$work/inside" user 2> "$work/errors" | cut -f1-4 | grep build | cut -f1-3 | tr '\t' ' ')" "ok user build"
 package littering 'public let two = 2' 'two == 2'
 cat >> "$work/littering/Tests/LibTests/Tests.swift" <<'SWIFT'
 import Foundation
@@ -65,7 +72,7 @@ uses Base; uses Middle ../Base; uses Top ../Middle; uses Other; uses Compared; u
 mkdir -p "$repository/App/App.xcodeproj" "$repository/Notes" "$repository/Other/Sources"
 printf '{ "packages": [{ "path": "../Top" }] }' > "$repository/App/App.xcodeproj/project.xcproj"
 echo .build > "$repository/.gitignore"
-git -C "$repository" init -q && git -C "$repository" add -A && git -C "$repository" -c user.name=check -c user.email=check@localhost commit -qm one
+git -C "$repository" init -q && git -C "$repository" add -A && git -C "$repository" -c user.name=check -c user.email=check@localhost -c commit.gpgsign=false commit -qm one
 changed() { "$tool" --root "$repository" --list "$@" 2>&1 | tr '\t\n' ' ;'; }
 check "nothing changed" "$(changed --changed)" "Nothing changed since HEAD.;"
 echo '// changed' >> "$repository/Base/Package.swift"; echo new > "$repository/Notes/new.md"; echo new > "$repository/Other/README.md"
@@ -74,9 +81,15 @@ check "the changed, their clients, and who measures with them" "$(changed --chan
 check "without clients" "$(changed --changed --no-clients)" "Base tests 1 file;"
 echo 'let new = 1' > "$repository/Other/Sources/New.swift"
 check "a new file" "$(changed --changed --no-clients)" "Base tests 1 file;Other tests 1 file;"
-git -C "$repository" add -A && git -C "$repository" -c user.name=check -c user.email=check@localhost commit -qm two
+git -C "$repository" add -A && git -C "$repository" -c user.name=check -c user.email=check@localhost -c commit.gpgsign=false commit -qm two
 check "since a commit" "$(changed --since HEAD~1 --no-clients)" "Base tests 1 file;Other tests 1 file;"
 mkdir -p "$repository/Other/Sources/Other.docc"; echo new > "$repository/Other/Sources/Other.docc/Other.md"
 check "a page of documentation" "$(changed --changed --no-clients)" "Other tests 1 file;"
 "$tool" --root "$repository" --changed Base 2> /dev/null; check "found or named, not both" $? 2
 "$tool" --root "$repository" --since nowhere 2> /dev/null; check "no such commit" $? 2
+
+# A package's own test command that never ends, as one whose connection a firewall holds back.
+mkdir -p "$work/stuck"
+printf '[tasks.test]\nrun = "sleep 97531"\n' > "$work/stuck/mise.toml"
+check "a command that never ends" "$(CHECK_TIME_LIMIT=2 MISE_TRUSTED_CONFIG_PATHS="$work" lines stuck)" "FAIL stuck tests stopped;1"
+check "nothing of it is left" "$(pgrep -fx "sleep 97531" | wc -l | tr -d " ")" 0

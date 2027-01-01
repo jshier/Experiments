@@ -604,6 +604,8 @@ func registerInflateBenchmarks() {
         let zlibGzip = Lazy { ZlibInflater(windowBits: 31) }
         let libdeflateRaw = Lazy { LibDeflate(format: .raw) }
         let libdeflateGzip = Lazy { LibDeflate(format: .gzip) }
+        let zlibNGRaw = Lazy { ZlibNGInflater(windowBits: -15) }
+        let zlibNGGzip = Lazy { ZlibNGInflater(windowBits: 31) }
         let apple = Lazy { AppleCompression(algorithm: .zlib) }
 
         register("Inflate \(sample.label): Bytes", configuration: configuration, raw, check: { $0.decodedAll($1) }) { f in
@@ -611,6 +613,9 @@ func registerInflateBenchmarks() {
         }
         register("Inflate \(sample.label): libdeflate", configuration: configuration, raw, check: { $0.decodedAll($1) }) { f in
             libdeflateRaw.value.decompress(f.compressed, into: &f.output)
+        }
+        register("Inflate \(sample.label): zlib-ng", configuration: configuration, raw, check: { $0.decodedAll($1) }) { f in
+            zlibNGRaw.value.decompress(f.compressed, into: &f.output)
         }
         guard !random else { continue }
         register("Inflate \(sample.label): Bytes, streaming 64 KB", configuration: configuration, raw, check: { $0.decodedCount($1) }) { f in
@@ -640,6 +645,9 @@ func registerInflateBenchmarks() {
             register("Inflate gzip \(sample.label): libdeflate", configuration: configuration, gzip, check: { $0.decodedAll($1) }) { f in
                 libdeflateGzip.value.decompress(f.compressed, into: &f.output)
             }
+            register("Inflate gzip \(sample.label): zlib-ng", configuration: configuration, gzip, check: { $0.decodedAll($1) }) { f in
+                zlibNGGzip.value.decompress(f.compressed, into: &f.output)
+            }
         }
         if sample.name == "Main.js" {
             let zlibFormat = Lazy {
@@ -652,6 +660,14 @@ func registerInflateBenchmarks() {
             }
             register("Inflate zlib \(sample.label): zlib", configuration: configuration, zlibFormat, check: { $0.decodedAll($1) }) { f in
                 zlibInflater.value.decompress(f.compressed, into: &f.output)
+            }
+            let libdeflateZlib = Lazy { LibDeflate(format: .zlib) }
+            let zlibNGZlib = Lazy { ZlibNGInflater(windowBits: 15) }
+            register("Inflate zlib \(sample.label): libdeflate", configuration: configuration, zlibFormat, check: { $0.decodedAll($1) }) { f in
+                libdeflateZlib.value.decompress(f.compressed, into: &f.output)
+            }
+            register("Inflate zlib \(sample.label): zlib-ng", configuration: configuration, zlibFormat, check: { $0.decodedAll($1) }) { f in
+                zlibNGZlib.value.decompress(f.compressed, into: &f.output)
             }
         }
     }

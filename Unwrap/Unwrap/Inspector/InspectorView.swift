@@ -3,7 +3,8 @@ import ComposableArchitecture
 import NativeArchives
 import SwiftUI
 
-// The inspector's window: breadcrumb, map (with the outline beside it when shown), search, status line, and legend.
+// The inspector's window: breadcrumb, map (with the outline beside it when shown), status line, and legend. Its toolbar, search
+// included, is AppKit's (``InspectorToolbar``).
 //
 // What streams in at 30 Hz (the snapshot, totals, shares) is read only by the small views that show it, each its own
 // struct reading the model, so a new snapshot re-evaluates the map pane and the status line, not the window. The
@@ -33,10 +34,6 @@ struct InspectorView: View {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     InspectorOutline(store: store, document: document, id: id, promised: promised)
                         .navigationSplitViewColumnWidth(min: 200, ideal: 300, max: 520)
-                        // The toolbar's Outline toggle (⌘L, showing whether it's open) is the sidebar's: the split
-                        // view's own would be a second. Removed from the sidebar's view, where the split view reads it
-                        // (on the split view itself it stayed, measured).
-                        .toolbar(removing: .sidebarToggle)
                 } detail: {
                     VStack(spacing: 0) {
                         InspectorBreadcrumb(model: document.model) { store.send(.breadcrumbTapped($0)) }
@@ -57,66 +54,6 @@ struct InspectorView: View {
                 }
             }
         }
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    store.send(.enclosingFolderButtonTapped)
-                } label: {
-                    Label(.inspectorEnclosingFolder, systemImage: "chevron.up")
-                }
-                .help(Text(.inspectorEnclosingFolderHelp))
-                .keyboardShortcut(.upArrow, modifiers: .command)
-                .disabled(store.zoom == nil && !store.isMapMagnified)
-                .accessibilityIdentifier(AccessibilityID.Inspector.enclosingFolder)
-            }
-            ToolbarItem {
-                Picker(selection: $store.colorBy) {
-                    Text(.inspectorColorByKind).tag(Inspector.ColorBy.type)
-                    Text(.inspectorColorByCompression).tag(Inspector.ColorBy.compression)
-                } label: {
-                    Text(.inspectorColorBy)
-                }
-                .pickerStyle(.segmented)
-                .help(Text(.inspectorColorByHelp))
-            }
-            ToolbarItem(placement: .navigation) {
-                Toggle(isOn: $store.isOutlineVisible) {
-                    Label(.inspectorOutline, systemImage: "sidebar.leading")
-                }
-                .keyboardShortcut("l")
-                .help(Text(.inspectorOutlineHelp))
-                .accessibilityIdentifier(AccessibilityID.Inspector.outlineToggle)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    store.send(.extractButtonTapped)
-                } label: {
-                    // A text-only toolbar item gets no inset of its own in the glass capsule: the title touched its
-                    // ends.
-                    Text(extractTitle)
-                        .padding(.horizontal, Spacing.compact)
-                }
-                .keyboardShortcut("e")
-                .disabled(!store.canExtract)
-                .help(extractHelp)
-                .accessibilityIdentifier(AccessibilityID.Inspector.extract)
-            }
-        }
-        .searchable(text: $store.searchText, placement: .toolbar, prompt: Text(.inspectorSearchPrompt))
-        .searchFocused($isSearchFocused)
-        .onSubmit(of: .search) {
-            store.send(.searchSubmitted)
-        }
-        .background {
-            // ⌘F: to the search field.
-            Button(.inspectorFind) {
-                store.send(.findShortcutPressed)
-            }
-            .keyboardShortcut("f")
-            .opacity(0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
         .alert(previewAlertTitle, isPresented: $store.isAskingToPreview) {
             Button(.previewAlertButton) { store.send(.previewAllowed) }
             Button(.credentialCancel, role: .cancel) { store.send(.previewClosed) }
@@ -126,11 +63,8 @@ struct InspectorView: View {
         .overlay(alignment: .bottomTrailing) {
             if FrameProbe.isEnabled { FrameProbe() }
         }
-        .onChange(of: store.searchFocusRequest) {
-            isSearchFocused = true
-        }
         .onChange(of: store.isOutlineVisible, initial: true) { _, isVisible in
-            // The toggle, ⌘L, and Show in Outline all change the feature's state: the sidebar follows, animated.
+            // The toolbar's toggle, ⌘L, and Show in Outline all change the feature's state: the sidebar follows, animated.
             let visibility: NavigationSplitViewVisibility = isVisible ? .all : .detailOnly
             guard columnVisibility != visibility else { return }
             withAnimation(Motion.standard.animation(reducingMotion: reducesMotion)) { columnVisibility = visibility }
@@ -147,7 +81,6 @@ struct InspectorView: View {
     }
 
     @AppStorage(MapPalette.usesHDRKey) private var usesHDRColors = false
-    @FocusState private var isSearchFocused: Bool
     /// The sidebar's visibility, following the feature's `isOutlineVisible` (the split view needs a binding it can
     /// animate and change itself).
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
@@ -155,18 +88,6 @@ struct InspectorView: View {
 
     private var previewAlertTitle: Text {
         Text(.previewAlertTitle(name: store.preview?.item.name ?? ""))
-    }
-
-    private var extractTitle: LocalizedStringResource {
-        switch store.selection.count {
-        case 0: .inspectorExtractAll
-        case 1: .inspectorExtractItem
-        case let count: .inspectorExtractItems(count: count)
-        }
-    }
-
-    private var extractHelp: Text {
-        store.canExtract ? Text(.inspectorExtractHelp) : Text(.inspectorExtractUnavailableHelp)
     }
 }
 

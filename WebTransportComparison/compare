@@ -1,12 +1,13 @@
 #!/bin/bash
 # Usage: WebTransportComparison/compare [--rounds N] [--quick] [--no-build] [--server rust|go] [--clients REGEX] [--sockets] [SCENARIO]…
 #
-# Builds everybody in release and runs the scenarios named (all, if none is), everyone in turn, N rounds (2), against the Rust server and the Go one: tables of the best.
+# Builds everybody in release and runs the scenarios named (all, if none is), everyone in turn, N rounds (2), against the Rust server and the Go one: tables of each
+# one's fastest round, everything in a line from that round. All with AES-128-GCM and X25519: the servers take nothing else.
 # --quick is a round of a tenth, to see that it works. --sockets has other scenarios, and everybody in each way they have to come by sockets. README.md says what's measured.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-rounds=2 share=1 builds=1 only="" who=. chosen=() ways=0
+rounds=2 share=1 builds=1 only="" who=. chosen=() ways=0 failed=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --rounds) rounds=$2; shift 2 ;;
@@ -15,7 +16,7 @@ while [[ $# -gt 0 ]]; do
         --server) only=$2; shift 2 ;;
         --clients) who=$2; shift 2 ;;
         --sockets) ways=1; shift ;;
-        --help | -h) sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        --help | -h) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 0 ;;
         -*) echo "unknown: $1 (--help)" >&2; exit 2 ;;
         *) chosen+=("$1"); shift ;;
     esac
@@ -27,7 +28,7 @@ mkdir -p "$work"
 
 # Name, what the server's table is called, program, port.
 servers=("rust|web-transport-quinn 0.15.1|$rust/wt-server|29210" "go|webtransport-go 0.14.0|$bin/wt-server-go|29211")
-# Ours is whatever has the same command line; it's left out while it isn't there.
+# Ours is whatever has the same command line.
 ours=${OURS:-$bin/ours}
 clients=(
     "ours|$ours" "ours|$ours --runtime async" "web-transport-quinn|$rust/wt-quinn --runtime current" "web-transport-quinn|$rust/wt-quinn --runtime multi"
@@ -77,19 +78,20 @@ start() {
 spent() { ps -o time= -p "$server" | awk -F'[:]' '{ t = 0; for (i = 1; i <= NF; i++) t = t * 60 + $i; print t }'; }
 now() { perl -MTime::HiRes=time -e 'print time'; }
 
-# Lines of `server load, client's line`, as a table: of each column the least (of the rate the most) over the rounds, and of a client's two runtimes the faster.
+# Lines of `server load, client's line`, as a table: of each client the round with the highest rate, and of its two runtimes the faster.
 # (Whoever has two ways to come by sockets is shown with both runtimes: the faster of each would compare one with the other.)
 table() {
     awk -F'\t' -v unit="$1" -v all="$ways" '
         function shown(x) { return x >= 100 ? sprintf("%.0f", x) : x >= 10 ? sprintf("%.1f", x) : sprintf("%.2f", x) }
         function grouped(x,   s, r) { s = shown(x); if (x < 1000) return s; r = ""; while (length(s) > 3) { r = "," substr(s, length(s) - 2) r; s = substr(s, 1, length(s) - 3) } return s r }
-        function least(k, i, v) { if (v != "-" && (!((k, i) in low) || v + 0 < low[k, i])) low[k, i] = v + 0 }
+        function keep(k, i, v) { low[k, i] = v + 0 }
         NF == 12 {
             k = $2; if (!(k in rate)) { name[++count] = k; rate[k] = 0 }
             n = unit == "KB" ? $4 / 1024 : $4; if (n == 0) next
-            if (n / $5 > rate[k]) { rate[k] = n / $5; load[k] = $1 }
-            least(k, 1, $6 / n * 1e6); least(k, 2, $7 / n); least(k, 3, $8 / n); least(k, 4, $9 / 1048576); least(k, 5, $10); least(k, 6, $11)
-            if ($12 != "-") least(k, 7, $12 / ($4 + $12) * 100)
+            if (n / $5 <= rate[k]) next
+            rate[k] = n / $5; load[k] = $1
+            keep(k, 1, $6 / n * 1e6); keep(k, 2, $7 / n); keep(k, 3, $8 / n); keep(k, 4, $9 / 1048576); keep(k, 5, $10); keep(k, 6, $11)
+            if ($12 != "-") keep(k, 7, $12 / ($4 + $12) * 100)
         }
         END {
             trips = unit == "trips" || unit == "sessions"; loses = unit == "datagrams"
@@ -108,7 +110,9 @@ table() {
         }' "$2"
 }
 
-[[ -x $ours ]] || echo "(ours isn't there yet: $ours, or OURS=PROGRAM)" >&2
+for program in "$ours" "$rust"/{wt-server,wt-quinn,wt-wtransport} "$bin"/{wt-server-go,wt-go,udp-ceiling} Node/node_modules; do
+    [[ -x $program ]] || { echo "$program isn't there: ./build (or OURS=PROGRAM)" >&2; exit 2; }
+done
 ../Tools/machine --line
 echo "web-transport-quinn 0.15.1 (rind) and wtransport 0.7.2 (ring) on quinn, tokio's faster runtime told; webtransport-go 0.14.0, $(go version | awk '{ print $3 }'); @fails-components/webtransport 1.6.14, Node $(node --version)."
 echo "What UDP does here by itself (trips a second; datagrams of 1,452 B a second), to a socket that's connected to its sender and to one that isn't:"
@@ -117,6 +121,7 @@ echo "What UDP does here by itself (trips a second; datagrams of 1,452 B a secon
 # (Many more records than sockets, and the kernel is slow at everything here: ../Writeups/Socket-Strategies-Plan-2026-12-28.md. Those of closed ones go after some seconds.)
 records() { echo "UDP records in the kernel: $(sysctl -n net.inet.udp.pcbcount), sockets: $(netstat -an -p udp | grep -c '^udp')."; }
 records
+[[ $(sysctl -n net.inet.udp.pcbcount) -lt 1000 ]] || echo "Not for the record: these slow every socket that isn't connected, quinn's and Go's among them, more than ours. Only a restart of the Mac clears them." >&2
 
 for entry in "${servers[@]}"; do
     IFS='|' read -r short title program port <<< "$entry"
@@ -135,7 +140,7 @@ for entry in "${servers[@]}"; do
                 # (Every other round the other way round.)
                 client=${clients[round % 2 ? ${#clients[@]} - 1 - place : place]}
                 name=${client%%|*} run=${client#*|}
-                if [[ $name == ours* && ! -x $ours ]] || ! [[ $name =~ $who ]]; then continue; fi
+                if ! [[ $name =~ $who ]]; then continue; fi
                 # It asks for reset_stream_at, which quinn hasn't got (PEERS.md).
                 if [[ $name == webtransport-go* && $short == rust ]]; then continue; fi
                 # Chrome does as it likes, and Node's package has no such setting.
@@ -153,7 +158,8 @@ for entry in "${servers[@]}"; do
                     # Of all that it made, its warm-up's too.
                     printf '%s\t%s\t%s\n' "${line%%$'\t'*}" "$(sed -n 's/^full handshakes: //p' "$work/errors")" "$(sed -n 's/^sockets: //p' "$work/errors")" >> "$lines.did"
                 else
-                    echo "$name, $job against $short: $(head -1 "$work/errors")" >&2
+                    echo "$name, $job against $short: $(head -1 "$work/errors")$(grep -m 1 "another suite" "$work/server-errors")" >&2
+                    failed=1
                 fi
                 stop
             done
@@ -167,3 +173,5 @@ done
 
 echo
 records
+# (A client that failed has no row.)
+[[ -z $failed ]]

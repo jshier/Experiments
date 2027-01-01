@@ -89,10 +89,13 @@ let package = Package(
             swiftSettings: commonSettings,
             plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
+        // Base64's fastest rival. Without it nothing builds: its shim.h says what to install.
+        .systemLibrary(name: "CSIMDUTF", path: "CSIMDUTF", pkgConfig: "simdutf", providers: [.brew(["simdutf"])]),
         // Named as when Base64 was its own package, so its thresholds and baselines still match.
         .executableTarget(
             name: "Base64Benchmarks",
             dependencies: [
+                "CSIMDUTF",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesBase64", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),

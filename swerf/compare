@@ -1,5 +1,5 @@
 #!/bin/bash
-# Times swerf against iperf3 over loopback: client and server of the same program, one after the other, in turns.
+# Times swerf against iperf3 over loopback: every client with every server, in turns, whose order changes each round.
 # shellcheck source-path=SCRIPTDIR source=../Tools/lib/common.sh
 source "$(dirname "$0")/../Tools/lib/common.sh" || exit 2
 
@@ -7,12 +7,14 @@ usage() {
     cat <<USAGE
 Usage: ./compare [--rounds N] [--seconds N] [--programs CLIENT:SERVER,...] [--list] [CASE...]
 
-Prints, for each case and program, the medians of its rounds: Gbit/s received, milliseconds of processor time for each GB (10^9 bytes)
-at the client and at the server, datagrams lost, and the best round's Gbit/s.
+Prints, for each case and pair of programs, the medians of its rounds: Gbit/s received, milliseconds of processor time for each GB (10^9 bytes)
+at the client and at the server, datagrams lost, and the best round's Gbit/s. Processor time is the system's count for the whole process
+(time), not what the programs say of themselves. swerf:swerf against iperf3:iperf3 is both ends; which end a difference comes from, the
+mixed pairs say.
 
   --rounds N    rounds (default 5)
   --seconds N   seconds of each test (default 1)
-  --programs L  a list of client:server pairs, by comma (default: iperf3 and .build's swerf, each with itself)
+  --programs L  a list of client:server pairs, by comma (default: iperf3 and .build's swerf, each with itself and the other)
   --list        the cases
 
 Environment: IPERF3, SWERF: the programs. A quiet machine matters: see Tools/machine.
@@ -40,7 +42,7 @@ udp-1400-1g|-u -b 1G -l 1400"
 while [ $# -gt 0 ]; do
     case $1 in
         --rounds) need_value "$@"; need_number "$1" "$2"; rounds=$2; shift 2 ;;
-        --seconds) need_value "$@"; seconds=$2; shift 2 ;;
+        --seconds) need_value "$@"; need_number "$1" "$2"; seconds=$2; shift 2 ;;
         --programs) need_value "$@"; programs=$2; shift 2 ;;
         --list) echo "$cases" | tr '|' '\t'; exit ;;
         -h | --help) usage; exit ;;
@@ -48,26 +50,43 @@ while [ $# -gt 0 ]; do
         *) names+=("$1"); shift ;;
     esac
 done
-[ -n "$programs" ] || programs="$iperf3:$iperf3,$swerf:$swerf"
+[ -n "$programs" ] || programs="$iperf3:$iperf3,$swerf:$swerf,$swerf:$iperf3,$iperf3:$swerf"
+IFS=, read -r -a pairs <<< "$programs"
+for pair in "${pairs[@]}"; do
+    for program in "${pair%%:*}" "${pair#*:}"; do [ -x "$program" ] || { echo "compare: no program '$program' (brew install iperf3; mise run build)" >&2; exit 2; }; done
+done
 command -v jq > /dev/null || { echo "compare: jq is missing" >&2; exit 2; }
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/swerf-compare.XXXXXX")
 server=""
-trap '[ -z "$server" ] || kill "$server" 2> /dev/null; rm -r "$work"' EXIT
+trap '[ -z "$server" ] || pkill -P "$server" 2> /dev/null; rm -r "$work"' EXIT
+
+# Seconds of processor time, user and system.
+spent() { awk '$1 == "user" || $1 == "sys" { t += $2 } END { print t }' "$work/$1-time"; }
+
+# A port that nobody listens on, at any address: a server listens at all of them, and another program's at 127.0.0.1 would get its client
+# ("received an unknown control message"). Those from 49152 on are the system's to give.
+free_port() {
+    local port taken
+    taken=$(netstat -anp tcp | awk '$NF == "LISTEN" { n = split($4, part, "."); print part[n] }')
+    while port=$((20000 + RANDOM % 29000)); grep -qx "$port" <<< "$taken"; do :; done
+    echo "$port"
+}
 
 # One test. Its server runs for it alone, and says when it listens.
 run() { # client, server, arguments
-    local client=$1 program=$2 port=$((20000 + RANDOM % 30000))
+    local client=$1 program=$2 port
     shift 2
-    "$program" -s -1 -p "$port" --forceflush > "$work/server" 2>&1 &
+    port=$(free_port)
+    /usr/bin/time -p -o "$work/server-time" "$program" -s -1 -p "$port" --forceflush > "$work/server" 2>&1 &
     server=$!
     until grep -q "Server listening" "$work/server" 2> /dev/null; do
-        kill -0 "$server" 2> /dev/null || { cat "$work/server" >&2; exit 1; }
+        kill -0 "$server" 2> /dev/null || { cat "$work/server" >&2; server=""; return 1; }
         perl -e 'select undef, undef, undef, 0.01'
     done
-    "$client" -c 127.0.0.1 -p "$port" -t "$seconds" -i 0 -J "$@" > "$work/client" || {
+    /usr/bin/time -p -o "$work/client-time" "$client" -c 127.0.0.1 -p "$port" -t "$seconds" -i 0 -J "$@" > "$work/client" || {
         echo "compare: ${client##*/}:${program##*/} $*: $(jq -r .error "$work/client")" >&2
-        kill "$server" 2> /dev/null || true
+        pkill -P "$server" 2> /dev/null || true
         wait "$server" 2> /dev/null || true
         server=""
         return 1
@@ -75,13 +94,14 @@ run() { # client, server, arguments
     wait "$server" || true
     server=""
     # Everything that was received, either way.
-    jq -r '.end as $e | [$e.sum_received, ($e.sum_received_bidir_reverse // {bytes: 0, seconds: 1})] as $r
+    # (`time` tells hundredths of a second: with a test of a second that's 1%.)
+    jq -r --argjson client "$(spent client)" --argjson server "$(spent server)" '.end as $e | [$e.sum_received, ($e.sum_received_bidir_reverse // {bytes: 0, seconds: 1})] as $r
         | ([$r[].bytes] | add) as $bytes | $r[0].seconds as $s
-        | [$bytes * 8 / $s / 1e9, $e.cpu_utilization_percent.host_total * $s * 1e10 / $bytes, $e.cpu_utilization_percent.remote_total * $s * 1e10 / $bytes,
+        | [$bytes * 8 / $s / 1e9, $client * 1e12 / $bytes, $server * 1e12 / $bytes,
            ($e.sum_received.lost_percent // 0)] | @tsv' "$work/client"
 }
 
-IFS=, read -r -a pairs <<< "$programs"
+failed=""
 printf 'case\tclient:server\tGbit/s\tclient ms/GB\tserver ms/GB\tboth ms/GB\tlost %%\tbest Gbit/s\n'
 while IFS='|' read -r name arguments <&3; do
     if [ ${#names[@]} -gt 0 ]; then
@@ -90,15 +110,19 @@ while IFS='|' read -r name arguments <&3; do
         [ -n "$wanted" ] || continue
     fi
     for ((round = 0; round < rounds; round++)); do
-        for index in "${!pairs[@]}"; do
+        for ((turn = 0; turn < ${#pairs[@]}; turn++)); do
+            index=$(((turn + round) % ${#pairs[@]}))
             # shellcheck disable=SC2086 # (The case's arguments are words.)
-            run "${pairs[index]%%:*}" "${pairs[index]#*:}" $arguments >> "$work/$name.$index" || true
+            run "${pairs[index]%%:*}" "${pairs[index]#*:}" $arguments >> "$work/$name.$index" || failed=1
         done
     done
     for index in "${!pairs[@]}"; do
+        [ -s "$work/$name.$index" ] || continue
         label="$(basename "${pairs[index]%%:*}"):$(basename "${pairs[index]#*:}")"
         perl -lane 'push @{$c[$_]}, $F[$_] for 0..3; $c[4][$.-1] = $F[1] + $F[2];
             END { sub median { my @s = sort { $a <=> $b } @{$_[0]}; $s[$#s / 2] }
             printf "%s\t%s\t%.2f\t%.1f\t%.1f\t%.1f\t%.2f\t%.2f\n", "'"$name"'", "'"$label"'", median($c[0]), median($c[1]), median($c[2]), median($c[4]), median($c[3]), (sort { $b <=> $a } @{$c[0]})[0] }' "$work/$name.$index"
     done
 done 3<<< "$cases"
+# (A pair that failed has fewer rounds, or no row.)
+[ -z "$failed" ]

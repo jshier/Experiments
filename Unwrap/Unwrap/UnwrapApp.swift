@@ -34,6 +34,7 @@ struct UnwrapApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
             }
+            InspectorCommands(main: appDelegate.mainInspector)
         }
     }
 }

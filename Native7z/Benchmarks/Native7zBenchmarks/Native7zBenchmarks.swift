@@ -79,7 +79,7 @@ let benchmarks: @Sendable () -> Void = {
                     maxIterations: cores.iterations(10),
                     // Counts follow the workers and writers that start: one run's samples span 2–4 with an M3 Ultra's 24
                     // writers (2026-12-21; 40 on 2026-12-11).
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: solid == "on" ? 11 : 22)])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: solid == "on" ? 7 : 12)])],
                     setup: { Fixtures.removeOutput() },
                     teardown: { Fixtures.removeOutput() }
                 )
@@ -113,7 +113,7 @@ let benchmarks: @Sendable () -> Void = {
                     warmupIterations: 1,
                     maxDuration: .seconds(3),
                     maxIterations: cores.iterations(10),
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: 22)])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: row.contains("off") ? 12 : 7)])],
                     setup: { Fixtures.removeOutput() },
                     teardown: { Fixtures.removeOutput() }
                 )
@@ -142,7 +142,7 @@ let benchmarks: @Sendable () -> Void = {
                 maxDuration: .seconds(cores == .one ? 1 : 3),
                 maxIterations: cores.iterations(3),
                 // One run's samples span 5 on an M3 Ultra (2026-12-21; the p90 read 2,890–2,955 across runs on 2026-12-11).
-                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(16, perCore: 11)])],
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(16, perCore: 8)])],
                 setup: { Fixtures.removeOutput() },
                 teardown: { Fixtures.removeOutput() }
             )

@@ -2,6 +2,7 @@ import Bytes
 import BytesJSON
 import BytesJSONMacros
 import Comparing
+import CReferences
 import Foundation
 import RustReferences
 
@@ -74,21 +75,39 @@ enum Feed {
 
     static func shape(_ name: String) -> Int32 { name == "untagged" ? 2 : name.contains("content") ? 1 : 0 }
 
+    private static func digest(_ feed: Any) -> json_digest {
+        var digest = json_digest()
+        digest.add(everythingIn: feed)
+        return digest
+    }
+
     static var contestants: [Contestant] {
         [
-            Contestant(job: "enums", name: "BytesJSON") { text in
+            Contestant(job: "enums", name: "BytesJSON", run: { text in
                 switch shape(text.name) {
                 case 0: UInt64((try? [FeedEvent](json: text.span))?.count ?? 0)
                 case 1: UInt64((try? [FeedMessage](json: text.span))?.count ?? 0)
                 default: UInt64((try? [FeedItem](json: text.span))?.count ?? 0)
                 }
-            },
+            }, digest: { text in
+                let feed: Any? = switch shape(text.name) {
+                case 0: try? [FeedEvent](json: text.span)
+                case 1: try? [FeedMessage](json: text.span)
+                default: try? [FeedItem](json: text.span)
+                }
+                return feed.map(digest)
+            }),
             // (`Codable` has one shape by itself.)
-            Contestant(job: "enums", name: "JSONDecoder") { text in
+            Contestant(job: "enums", name: "JSONDecoder", run: { text in
                 shape(text.name) == 2 ? autoreleasepool { UInt64((try? JSONDecoder().decode([FeedItem].self, from: text.data))?.count ?? 0) } : 0
-            },
-            Contestant(job: "enums", name: "sonic-rs") { sonic_reference_enums($0.pointer, $0.count, shape($0.name)) },
-            Contestant(job: "enums", name: "serde_json") { serde_reference_enums($0.pointer, $0.count, shape($0.name)) },
+            }, digest: { text in (try? JSONDecoder().decode([FeedItem].self, from: text.data)).map(digest) })
+                .refusing(["tag", "tag-last", "tag-content", "content-tag"], because: "Codable has no such shape by itself"),
+            Contestant(job: "enums", name: "sonic-rs", run: { sonic_reference_enums($0.pointer, $0.count, shape($0.name)) }, digest: { text in
+                json_digest { sonic_reference_enums_digest(text.pointer, text.count, shape(text.name), $0) }
+            }),
+            Contestant(job: "enums", name: "serde_json", run: { serde_reference_enums($0.pointer, $0.count, shape($0.name)) }, digest: { text in
+                json_digest { serde_reference_enums_digest(text.pointer, text.count, shape(text.name), $0) }
+            }).rounding(),
         ]
     }
 }

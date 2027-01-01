@@ -22,6 +22,12 @@ import Testing
 
     private static func joined(_ values: [JSONValue], _ separator: String) -> String { values.map { String(decoding: $0.json(), as: UTF8.self) }.joined(separator: separator) }
 
+    /// Every core up to 16, and then the performance cores.
+    @Test(arguments: [(1, 0, 1), (4, 4, 8), (8, 2, 10), (12, 4, 16), (12, 8, 16), (24, 8, 24)]) func workersOfAMachine(performance: Int, efficiency: Int, workers: Int) {
+        let levels = [SystemResources.CoreLevel(.performance, count: performance)] + (efficiency > 0 ? [.init(.efficiency, count: efficiency)] : [])
+        #expect(_ParallelParts<Int>.workers(SystemResources(coreLevels: levels, memory: 8 << 30)) == workers)
+    }
+
     @Test(.ownThreads(timeLimit: .minutes(2))) func `lines and arrays`() async throws { try await Self.compare(count: 2500, seed: 0) }
 
     /// `count` values, as lines and as an array.

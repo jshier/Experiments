@@ -1,0 +1,5 @@
+module CZlibNG [system] {
+    header "shim.h"
+    link "z-ng"
+    export *
+}

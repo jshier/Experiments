@@ -13,6 +13,19 @@ Disk/bench syscalls        # + Disk syscalls
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-30: five lanes and six passes, again (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
+
+Whole programs extracting, by the file system's lanes; the default here is 5:
+
+| | 4 | **5** | 6 | 8 |
+|---|---:|---:|---:|---:|
+| `sdk-ditto.zip` | 159 ms | **154** | 162 | 165 |
+| `sdk.aar` | 167 | **160** | 172 | 173 |
+| `sdk.tar.gz` | 169 | **160** | 172 | 170 |
+| 7z, 296,195 items | 10.88 s | **10.34** | 10.49 | 10.49 |
+
+Tasks of the passes over directories, 4, 6 (the default), 8: 160, 158, 159 ms. Nothing changed.
+
 ## 2026-12-26, evening: extended attributes set by the writers (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 18.00; 7 to 25 from other builds during the runs)
 
 Attributes known when a file is planned (`Planner.file(… extendedAttributes:)`) are set on the descriptor the writer made the file with, not in the

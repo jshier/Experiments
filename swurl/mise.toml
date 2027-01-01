@@ -88,14 +88,5 @@ description = "What a connection of each kind costs in memory, against footprint
 run = ["./footprint", "./footprint --no-build --work"]
 
 [tasks.libraries]
-description = "Measure swurl against libcurl, URLSession, AsyncHTTPClient, and (with cargo) Rust's clients in one process, then those with a connection for each request: `mise run libraries [NAME [ARGS]]`, NAME the baseline to save"
-dir = "{{config_root}}/Benchmarks"
-run = '''
-#!/bin/bash
-set -euo pipefail
-! command -v cargo > /dev/null || Rust/build
-started=$(../servers start)
-trap '[[ -z "$started" ]] || ../servers stop' EXIT
-swift package --disable-sandbox benchmark baseline update "${1:-current}" --no-progress --target LibraryBenchmarks --skip '.*new connections.*' "${@:2}"
-../fresh-connections
-'''
+description = "Measure swurl against libcurl, URLSession, AsyncHTTPClient, and Rust's clients (needs cargo) in one process, every client in turn, new connections too: `mise run libraries [ARGS]`, those of ./turns (--rows, --clients, --rounds)"
+run = "./turns"

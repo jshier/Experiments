@@ -8,6 +8,139 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-31, evening: `.xz` files in blocks of 192 MiB (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 10)
+
+A block over 128 MiB decoded in order, and `xz -9` makes blocks of 192: everything packed by `xz -9 -T0` took one core. The limit for `.xz` blocks and lzip members is 192 MiB now (`ParallelStreamSource.maximumIndexedUnitSize`); the memory allowed says how many decode at once, as before. And when every block has a slot of its own, there are
+no two slots more beside them, which kept two decoders from starting. `unwrap extract`, medians of 3 to 5 in turn:
+
+| | before | now | `xz -dcT0` | 7-Zip |
+|---|--:|--:|--:|--:|
+| 2 GB, `xz -9`, 10 blocks | 8.8 s, 130 MiB | **2.28 s**, 1,829 | 2.50 s, 2,848 | **1.63 s**, 2,228 |
+| 1.7 GB, `xz -9`, 9 blocks | not measured | 1.72 s, 1,813 (1.97 with the slots) | 2.33 s, 2,443 | **1.59 s**, 1,883 |
+| 2 GB, `xz -6`, 80 blocks | 0.62 s, 1,075 (7-Zip then 0.66) | **0.68 s**, 1,074 | 1.55 s, 2,035 (then) | 0.74 s, 950 |
+
+7-Zip stays ahead with `xz -9`: ten blocks of 192 MiB are more than the 2 GiB allowed (64 MiB a core), so 8 decode, then 2. `.zst` in frames and `.lz4` didn't have the problem (0.45 s for `pzstd`'s 0.43; 0.33 for `lz4`'s 0.61).
+
+## 2026-12-31, later: the DEFLATE encoder chooses its chains by the data (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; cycles of one core, thresholds running beside it)
+
+The section below was measured on text and one X-ray. The PNG encoder's thresholds found what it did to images: +16% and +19% instructions at levels 6 and 9, and in cycles up to **53%** slower where an image is flat (`3dcursedlabyrinth-mazegame.png`,
+level 6: 8.0 cycles a byte as committed, 12.3 with four hops, 6.4 now). Putting a position before the others loads what the position before it just stored, a chain through every byte of a long match; following is only cheaper where searches are long.
+
+Now every stream starts with single hops, counts how many positions its searches go on to, and decides after 16 KB and at each block's end: four hops from 1.5 positions a byte on, one again under 1. The output is the same (2,916 outputs, byte for byte). Cycles against the committed encoder, geometric means and extremes:
+
+| | Files | Yesterday's (always four) | Now |
+|---|--:|--:|--:|
+| Text and other files, level 6 | 11 | −6.8% (−14.2 to +3.3) | −7.1% (−15.6 to −0.1) |
+| Text and other files, level 9 | 11 | −15.3% (−22.6 to +7.9) | −15.2% (−22.3 to +1.1) |
+| Flat images (screenshots, icons, a map), level 6 | 4 | +18 to +53% | −20 to −4% |
+| Photos and textures, level 9 | 4 | −21 to −10% | −19 to −9% |
+| `Encode:level_6,4_bytes`, instructions | 1 | +15.8% | **−5.5%** |
+| `Encode:level_9,4_bytes`, instructions | 1 | +19.4% | **−4.2%** |
+
+- **Two losses found on the way**, both in yesterday's version too: `longestMatch` had become a call in the lazy parser (`@inline(__always)` was declined once it had grown; `@inline(always)`), and then every match copied the 259-byte table of length slots (a `Span` now). A gate forbids both (`codegen-gates.tsv`).
+- **Counting beat sampling.** Searches at 64 sampled positions, weighted, couldn't tell the gate's image from XML: a few searches of 600 steps make the mean. The parser's own count costs a few instructions a search, less than what the two fixes above gave back.
+- **Prefetching the next buckets** stays for the greedy levels and for four hops; with single hops it costs 4 instructions a byte for nothing.
+- Memory: the 256 KB of links are allocated when a stream first needs them. `osdb` at level 9 stays with single hops, where four would give 7%.
+
+## 2026-12-31: the DEFLATE encoder against libdeflate 1.27 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5 to 25, other agents building: cycles of one core)
+
+libdeflate 1.27 got up to 62% faster at level 9 by keeping four positions in each entry of its hash chains, which is why our level 9, once level with it, was 1.26 to 1.30 times its cycles. Cycles a byte, whole files, least of many runs; sizes in % of the
+input are the same before and after, and every byte of 2,916 outputs too (nine levels, whole and in pieces, one encoder used again, twelve Silesia files and the web's):
+
+| File | Level | Before | After | libdeflate 1.27 | Size: Bytes, libdeflate |
+|---|--:|--:|--:|--:|---|
+| dickens | 2 | 24.2 | 23.2 | 19.9 | 39.73, 39.77 |
+| | 4 | 29.7 | 28.4 | 25.6 | 38.94, 38.98 |
+| | 6 | 47.8 | **41.2** | 36.9 | 37.85, 37.87 |
+| | 9 | 94.0 | **76.8** | 72.7 | 37.38, 37.38 |
+| samba | 2 | 15.3 | 14.7 | 12.6 | 26.37, 26.36 |
+| | 4 | 17.6 | 16.9 | 14.9 | 25.76, 25.70 |
+| | 6 | 25.4 | 23.9 | 21.6 | 24.68, 24.70 |
+| | 9 | 66.3 | **50.7** | 51.2 | 24.38, 24.39 |
+| x-ray | 2 | 33.7 | 31.9 | 27.7 | 71.49, 71.49 |
+| | 6 | 37.0 | 38.2 | 30.9 | 70.78, 70.78 |
+| | 9 | 40.8 | 44.1 | 35.7 | 70.65, 70.65 |
+
+- **Four hops a link** (`Hops`; the lazy levels, 5 to 9): following a chain is a load that waits for the one before, from tables larger than the first cache; now every fourth step waits, for a load begun four steps earlier. Putting a position before
+  the others takes one more load, so data that hardly has matches pays (x-ray: +3% at 6, +8% at 9), and an encoder at these levels has 192 KB more. The greedy levels search a few entries, and keep single hops.
+- **The next hashes' buckets are prefetched** (`MaskedTable.prefetch`): −3 to −6%. The tables are 256 KB, the first cache 128 KB; 26% of the cycles waited, libdeflate's 3%.
+- **The depth is tested before the next position is loaded**, not in one compare with it: −2% at level 6.
+- **Position and hashes in locals** instead of an `inout` struct (which its tables keep in memory): greedy −3 to −7% with the counters too; the lazy parser runs out of registers with those (+1 to +3%), so they stay in memory there.
+- **Left**: 1.10 to 1.24 times libdeflate's cycles at levels 2 to 6, the same on every file: mispredicted branches cost us more, and the lazy parser spills (three tables' addresses where libdeflate has one).
+
+**Encoders by size, not by level number.** At the same level the sizes are libdeflate's within 0.3% (DEFLATE), libzstd's and Google's to the byte (Zstandard 1 to 4, Brotli 1), so those rows compare the same work: Zstandard a tie, Brotli 1 0.59 to 0.89 of Google's
+cycles. Brotli 5 is 2 to 6% larger than Google's in 0.97 to 1.20 times its cycles, a loss on both counts: Google's models literals by context and splits blocks, ours doesn't.
+
+## 2026-12-31: linked `.lz4` files on three tasks, raw LZ4 and Brotli decoding past their rivals (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5 to 20, other agents building: cycles and instructions are the firm numbers)
+
+**A `.lz4` file of linked blocks** (`lz4`'s default from 1.12; 212 MB, 256 KB blocks, content checksum), whole programs, best of 11, each round's old output removed in the time (about 10 ms):
+
+| | Before | After | lz4 1.12 |
+|---|--:|--:|--:|
+| `unwrap extract` | 0.099 s | 0.064 s | 0.062 s |
+| `unwrap test` (10 ms of it the launch) | 0.084 s | 0.051 s | 0.050 s |
+| CPU, extracting | 0.10 s | 0.08 s | 0.08 s |
+
+- **Why:** one task read, decoded, hashed (XXH32, half as long as decoding), and copied each byte into the pool; lz4 does each on a thread. `HashedLZ4Source` has a task that reads, one that decodes straight into
+  the pool's buffers (each after a copy of the 64 KiB before it: no copy of everything), and one that hashes before it hands a block on. Decoding and hashing overlapped, `test` took 0.062 s for 0.082; reading too, and the
+  faster LZ4 loop below, the rest.
+- `.br` and `.zst` files don't come this way (the `.br` of the same file takes 0.281 s for 0.331, from the decoder below): Brotli has no checksum, and Zstandard's XXH64 is about 8% of its decoding (`Tools/profile`): a task for it would save that at most.
+- **Found on the way:** a legacy frame (`lz4 -l`) after one that states its content size was refused (`.mismatch`): the size was still the frame's before it.
+
+**Raw LZ4**, cycles of one core (thousands; a program that decodes in a loop, best of 9), before and after, and over liblz4 (before, in that program; after, over the faster of it and Compression, `Tools/bench-rivals`,
+medians of 3 rounds):
+
+| File | Before | After | | Instructions | Over the rival: before | after |
+|---|--:|--:|--:|--:|--:|--:|
+| x-ray | 4,556 | 3,434 | −25% | −1.6% | 1.30 | 1.01 (tie) |
+| mozilla | 46,808 | 37,850 | −19% | +7.3% | 1.17 | 0.94 |
+| samba | 18,498 | 15,290 | −17% | +4.6% | 1.16 | 0.95 |
+| xml | 4,699 | 3,645 | −22% | +1.6% | 1.23 | 0.94 |
+| dickens | 12,106 | 11,541 | −5% | +13% | 1.04 | 0.99 |
+| JSON 1.6 KB | 0.83 | 0.74 | −10% | +4.0% | 0.98 | 0.96 (tie) |
+
+- **Why:** mispredictions. On mozilla 36% of our cycles were discarded, 21% of liblz4's, with fewer instructions than it (`Tools/counters`). The shortcut took only sequences short in both lengths; any other went through
+  the checked path, a branch for each check and each copy's end.
+- **What each step gave** (cycles, thousands: x-ray, mozilla, dickens): one fast loop for every length, 4,051, 44,477, 12,767; a short match as 8 + 8 + 2 bytes whatever its length, from offset 8 on, 3,932, 42,099, 12,770; the
+  literals' count added last to the next token's address, 3,997, 39,540, 11,566; long copies 64 bytes a step (32 before), 3,434, 37,850, 11,541.
+- **More instructions, on purpose**: the moves are unconditional. No row of LZ4's has an instruction threshold.
+- `Stream source lz4 linked`, new rows: 32 MiB in 3.66 ms, 7.52 on one task, for 9% fewer cycles; 35 and 37 mallocs at 8 and 32 MiB (thresholds).
+
+**Brotli decoding**, cycles before and after (`Tools/bench-rivals`, medians of 3 rounds, the two builds one after the other), and over Apple's in the same run:
+
+| File | q5: before | after | | over Apple's | q11: before | after | | over Apple's |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| dickens | 62.9 M | 46.5 M | −26% | 1.11 → 0.83 | 54.1 M | 40.9 M | −24% | 1.05 → 0.78 |
+| x-ray | 112.3 M | 91.3 M | −19% | 1.25 → 1.01 | 133.1 M | 124.0 M | −7% | 0.99 → 0.93 |
+| samba | 92.9 M | 77.5 M | −17% | 0.98 → 0.81 | | | | |
+| xml | 12.5 M | 10.4 M | −17% | 0.96 → 0.79 | 12.0 M | 10.1 M | −16% | 0.96 → 0.80 |
+| Main.js | 13.3 M | 9.8 M | −26% | 0.94 → 0.69 | 13.7 M | 10.4 M | −24% | 0.91 → 0.68 |
+| Main.css | 1,039 K | 679 K | −35% | 1.09 → 0.73 | 1,072 K | 765 K | −29% | 1.06 → 0.77 |
+| JSON 119 KB | 284 K | 193 K | −32% | 1.27 → 0.86 | 318 K | 269 K | −16% | 1.12 → 0.94 |
+| JSON 1.6 KB | 11.8 K | 10.7 K | −9% | 1.31 → 1.17 | 15.0 K | 14.3 K | −5% | 1.23 → 1.17 |
+
+(x-ray at q11 from three runs of each build in turns, the least of each: its medians moved 8% in a run. Streaming in 64 KB and 4 KB pieces gains as much, but for the 1.6 KB response's 2 to 5%.)
+
+- **Why:** waiting, not work: on JSON 2% of the cycles were discarded and 51% stalled (with the smaller steps below in, Apple's 38%). Each command waited for its symbol's entry, then for the command table's, to know how many extra bits to pass, and then for the copy's length, to
+  know the distance's tree (two more loads). x-ray's literal runs ended in two loops, each end mispredicted.
+- **Entries that say how far to go** (`BrotliPrefixCodes.Followers`): a command's and a distance's entry has its code's and extra bits' length together, and a command's its distance context. The next symbol waits for one load. Most of
+  the gain: dickens q5 61.6 → 45.9 M, JSON 264 → 191 K.
+- **A context's tree in one load** (`addContextTrees()`), literal runs in one loop with a way out after each, the shift by the entry as it is, and the copy without checks made above: −1 to −10% together. Instructions of it all −3 to −19%.
+- **Left:** the 1.6 KB response is half reading codes and building their tables (`readComplexCodeLengths`, `HuffmanTable.build`). x-ray's codes past 8 bits are a branch each, as Apple's are.
+
+## 2026-12-30: how many tasks one stream is worth on 32 cores (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
+
+Whole programs (`unwrap test`), a build whose settings come from the environment. Every default stays:
+
+| Setting | Tried | Seconds |
+|---|---|---|
+| Tasks for one DEFLATE stream (212 MB, `.gz`) | 4, **5**, 6, 7, 10 | 0.078, **0.071**, 0.070, 0.070, 0.070 |
+| The same in a ZIP | 4, **5**, 6, 7 | 0.082, **0.073**, 0.071, 0.070 |
+| bzip2 decoders | 8, 16, 24, 28, **32** | 0.114, 0.070, 0.058, 0.056, **0.055** |
+| `DecodingShares`' threshold | 1.5 to 6 (**2.5**) | 0.037 with each |
+
+A DEFLATE stream is as fast as the one task that joins its parts: past 5 there's 1 to 4%, for a core each.
+
 ## 2026-12-29: PPMd variant I, ZIP's method 98 (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 10 to 60, other agents building: instructions are the firm numbers)
 
 `PPMdZipDecoder` against 7-Zip 26.00 (`7zz t -mmt1`), whole programs on one core, order 6 and 16 MB, billions of instructions and of cycles, **one run each** (ours three rounds in one process, divided by three;

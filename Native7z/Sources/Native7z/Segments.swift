@@ -55,6 +55,18 @@ final class FolderTable: Sendable {
         /// The first chunk that failed, and why (every chunk from it in its segment fails).
         var failures: [(range: Range<Int>, error: SevenZipError)] = []
         var waiters = WaiterQueue<KeyedWaiter<Void>>(capacity: 8)
+        /// The files whose chunks are taken in any order: few, since only large ones are.
+        var unordered: [Unordered] = []
+    }
+
+    /// A file's chunks, which its writer takes as they're decoded (``takeAny(file:)``).
+    struct Unordered {
+        let file: Int
+        let chunks: Range<Int>
+        /// Those published and not taken yet.
+        var ready: [Int32]
+        /// Those the file has given back. (The first and the last may be other files' too.)
+        var given: [Bool]
     }
 
     /// A chunk as a writer gets it.
@@ -168,8 +180,15 @@ final class FolderTable: Sendable {
             } else {
                 state.buffers[index] = buffer
             }
+            guard !unused else { return state.waiters.removeAll { $0.key == index } }
+            for place in state.unordered.indices where state.unordered[place].chunks.contains(index) {
+                state.unordered[place].ready.append(Int32(index))
+            }
+            let unordered = state.unordered
             // Removing none allocates nothing.
-            return state.waiters.removeAll { $0.key == index }
+            return state.waiters.removeAll { waiter in
+                waiter.key == index || waiter.key < 0 && unordered.contains { Self.anyKey($0.file) == waiter.key && $0.chunks.contains(index) }
+            }
         }
         if unused { pool.release(buffer, segment: Int(chunkSegments[index])) }
         woken.resumeAll()
@@ -179,7 +198,8 @@ final class FolderTable: Sendable {
     func fail(_ range: Range<Int>, _ error: SevenZipError) {
         let woken: WaiterQueue<KeyedWaiter<Void>> = state.withLock { state in
             state.failures.append((range, error))
-            return state.waiters.removeAll { range.contains($0.key) }
+            let files = state.unordered.filter { $0.chunks.overlaps(range) }.map { Self.anyKey($0.file) }
+            return state.waiters.removeAll { range.contains($0.key) || files.contains($0.key) }
         }
         woken.resumeAll()
     }
@@ -244,6 +264,75 @@ final class FolderTable: Sendable {
         return buffer >= 0 ? .buffer(buffer) : nil
     }
 
+    // A large file's writer can take its chunks in any order. Then no decoder waits for those before its own to be written, and few
+    // buffers do for each: in order, a run that doesn't fit in what its decoder may hold stands still until the writer comes to it, and the runs decode one after
+    // another (4 GB in 128 MiB blocks: 13 s, not 1).
+
+    /// Whether `file` has part of a run that doesn't fit in the buffers its decoder may hold: only then does writing in order hold up decoders. Where every run
+    /// fits, chunks out of order only cost the disk (4.8 GB in runs of 16 MiB: a median of 1.14 s, and up to 5 s, where in order takes 0.92).
+    ///
+    /// - Precondition: The file isn't empty.
+    func hasLongRun(file: Int) -> Bool {
+        var segment: Int32 = -1, count = 0
+        for index in chunk(containing: fileStarts[file])...chunk(containing: fileStarts[file + 1] - 1) {
+            count = chunkSegments[index] == segment ? count + 1 : 1
+            segment = chunkSegments[index]
+            if count > pool.maximumReservation { return true }
+        }
+        return false
+    }
+
+    /// What a writer waiting for any chunk of `file` waits for, among the chunks' numbers.
+    private static func anyKey(_ file: Int) -> Int { -1 - file }
+
+    /// Lets `file`'s writer take its chunks as they come (``takeAny(file:)``), each given back once written (``giveBack(_:file:)``). None may be kept for later, its first or
+    /// its last neither: the pool may have no more than what the next run waits for.
+    ///
+    /// - Returns: Its chunks.
+    /// - Precondition: The file isn't empty.
+    func beginAnyOrder(file: Int) -> Range<Int> {
+        let chunks = chunk(containing: fileStarts[file])..<(chunk(containing: fileStarts[file + 1] - 1) + 1)
+        state.withLock { state in
+            let ready = chunks.filter { state.buffers[$0] >= 0 }.map { Int32($0) }
+            state.unordered.append(Unordered(file: file, chunks: chunks, ready: ready, given: [Bool](repeating: false, count: chunks.count)))
+        }
+        return chunks
+    }
+
+    /// Waits for any of the chunks ``beginAnyOrder(file:)`` gave that hasn't been taken: the first of those that are there.
+    ///
+    /// - Returns: Its number, and its buffer; or why one of them won't come (of those known, the first in the file).
+    func takeAny(file: Int) async -> (index: Int, chunk: Chunk) {
+        await BytesAsync.wait(in: state) { state, isRecheck in
+            guard let place = state.unordered.firstIndex(where: { $0.file == file }) else { return (0, .failed(.cancelled)) }
+            let chunks = state.unordered[place].chunks
+            if let failure = state.failures.filter({ $0.range.overlaps(chunks) }).min(by: { $0.range.lowerBound < $1.range.lowerBound }) {
+                return (failure.range.lowerBound, .failed(failure.error))
+            }
+            guard let next = state.unordered[place].ready.indices.min(by: { state.unordered[place].ready[$0] < state.unordered[place].ready[$1] }) else { return nil }
+            let index = Int(state.unordered[place].ready[next])
+            // (What the recheck gives is asked for again: a chunk taken then would be lost.)
+            if !isRecheck { state.unordered[place].ready.remove(at: next) }
+            return (index, .buffer(state.buffers[index]))
+        } park: { state, continuation in
+            state.waiters.append(KeyedWaiter(key: Self.anyKey(file), continuation: continuation))
+        }
+    }
+
+    /// `file` has written its part of chunk `index`, which ``takeAny(file:)`` gave.
+    func giveBack(_ index: Int, file: Int) {
+        let buffer: Int32 = state.withLock { state in
+            guard let place = state.unordered.firstIndex(where: { $0.file == file }) else { return -1 }
+            state.unordered[place].given[index - state.unordered[place].chunks.lowerBound] = true
+            state.users[index] -= 1
+            guard state.users[index] == 0 else { return -1 }
+            let buffer = state.buffers[index]
+            state.buffers[index] = -2
+            return buffer
+        }
+        if buffer >= 0 { pool.release(buffer, segment: Int(chunkSegments[index])) }
+    }
+
     /// Substream `file` has written its part of chunk `index` (and of every chunk before it).
     func release(file: Int, through index: Int) {
         release(file: file, before: index + 1)
@@ -254,6 +343,9 @@ final class FolderTable: Sendable {
         let end = fileStarts[file + 1]
         let last = fileStarts[file] < end ? chunk(containing: end - 1) + 1 : 0
         release(file: file, before: last)
+        state.withLock { state in
+            if let place = state.unordered.firstIndex(where: { $0.file == file }) { state.unordered.remove(at: place) }
+        }
     }
 
     /// Gives back substream `file`'s use of its chunks before `end`, one at a time (each may free a buffer, given back
@@ -264,6 +356,8 @@ final class FolderTable: Sendable {
                 let index = Int(state.nextRelease[file])
                 guard index < end else { return (true, -1, 0) }
                 state.nextRelease[file] = Int32(index + 1)
+                // (Given back already, in whatever order.)
+                if let taken = state.unordered.first(where: { $0.file == file }), taken.given[index - taken.chunks.lowerBound] { return (false, -1, 0) }
                 state.users[index] -= 1
                 guard state.users[index] == 0, state.buffers[index] >= 0 else { return (false, -1, 0) }
                 let buffer = state.buffers[index]

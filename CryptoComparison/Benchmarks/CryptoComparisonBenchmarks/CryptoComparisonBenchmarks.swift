@@ -29,7 +29,8 @@ let benchmarks: @Sendable () -> Void = {
 /// making a fixture.
 func registerAll() {
     for algorithm in HashAlgorithm.allCases {
-        let implementations: [Implementation] = algorithm == .sha224 ? [.bytes, .commonCrypto, .boringSSL] : [.bytes, .cryptoKit, .commonCrypto, .boringSSL, .swiftCrypto]
+        let implementations: [Implementation] = algorithm == .sha224
+            ? [.bytes, .commonCrypto, .boringSSL, .awsLC] : [.bytes, .cryptoKit, .commonCrypto, .boringSSL, .awsLC, .swiftCrypto]
         for (size, label) in [(64, "64 B"), (1 << 20, "1 MB")] {
             let fixture = Lazy { HashContest(algorithm, size: size) }
             register("\(algorithm.rawValue) \(label)", fixture, implementations, isSmall: size < 4096) { $0.run($1) }
@@ -50,8 +51,12 @@ func registerAll() {
     }
     for bits in [128, 256] {
         for (size, label) in [(1024, "1 KB"), (1 << 20, "1 MB")] {
-            register("AES-\(bits)-CTR \(label)", Lazy { AESCTRContest(keyBits: bits, size: size) },
-                     [.bytes, .commonCrypto, .boringSSL, .swiftCrypto], isSmall: size < 4096) { $0.run($1) }
+            let fixture = Lazy { AESCTRContest(keyBits: bits, size: size) }
+            // The key's schedule made in every call, by everybody; and kept by those that can (CommonCrypto's cryptor runs on from call to call).
+            register("AES-\(bits)-CTR \(label), new key", fixture, [.bytes, .commonCrypto, .boringSSL, .awsLC, .swiftCrypto], isSmall: size < 4096) {
+                $0.run($1)
+            }
+            register("AES-\(bits)-CTR \(label)", fixture, AESCTRContest.keyKeepers, isSmall: size < 4096) { $0.runKeyKept($1) }
         }
     }
     for bits in [128, 256] {
@@ -67,8 +72,8 @@ func registerAll() {
     for algorithm in AEADAlgorithm.allCases {
         for (size, label) in aeadSizes {
             let fixture = Lazy { AEADContest(algorithm, size: size) }
-            register("\(algorithm.rawValue) seal \(label)", fixture, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: size < 65536) { $0.seal($1) }
-            register("\(algorithm.rawValue) open \(label)", fixture, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: size < 65536, checks: true) {
+            register("\(algorithm.rawValue) seal \(label)", fixture, AEADContest.implementations, isSmall: size < 65536) { $0.seal($1) }
+            register("\(algorithm.rawValue) open \(label)", fixture, AEADContest.implementations, isSmall: size < 65536, checks: true) {
                 $0.open($1)
             }
         }
@@ -94,33 +99,30 @@ func registerAll() {
     for (cost, parallelism, lanes) in [(1 << 14, 1, 1), (1 << 14, 4, 1), (1 << 14, 4, 4)] {
         let label = "scrypt N=2^14 r=8 p=\(parallelism)" + (lanes > 1 ? " \(lanes) lanes" : "")
         let implementations: [Implementation] = lanes > 1 ? [.bytes] : [.bytes, .boringSSL, .swiftCrypto]
-        register(label, Lazy { ScryptContest(cost: cost, parallelism: parallelism, lanes: lanes) }, implementations, isSmall: false, threaded: lanes > 1) {
-            $0.run($1)
-        }
+        let fixture = Lazy { ScryptContest(cost: cost, parallelism: parallelism, lanes: lanes) }
+        // The memory (16 MB) made in every call, by everybody; and kept, which only ours can.
+        register(label, fixture, implementations, isSmall: false, threaded: lanes > 1) { $0.run($1) }
+        register("\(label), memory kept", fixture, [.bytes], isSmall: false, threaded: lanes > 1) { contest, _ in contest.runMemoryKept() }
     }
     for curve in CurveName.allCases {
         let fixture = Lazy { CurveContest(curve) }
         for operation in CurveOperation.allCases {
-            // Security can't derive a public key: its only private form with the scalar carries the point too, and
-            // it copies that (6 µs for either curve). Its row would compare nothing.
-            let implementations: [Implementation] = operation == .publicKey
-                ? [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] : [.bytes, .cryptoKit, .security, .boringSSL, .swiftCrypto]
-            register("\(curve.rawValue) \(operation.rawValue)", fixture, implementations, isSmall: true) {
+            register("\(curve.rawValue) \(operation.rawValue)", fixture, CurveContest.implementations(operation), isSmall: true) {
                 $0.run($1, operation)
             }
         }
     }
     let x25519 = Lazy { X25519Contest() }
     for operation in X25519Operation.allCases {
-        register("X25519 \(operation.rawValue)", x25519, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.run($1, operation) }
+        register("X25519 \(operation.rawValue)", x25519, X25519Contest.implementations, isSmall: true) { $0.run($1, operation) }
     }
     let ed25519 = Lazy { Ed25519Contest() }
-    register("Ed25519 sign 64 B", ed25519, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.run($1, .sign) }
-    register("Ed25519 verify 64 B", ed25519, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true, checks: true) { $0.run($1, .verify) }
+    register("Ed25519 sign 64 B", ed25519, Ed25519Contest.implementations, isSmall: true) { $0.run($1, .sign) }
+    register("Ed25519 verify 64 B", ed25519, Ed25519Contest.implementations, isSmall: true, checks: true) { $0.run($1, .verify) }
     for bits in [2048, 3072, 4096] {
         let fixture = Lazy { RSASignContest(bits: bits) }
         for operation in RSASignOperation.allCases {
-            register("RSA-\(bits) \(operation.rawValue)", fixture, [.bytes, .security, .boringSSL, .swiftCrypto], isSmall: false) { $0.run($1, operation) }
+            register("RSA-\(bits) \(operation.rawValue)", fixture, RSASignContest.implementations, isSmall: false) { $0.run($1, operation) }
         }
     }
     let p521 = Lazy { P521Contest() }
@@ -130,7 +132,7 @@ func registerAll() {
     for bits in [2048, 3072, 4096] {
         let fixture = Lazy { RSAContest(bits: bits) }
         for operation in RSAOperation.allCases {
-            register("RSA-\(bits) \(operation.rawValue)", fixture, [.bytes, .security, .boringSSL, .swiftCrypto], isSmall: true, checks: true) {
+            register("RSA-\(bits) \(operation.rawValue)", fixture, RSAContest.implementations, isSmall: true, checks: true) {
                 $0.run($1, operation)
             }
         }
@@ -140,7 +142,7 @@ func registerAll() {
     register("HPKE P-256 AES-256-GCM open 32 B", hpke, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.open($1) }
     let mlkem = Lazy { MLKEMContest() }
     for operation in MLKEMOperation.allCases {
-        register("ML-KEM-768 \(operation.rawValue)", mlkem, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.run($1, operation) }
+        register("ML-KEM-768 \(operation.rawValue)", mlkem, MLKEMContest.implementations, isSmall: true) { $0.run($1, operation) }
     }
     for (name, label) in [("Apple Root CA - G3", "G3 (P-384)"), ("ACCVRAIZ1", "ACCVRAIZ1 (RSA-4096)")] {
         let fixture = Lazy { try! X509Contest(name) }

@@ -4,6 +4,8 @@
 // On SIGUSR1 the connections there are fall silent, and nothing the clients send on them is acknowledged any more.
 // With a loss below 0 every datagram is lost, and nothing of TCP: a network that blocks UDP.
 //
+// With DELAY_RELAY_MAXIMUM_DATAGRAM in the environment, larger datagrams are lost, as on a path whose links take no more: both ends find out what it carries.
+//
 // Carries TCP and UDP between 127.0.0.1's ports, each way DELAY-MS later. Prints "ready" once it listens, and runs until its input ends.
 //
 // UDP loses datagrams at random, others with each SEED, a number: one alone says little, as what is lost early may decide a whole run. TCP's segments can't be lost here, as each end
@@ -60,6 +62,7 @@ static int queue;
 static uint64_t delay, freeAt[2], state;
 static double loss, perByte;
 static int blocksDatagrams;
+static ssize_t largestDatagram = 65536;
 static size_t mostInFlight = 16 << 20;
 // Whether what there is has gone silent (SIGUSR1): nothing of it is passed on any more, nor refused, while what's new gets through, as after a change of networks.
 static volatile sig_atomic_t silences;
@@ -155,7 +158,7 @@ static void receive(Socket *s) {
             socklen_t size = sizeof from;
             ssize_t count = recvfrom(s->descriptor, buffer, sizeof buffer, 0, (struct sockaddr *)&from, &size);
             if (count < 0) return;
-            if (blocksDatagrams) continue;
+            if (blocksDatagrams || count > largestDatagram) continue;
             Socket *client = NULL;
             for (int i = clientCount; i-- > 0 && !client;) if (clients[i]->client.sin_port == from.sin_port && clients[i]->other == s) client = clients[i];
             if (!client) {
@@ -176,7 +179,7 @@ static void receive(Socket *s) {
         for (;;) {
             ssize_t count = recv(s->descriptor, buffer, sizeof buffer, 0);
             if (count < 0) return;
-            if (isLost(1)) continue;
+            if (count > largestDatagram || isLost(1)) continue;
             add(s, buffer, count, dueTime(1, count, now()), 0);
         }
     }
@@ -256,6 +259,7 @@ int main(int count, char **arguments) {
     delay = (uint64_t)(atof(arguments[1]) * 1e6);
     loss = atof(arguments[2]) / 100;
     if (loss < 0) { blocksDatagrams = 1; loss = 0; }
+    if (getenv("DELAY_RELAY_MAXIMUM_DATAGRAM")) largestDatagram = atoi(getenv("DELAY_RELAY_MAXIMUM_DATAGRAM"));
     perByte = atof(arguments[3]) > 0 ? 8e3 / atof(arguments[3]) : 0;
     // (Neighbouring numbers are spread out, and none of them is 0, which would stay so.)
     state = (strtoull(arguments[4], NULL, 10) + 1) * 0x9E3779B97F4A7C15ull;

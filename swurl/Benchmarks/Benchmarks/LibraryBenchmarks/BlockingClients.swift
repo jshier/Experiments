@@ -1,4 +1,5 @@
 import CCurl
+import Darwin
 import SwurlCore
 import SwurlRequester
 
@@ -19,11 +20,12 @@ protocol Batch: AnyObject, SendableMetatype {
     func isAsked(_ exchange: Exchange) -> Bool
 }
 
-final class Swurl: BlockingClient {
-    private var requester: Requester
-    private let exchange: Exchange
+/// swurl's. In rows with new connections over TLS each is made by a client that knows nothing: with the server's certificates checked, as the others do each time.
+class Swurl: BlockingClient {
+    fileprivate var requester: Requester
+    fileprivate let exchange: Exchange
 
-    init(_ exchange: Exchange) {
+    required init(_ exchange: Exchange) {
         self.exchange = exchange
         requester = Self.make(exchange)
     }
@@ -39,18 +41,27 @@ final class Swurl: BlockingClient {
         }
         options.request.acceptsCompression = exchange.decodes
         options.tls.rootFiles = [Array(Exchange.roots.utf8)]
+        if exchange.isNew { options.tls.keepsSessions = false }
         options.tls.offersHTTP2 = exchange.transport == .http2
         options.http3 = exchange.transport == .http3 ? .only : .never
     }
 
     func run() -> Int {
-        // (The last one's end closes its connection.)
-        if exchange.isFresh { requester = Self.make(exchange) }
+        // (The last one's end closes its connection. The new one reads the file of roots, too, which most of the others do once.)
+        if exchange.isNew, exchange.transport != .http1 { requester = Self.make(exchange) }
         return requester.run()
     }
 
     func isAsked(_ exchange: Exchange) -> Bool {
         requester.status == 200 && requester.version == (exchange.transport == .http2 ? .http2 : exchange.transport == .http3 ? .http3 : .http1_1)
+    }
+}
+
+/// swurl's as it comes: one client, which doesn't check a chain of certificates again that it found good within the last five minutes.
+final class SwurlKnowing: Swurl {
+    override func run() -> Int {
+        if exchange.isFresh { requester.closeConnections() }
+        return requester.run()
     }
 }
 
@@ -97,7 +108,7 @@ class Curl: BlockingClient {
         var options = ccurl_options()
         options.version = switch exchange.transport { case .http1, .tls: 2; case .http2: 4; case .http3: 31 }
         options.accepts = exchange.decodes ? 1 : 0
-        options.fresh = exchange.isFresh ? 1 : 0
+        options.fresh = exchange.isNew ? 1 : 0
         // The body stays where it is for as long as `body` does: libcurl keeps the pointer.
         options.body = body.map { $0.withUnsafeBytes { $0.baseAddress! } }
         options.body_size = body?.count ?? 0
@@ -123,4 +134,5 @@ class Curl: BlockingClient {
 
 final class BrewCurl: Curl {
     override class var library: String? { "/opt/homebrew/opt/curl/lib/libcurl.4.dylib" }
+    static var isThere: Bool { access(library!, R_OK) == 0 }
 }

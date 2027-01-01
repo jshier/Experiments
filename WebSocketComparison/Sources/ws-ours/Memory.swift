@@ -54,7 +54,16 @@ private func send(_ connection: inout WebSocketConnection, _ payload: RawSpan, _
     connection.didSend(connection.outputByteCount)
 }
 
-private func measure(_ name: String, _ messages: Int, setup: () -> Void = {}, _ work: () -> Void) {
+/// A server's frames whose payloads stay where they are, as a socket's `writev` takes them: as those who queue a reference, or write header and payload in one call.
+@inline(never)
+private func sendInPlace(_ connection: inout WebSocketConnection, _ payload: RawSpan, _ kind: WebSocketMessageKind, _ count: Int) {
+    for _ in 0..<count {
+        while try! !connection.sendInPlace(byteCount: payload.byteCount, as: kind) { _ = connection.didSend(connection.outputByteCount) }
+    }
+    _ = connection.didSend(connection.outputByteCount)
+}
+
+private func measure(_ name: String, _ messages: Int, library: String = "HTTPBytes", setup: () -> Void = {}, _ work: () -> Void) {
     var ns = Double.infinity, count = Double.infinity
     for _ in 0..<4 {
         setup()
@@ -64,7 +73,7 @@ private func measure(_ name: String, _ messages: Int, setup: () -> Void = {}, _ 
         count = min(count, Double(instructions() - i) / Double(messages))
     }
     let tenths = Int((ns * 10).rounded())
-    print("HTTPBytes\t\(name)\t\(tenths / 10).\(tenths % 10)\t\(Int(count.rounded()))")
+    print("\(library)\t\(name)\t\(tenths / 10).\(tenths % 10)\t\(Int(count.rounded()))")
 }
 
 func inMemory() {
@@ -93,6 +102,10 @@ func inMemory() {
             for role in [WebSocketRole.client, .server] {
                 var connection = WebSocketConnection(role: role)
                 measure("send\t\(role)\t\(kind)\t\(size)", messages) { for _ in 0..<`repeat` { send(&connection, payload.span.bytes, isText ? .text : .binary, batch) } }
+                guard role == .server, size >= 16384 else { continue }
+                measure("send\t\(role)\t\(kind)\t\(size)", messages, library: "HTTPBytes, in place") {
+                    for _ in 0..<`repeat` { sendInPlace(&connection, payload.span.bytes, isText ? .text : .binary, batch) }
+                }
             }
         }
     }

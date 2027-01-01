@@ -220,9 +220,19 @@ struct SignedCombShape: Sendable {
     func entry(of digits: InlineArray<9, UInt64>, block: Int, pass: Int) -> (digit: UInt64, turned: UInt64) {
         let teeth = teeth(ofBlock: block)
         var bits: UInt64 = 0
-        for tooth in 0..<teeth {
-            let position = position(block: block, tooth: tooth, pass: pass)
-            bits |= (digits[position &>> 6] &>> UInt64(position & 63) & 1) &<< UInt64(tooth)
+        if spacing == 4, self.teeth <= 6 {
+            // The block's digits as one word, of which every fourth bit is the pass': moved together in pairs, then the pairs. (Which bits is public.)
+            let first = position(block: block, tooth: 0, pass: pass), word = first &>> 6, shift = UInt64(first & 63)
+            bits = digits[word] &>> shift
+            if shift > 40, word < 8 { bits |= digits[word &+ 1] &<< (64 &- shift) }
+            bits &= 0x11_1111
+            bits = (bits | bits &>> 3) & 0x3_0303
+            bits = (bits | bits &>> 6 | bits &>> 12) & (1 &<< UInt64(teeth) &- 1)
+        } else {
+            for tooth in 0..<teeth {
+                let position = position(block: block, tooth: tooth, pass: pass)
+                bits |= (digits[position &>> 6] &>> UInt64(position & 63) & 1) &<< UInt64(tooth)
+            }
         }
         let turned = (bits &>> UInt64(teeth &- 1)) &- 1
         return (((bits ^ turned) & (1 &<< UInt64(teeth &- 1) &- 1)) &+ 1, turned)
@@ -414,7 +424,7 @@ struct AffinePoint<C: PrimeCurve>: Sendable, BitwiseCopyable {
 
 /// A point (X : Y : Z) with x = X/Z² and y = Y/Z³; Z = 0 is the identity. `+` and `adding(_:)` branch on their
 /// special cases (the identity, equal points), so they are for public values only (verification);
-/// ``multiply(_:by:)`` uses `doubled` and `addingAffine(_:)`, which don't branch, with selections around them.
+/// ``multiply(_:by:)`` uses `doubled(times:)` and `addingAffine(_:)`, which don't branch on them, with selections around them.
 struct JacobianPoint<C: PrimeCurve>: Sendable {
     var x: C.Field
     var y: C.Field
@@ -468,6 +478,33 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
         }
     }
 
+    /// 2ⁿP, for n doublings in a row: Cohen, Miyaji, and Ono's modified Jacobian coordinates, which keep W = −3Z⁴ too.
+    ///
+    /// 4 multiplications and 4 squarings a doubling as in ``doubled``, but three deep and not four: 3X² + W is ready after one squaring, where 3(X − Z²)(X + Z²)
+    /// takes a squaring and a multiplication, and W' = 16Y⁴·W waits for nothing. W costs two squarings at the start, and the last doubling has no use for
+    /// a new one. (Five in a row, P-256, M3 Ultra: 1,325 → 1,244 cycles.) No special case, as there.
+    @inline(never)
+    func doubled(times count: Int) -> Self {
+        var x = x, y = y, z = z
+        let z4 = z.squared.squared
+        var w = (z4.doubled + z4).negated
+        for index in 0..<count {
+            let twoY = y.doubled
+            let xx = x.squared
+            let fourGamma = twoY.squared
+            let alpha = xx.doubled + (xx + w)
+            let fourBeta = x * fourGamma
+            let alphaSquared = alpha.squared
+            let sixteenY4 = fourGamma.squared
+            z = twoY * z
+            x = alphaSquared - fourBeta.doubled
+            let alphaTerm = alpha * (fourBeta - x)
+            if index != count &- 1 { w = w * sixteenY4 }
+            y = alphaTerm - sixteenY4.halved
+        }
+        return Self(x: x, y: y, z: z)
+    }
+
     /// `b` where `mask` is all ones, `a` where it's 0: constant-time.
     @inline(__always)
     static func select(_ a: Self, _ b: Self, mask: UInt64) -> Self {
@@ -497,24 +534,21 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
         var accumulator = Self.identity
         let windows = (C.byteCount &* 8 &+ 5) / 5
         for window in (0..<windows).reversed() {
-            if window != windows &- 1 {
-                accumulator = accumulator.doubled.doubled.doubled.doubled.doubled
-            }
             // Bits 5·window − 1 … 5·window + 4 (bit −1 is 0); a value v of the 6 bits gives digit ⌈v/2⌉ for v < 32
             // and −⌈(63 − v)/2⌉ above.
             let bits = windowBits(scalar, window: window)
             let sign = ~((bits &>> 5) &- 1)
             var digit = (64 &- bits &- 1) & sign | bits & ~sign
             digit = (digit &>> 1) &+ (digit & 1)
-            // (A NEON scan of the table, as `combSelect`'s, made no difference: 479.4 K instructions an ECDH against
-            // 478.4 K, cycles within the noise, 2026-12-23.)
-            var x = C.Field.zero, y = C.Field.zero
-            for index in 0..<16 {
-                let mask = zeroMask(UInt64(index &+ 1) ^ digit)
-                x = .select(x, table[index].x, mask: mask)
-                y = .select(y, table[index].y, mask: mask)
+            // Read before the doublings, not after them, so that nothing waits for it.
+            let (x, y) = table.span.withUnsafeBytes { bytes in
+                // Unsafe: the 16 points' limbs, x's then y's each, read inside the closure.
+                unsafe combSelect(bytes.baseAddress!.assumingMemoryBound(to: UInt64.self), count: 16, digit: digit)
             }
             let entry = Self(x: x, y: C.Field.select(y, y.negated, mask: 0 &- (sign & 1)), z: .one)
+            if window != windows &- 1 {
+                accumulator = accumulator.doubled(times: 5)
+            }
             let (sum, doubling) = accumulator.addingAffine(x: x, y: entry.y)
             var result = sum
             if window == 0 {
@@ -759,22 +793,18 @@ extension JacobianPoint {
         _ table: UnsafePointer<UInt64>, by scalar: InlineArray<6, UInt64>
     ) -> (product: Self, metEqualPoints: UInt64) {
         let shape = C.combShape
-        let limbs = C.Field.limbCount
-        let block = shape.entries &* 2 &* limbs
         let (digits, wasEven, negative) = shape.digits(of: scalar, order: C.order)
         var accumulator = Self.identity
         var equal: UInt64 = 0
         for pass in (0..<shape.spacing).reversed() {
             if pass != shape.spacing &- 1 { accumulator = accumulator.doubled }
             for index in (0..<shape.blocks).reversed() {
-                let (digit, turned) = shape.entry(of: digits, block: index, pass: pass)
-                // Unsafe: block `index`'s entries, inside the table.
-                let (x, y) = unsafe combSelect(table + index &* block, count: shape.entries(ofBlock: index), digit: digit)
-                let signedY = C.Field.select(y, y.negated, mask: turned)
+                // Unsafe: block `index`, inside the table.
+                let entry = unsafe combEntry(table, digits, block: index, pass: pass)
                 if pass == shape.spacing &- 1, index == shape.blocks &- 1 {
-                    accumulator = Self(x: x, y: signedY, z: .one)
+                    accumulator = Self(entry)
                 } else {
-                    let (sum, met) = accumulator.addingAffine(x: x, y: signedY)
+                    let (sum, met) = accumulator.addingAffine(x: entry.x, y: entry.y)
                     accumulator = sum
                     equal |= met
                 }
@@ -785,6 +815,19 @@ extension JacobianPoint {
         equal |= met & wasEven
         accumulator.y = C.Field.select(accumulator.y, accumulator.y.negated, mask: negative)
         return (accumulator, equal)
+    }
+}
+
+extension JacobianPoint {
+    /// What pass `pass` adds from block `block` of the comb at `table`: the entry, all of the block's read under masks, negated where the top tooth's
+    /// digit is −1.
+    @unsafe @inline(__always)
+    static func combEntry(_ table: UnsafePointer<UInt64>, _ digits: InlineArray<9, UInt64>, block: Int, pass: Int) -> AffinePoint<C> {
+        let shape = C.combShape
+        let (digit, turned) = shape.entry(of: digits, block: block, pass: pass)
+        // Unsafe: block `block`'s entries, inside the table, as the caller promises.
+        let (x, y) = unsafe combSelect(table + block &* shape.entries &* 2 &* C.Field.limbCount, count: shape.entries(ofBlock: block), digit: digit)
+        return AffinePoint(x: x, y: C.Field.select(y, y.negated, mask: turned))
     }
 }
 

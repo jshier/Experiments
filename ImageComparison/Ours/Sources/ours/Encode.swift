@@ -89,7 +89,7 @@ extension Ours {
                     best = min(best, time)
                     spent += time
                     rounds += 1
-                } while spent < budget * 1_000_000
+                } while spent < budget * 1_000_000 || rounds < leastRounds(budget)
                 let after = counts()
                 print(
                     name, path, image.width, image.height, image.pixels.count, best, (after.instructions - before.instructions) / rounds, (after.cycles - before.cycles) / rounds,

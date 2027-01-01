@@ -13,8 +13,9 @@
 #
 # SETs (default: every set but xcode):
 #   sdk       the SDK tree (6,649 items, 91 MB) as zip (ditto and Info-ZIP), 7z, aar, cpgz, tar and every tar codec
+#   single    one file of 212 MB in each compressed format, against each one's own tool and the fastest others; and one of 2 GB in the largest blocks (xz -9, 7z behind filters)
 #   xar       the same tree as a plain XAR (gzip), made once with `xar -cf` from sdk.tar (cached beside the runs)
-#   big       big.7z (4.8 GB out; extracted and verified), a solid RAR5 (VTK, 1.8 GB), a 7-volume RAR5 set (sg2, 2.66 GB)
+#   big       big.7z (4.8 GB out; extracted and verified), one 2 GB file with 7-Zip's own settings, a solid RAR5 (VTK, 1.8 GB), a 7-volume RAR5 set (sg2, 2.66 GB)
 #   rar4      RAR 2.9 archives: howfar (29,210 items), MITgcm, S3 (PPMd), code4bench (6.86 GB out)
 #   stuffit   StuffIt X, StuffIt 5 and classic StuffIt samples
 #   packages  Debian and RPM packages: golang, linux-headers, perl-modules, git-core
@@ -64,8 +65,9 @@ EXP=$(dirname "$UNWRAP_DIR")
 T="$EXP/TestData"
 UNRAR="$T/rar-references/unrar"
 SEVENZ_RAR="$T/rar-references/7zz" # 7-Zip with its RAR codecs: Homebrew's 7zz refuses RAR 1.5-4.x methods
-ALL_SETS="sdk xar big rar4 stuffit packages cabinets lha split small"
-LIBARCHIVE=/opt/homebrew/opt/libarchive/bin # The current bsdtar: macOS's is older
+ALL_SETS="sdk xar single big rar4 stuffit packages cabinets lha split small"
+LIBARCHIVE=/opt/homebrew/opt/libarchive/bin # The current bsdtar: macOS's is older, and slower
+RIVALS="$HOME/Scratch/compare-tools.noindex" # Scripts/compare-tools: what Homebrew doesn't have
 
 die() { echo "compare-cli: $*" >&2; exit 2; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
@@ -91,7 +93,7 @@ summary() {
             if ($f[1] eq "!failed") { $failed{$f[0]} = 1; next; }
             push @{$rows{$f[0]}}, { name => $f[1], runs => $f[2], mean => $f[3], sd => $f[4], median => $f[5], min => $f[6], max => $f[7], cpu => $f[8], instr => $f[9] // "", cycles => $f[10] // "", mem => ($f[12] // "") ne "" ? $f[12] : "" };
         }
-        print "# unwrap comparisons\n\nFrom results.tsv. Times: hyperfine mean ± σ in seconds (min in results.tsv). Marked (!): new is more than $wall% and slower by more than the old σ, or ran more than $instr% more instructions than old.\n\n";
+        print "# unwrap comparisons\n\nFrom results.tsv. Times: hyperfine mean ± σ in seconds (min in results.tsv). Marked (!): new is more than $wall% and slower by more than the old σ, or its median and its least are both more than 4% slower, or ran more than $instr% more instructions than old.\n\n";
         print "## Old against new\n\n| Section | old s | new s | Time | old instructions | new | Instructions | CPU s old → new | Footprint old → new |\n|---|---:|---:|---:|---:|---:|---:|---|---|\n";
         my @flags;
         for my $s (@order) {
@@ -101,20 +103,43 @@ summary() {
             next unless $n;
             if (!$o) { printf "| %s | – | %s | | | %s | | %.2f | %s |\n", $s, t($n), $n->{instr}, $n->{cpu}, $n->{mem}; next; }
             my ($dt, $di) = (pct($o->{mean}, $n->{mean}), pct(count($o->{instr}), count($n->{instr})));
-            my $slower = ($dt =~ /^\+([\d.]+)/ && $1 > $wall && $n->{mean} - $o->{mean} > $o->{sd});
+            my $slower = ($dt =~ /^\+([\d.]+)/ && $1 > $wall && $n->{mean} - $o->{mean} > $o->{sd})
+                || ($n->{median} > $o->{median} * 1.04 && $n->{min} > $o->{min} * 1.04);
             my $more = ($di =~ /^\+([\d.]+)/ && $1 > $instr);
             my $flag = ($slower || $more) ? " (!)" : "";
             push @flags, $s if $flag;
             printf "| %s%s | %s | %s | %s | %s | %s | %s | %.2f → %.2f | %s → %s |\n", $s, $flag, t($o), t($n), $dt, $o->{instr}, $n->{instr}, $di, $o->{cpu}, $n->{cpu}, $o->{mem}, $n->{mem};
         }
         print "\nFlagged: ", (@flags ? join(", ", @flags) : "none"), "\n\n";
-        print "## New against the other tools\n\nMean seconds (mean user+system CPU seconds), and the memory each needed for itself.\n\n| Section | new | Others |\n|---|---:|---|\n";
+        print "## New against the other tools\n\nMean seconds (CPU seconds over them: about 1 is one thread), and the memory each needed for itself. In bold the fastest. `new, one decoder` is one decoder and one writer; planning, checksums, and passes still overlap, as its ratio shows.\n\n| Section | new | new, one decoder | Others, fastest first | Fastest other | Fastest on one thread |\n|---|---:|---:|---|---:|---:|\n";
+        my @behind;
         for my $s (@order) {
             next if $failed{$s};
             my @r = @{$rows{$s}}; my ($n) = grep { $_->{name} eq "new" } @r; next unless $n;
-            my @others = map { sprintf("`%s` %.3f (%.2f), %.1fx%s", $_->{name}, $_->{mean}, $_->{cpu}, $_->{mean} / $n->{mean}, $_->{mem} ? ", $_->{mem}" : "") } grep { $_->{name} ne "old" && $_->{name} ne "new" } @r;
+            my ($one) = grep { $_->{name} eq "new, one decoder" } @r;
+            my @others = sort { $a->{mean} <=> $b->{mean} } grep { $_->{name} !~ /^(?:old|new)\b/ } @r;
             next unless @others;
-            printf "| %s | %.3f (%.2f), %s | %s |\n", $s, $n->{mean}, $n->{cpu}, $n->{mem}, join(", ", @others);
+            my $cell = sub { my $r = shift; my $best = $r->{mean} <= $n->{mean} && $r->{mean} <= $others[0]{mean}; my $x = sprintf("%.3f", $r->{mean}); $x = "**$x**" if $best; sprintf("%s (%.1f)%s", $x, $r->{mean} > 0 ? $r->{cpu} / $r->{mean} : 0, $r->{mem} ? ", $r->{mem}" : "") };
+            my ($single) = grep { $_->{mean} > 0 && $_->{cpu} / $_->{mean} <= 1.15 } @others;
+            printf "| %s | %s | %s | %s | %.2fx | %s |\n", $s, $cell->($n), $one ? $cell->($one) : "", join("; ", map { "`$_->{name}` " . $cell->($_) } @others),
+                $others[0]{mean} / $n->{mean}, $one && $single ? sprintf("%.2fx (`%s`)", $single->{mean} / $one->{mean}, $single->{name}) : "";
+            my $by = sub { my ($what, $ours, $theirs) = @_; push @behind, sprintf("| %s | %s | %.4f | `%s` %.4f | %.2f |\n", $s, $what, $ours->{median}, $theirs->{name}, $theirs->{median}, $ours->{median} / $theirs->{median})
+                if $ours->{median} > $theirs->{median} && $ours->{min} > $theirs->{min} };
+            my ($quickest) = sort { $a->{median} <=> $b->{median} } @others;
+            $by->("every core", $n, $quickest);
+            my @one = sort { $a->{median} <=> $b->{median} } grep { $_->{mean} > 0 && $_->{cpu} / $_->{mean} <= 1.15 } @others;
+            $by->("one decoder", $one, $one[0]) if $one && @one;
+        }
+        print "\n## Where new is behind\n\nBy the median and by the least of the runs, both.\n\n| Section | | new s | Other s | Times |\n|---|---|---:|---:|---:|\n", @behind ? @behind : "| nowhere | | | | |\n";
+        if (open my $trees, "<", $file =~ s/results\.tsv$/outputs.tsv/r) {
+            print "\n## What the others wrote that differs\n\nItems of `new` that are missing, extra ones, and those whose kind, size, contents, or link differ (modes, dates, and attributes not compared).\n\n| Section | Tool | Items | Missing | Extra | Different | Such as |\n|---|---|---:|---:|---:|---:|---|\n";
+            while (<$trees>) { chomp; my @f = split /\t/, $_, -1; next if $f[0] eq "section" || $f[3] + $f[4] + $f[5] == 0; $f[6] =~ s/\|/\\|/g; print "| ", join(" | ", @f), " |\n" }
+        }
+        if (open my $disk, "<", $file =~ s/results\.tsv$/disk.tsv/r) {
+            my (%kib, @rows); while (<$disk>) { chomp; my ($s, $n, $k) = split /\t/; next if $s eq "section"; $kib{$s}{$n} = $k; push @rows, [$s, $n, $k] }
+            my @other = grep { my $new = $kib{$_->[0]}{new}; $new && $new >= 1024 && abs($_->[2] / $new - 1) > 0.02 } @rows;
+            print "\n## On the disk\n\nWhat each took there, where it isn\x27t within 2% of `new`\x27s (over 1 MiB).\n\n| Section | Tool | MiB | `new` | Times |\n|---|---|---:|---:|---:|\n" if @other;
+            printf "| %s | %s | %.1f | %.1f | %.2f |\n", $_->[0], $_->[1], $_->[2] / 1024, $kib{$_->[0]}{new} / 1024, $_->[2] / $kib{$_->[0]}{new} for @other;
         }
     ' "$dir/results.tsv" "$wall" > "$dir/summary.md"
     echo "summary: $dir/summary.md" >&2
@@ -148,7 +173,8 @@ for s in "${sets[@]}"; do
 done
 [ -z "$runs" ] || [[ "$runs" =~ ^[1-9][0-9]*$ ]] || die "--runs takes a positive number"
 [[ "$budget" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--budget takes seconds"
-for tool in hyperfine jq perl; do command -v "$tool" > /dev/null || die "needs $tool (brew bundle)"; done
+for tool in hyperfine jq perl gtar 7zz unar unxip plzip pigz libdeflate-gunzip xz zstd pzstd lz4 brotli "$LIBARCHIVE/bsdtar"; do command -v "$tool" > /dev/null || die "needs $tool (brew bundle): a rival that's missing isn't left out silently"; done
+for tool in ripunzip/bin/ripunzip xaea/bin/xaea lbzip2/bin/lbzip2 rapidgzip/bin/rapidgzip; do [ -x "$RIVALS/$tool" ] || die "needs $RIVALS/$tool (Scripts/compare-tools)"; done
 [[ "$(hyperfine --version)" =~ \ ([2-9]|[1-9][0-9])\. ]] || die "needs hyperfine 2 (its counts of each run)"
 
 # The new unwrap: the `mise run build --release` product's helper, unless given.
@@ -174,6 +200,8 @@ CACHE=$(dirname "$out")/data
 log="$out/log.txt"
 results="$out/results.tsv"
 printf 'section\tname\truns\tmean s\tsd s\tmedian s\tmin s\tmax s\tcpu mean s\tinstructions min\tcycles min\tpeak memory max\tfootprint\n' > "$results"
+printf 'section\ttool\titems\tmissing\textra\tdifferent\tsuch as\n' > "$out/outputs.tsv"
+printf 'section\ttool\tKiB on disk\n' > "$out/disk.tsv"
 
 # ---------------------------------------------------------------------------------------------------------- info
 # version_of UNWRAP: the version of the app an unwrap sits in (Contents/Helpers/unwrap), else "?"
@@ -210,7 +238,9 @@ first_line() { grep -m1 -v '^[[:space:]]*$' <<< "$("$@" 2>&1)" || true; }
     echo "dpkg-deb: $(first_line dpkg-deb --version)"
     echo "rpm: $(first_line rpm --version)"
     echo "cabextract: $(first_line cabextract --version)"
-    echo "lha: $(first_line lha --version)"
+    echo "lha: $(brew list --versions lha)"
+    echo "unxip: $(first_line unxip --version); plzip: $(first_line plzip --version); pigz: $(first_line pigz --version); libdeflate: $(brew list --versions libdeflate)"
+    echo "built here: $(for t in ripunzip/bin/ripunzip xaea/bin/xaea lbzip2/bin/lbzip2 rapidgzip/bin/rapidgzip; do first_line "$RIVALS/$t" --version; done | tr '\n' ';')"
     echo "gtar: $(first_line gtar --version)"
     echo "tnef: $(first_line tnef --version)"
     echo "unzip: $(first_line unzip -v)"
@@ -235,6 +265,8 @@ unwrap_cmd() {
     files=$(IFS='|'; echo "$*")
     printf '%s\037%s\037%s\n' "$name" "$files" "exec \"$bin\" \"@D/$(basename "$1")\""
 }
+# one_decoder ARCHIVE: new with one decoder and one writer. (Not one thread: the planner, streams' decoding, and checksums are tasks of their own.)
+one_decoder() { tool "new, one decoder" "exec \"$new\" extract --existing replace --decoders 1 --writers 1 --file-system-width 1 --pass-width 1 -d \"@D/out\" \"$1\""; }
 clean() {
     # Only the trees folder of this run's own output directory, checked above to be under ~/Scratch.
     case "$TREES" in "$out"/trees) chmod -R u+w "$TREES" 2> /dev/null; rm -rf "$TREES" ;; esac
@@ -268,6 +300,41 @@ fail() {
     printf '%s\t!failed\n' "$1" >> "$results"
     failures=$((failures + 1))
 }
+# compare_trees TITLE COUNT: what each command's first run wrote against new's, by kind, size, contents, and path: a line each in outputs.tsv. Untimed.
+# (Folders that hold all the rest are left out on both sides, as the tools differ in making one. Names are compared as they're spelled on the disk.)
+compare_trees() {
+    local title=$1 count=$2 i j reference="" root line work="$out/manifests"
+    mkdir -p "$work"
+    for i in $(seq 0 $((count - 1))); do
+        for root in "$TREES/$((i + 1))-"*; do
+            # The clones of the archive aren't output.
+            IFS=$'\037' read -r _ line _ <<< "${specs[$i]}"
+            if [ -d "$root/out" ] && [ -z "$(find "$root" -mindepth 1 -maxdepth 1 ! -name out -print -quit)" ]; then root="$root/out"; fi
+            # What it takes on the disk (compressed by the file system or not), without the clone of the archive.
+            printf '%s\t%s\t%s\n' "$title" "${names[$i]}" "$(perl -e 'my $root = pop; print join "\0", map { ("-I", s{.*/}{}r) } grep { length } split /\|/, shift; print "\0$root\0"' "$line" "$root" | xargs -0 du -sk | cut -f1)" >> "$out/disk.tsv"
+            { "$EXP/Tools/tree-manifest" "$root" 2>> "$log" | perl -e '
+                my %clones = map { s{.*/}{}r => 1 } split /\|/, shift; my @items;
+                while (<STDIN>) { chomp; my @f = split /\t/, $_, 4; push @items, \@f unless $f[0] eq "f" && ($clones{$f[3]} || $f[3] eq "[TOC].xml"); } # (7-Zip writes the catalog of a XAR too.)
+                while (@items) { my %top; $top{(split m{/}, $_->[3])[0]}++ for @items; my ($one) = keys %top; last if keys %top > 1 || !grep { $_->[3] eq $one && $_->[0] eq "d" } @items;
+                    @items = map { $_->[3] =~ s{^\Q$one\E/}{}; $_ } grep { $_->[3] ne $one } @items; last unless @items; }
+                print join("\t", @$_), "\n" for @items;' "$line" > "$work/$i"; } &
+        done
+    done
+    wait
+    for i in $(seq 0 $((count - 1))); do [ "${names[$i]}" != new ] || reference="$work/$i"; done
+    if [ -n "$reference" ] && [ -s "$reference" ]; then
+        for j in $(seq 0 $((count - 1))); do
+            [ "$work/$j" != "$reference" ] || continue
+            perl -e '
+                my ($title, $name, @files) = @ARGV; my @trees = map { my %t; open my $h, "<", $_ or die; while (<$h>) { chomp; my ($rest, $path) = /^((?:[^\t]*\t){3})(.*)$/ or next; $t{$path} = $rest } \%t } @files;
+                my ($new, $other) = @trees; my ($missing, $extra, $different, $such) = (0, 0, 0, "");
+                for (sort keys %$new) { if (!exists $other->{$_}) { $missing++; $such ||= "missing: $_" } elsif ($other->{$_} ne $new->{$_}) { $different++; $such ||= "different: $_" } }
+                for (sort keys %$other) { next if exists $new->{$_}; $extra++; $such ||= "extra: $_" }
+                print join("\t", $title, $name, scalar(keys %$new), $missing, $extra, $different, $such), "\n";' "$title" "${names[$j]}" "$reference" "$work/$j" | tee -a "$log" >> "$out/outputs.tsv"
+        done
+    fi
+    rm -f "${work:?}"/*
+}
 # section TITLE RUNS WARMUP COMMAND...: hyperfine's times and counts, one results.tsv row each. Each command first runs once, which warms up what
 # it reads and says how long it takes; then as often as --budget seconds allow, from 4 times (2 for another tool's: it's no
 # regression check) to RUNS, twice RUNS under 0.1 s. WARMUP 0: that first run counts, there are RUNS in all, and one
@@ -276,6 +343,7 @@ section() {
     local title=$1 n=$2 warmup=$3 json names=() prepares=() hc=() counts=() footprints=() footprint spec name files cmd dir slug i=0 seconds least most pass order w
     [ -z "$filter" ] || [[ "$title" =~ $filter ]] || return 0
     shift 3
+    local specs=("$@")
     echo "== $title (load: $(uptime | sed 's/.*load averages: //'))" | tee -a "$log"
     json="$out/json/$(echo "$title" | tr -c 'A-Za-z0-9.\n' '-').json"
     for spec in "$@"; do
@@ -323,8 +391,9 @@ section() {
         # (Another tool once, where a run takes minutes.)
         if [ "$warmup" = 0 ]; then case "${names[$i]}" in old | new) least=$((n - 1)) most=$((n - 1)) ;; *) least=0 most=0 ;; esac; fi
         [ -z "$runs" ] || least=$runs most=$runs
-        counts+=("$(awk -v s="$seconds" -v b="$budget" -v l="$least" -v m="$most" 'BEGIN { if (l < m && s < 0.1) m *= 2; c = int(b / s); if (c < l) c = l; if (c > m) c = m; print c }')")
+        counts+=("$(awk -v s="$seconds" -v b="$budget" -v l="$least" -v m="$most" 'BEGIN { if (l < m && s < 0.1) m *= 2; c = int(b / s); if (c < l) c = l; if (c > m) c = m; if (l < m && s < 0.5 && c < 20) c = 20; print c }')")
     done
+    compare_trees "$title" "${#names[@]}"
     # Two passes, the commands in opposite orders, half the runs each: hyperfine runs one command's runs together, so a
     # drift in the machine's state during a pass would otherwise land on the commands that run last.
     for pass in 1 2; do
@@ -368,38 +437,112 @@ row() {
     shift 4
     [ "$old" = none ] || cmds+=("$(unwrap_cmd old "$old" "$archive")")
     cmds+=("$(unwrap_cmd new "$new" "$archive")")
-    while IFS= read -r line; do [ -z "$line" ] || cmds+=("$line"); done < <(on_clones "$archive" "$archive" "$@")
+    while IFS= read -r line; do [ -z "$line" ] || cmds+=("$line"); done < <(on_clones "$archive" "$archive" "$(one_decoder "$archive")" "$@")
     section "$title" "$n" "$w" "${cmds[@]}"
 }
 sdk_row() { row 10 1 "$@"; }
 need() { local f; for f in "$@"; do [ -e "$f" ] || { echo "!! missing $f (Tools/test-data): skipped" | tee -a "$log"; return 1; }; done; }
 
 S="$T/sdk-shaped" C="$T/sdk-compressed"
+# (Both bsdtars without compressing again what the archive says was compressed by the file system, which nobody else does: 1.9 s with it for the SDK, 0.8 without.)
+# tars ARCHIVE [NAME=COMMAND…]: what reads a tar: macOS's bsdtar, the current one, and GNU's, which is the fastest of them on many files (it runs
+# gzip, bzip2, xz, or zstd beside it); and faster decompressors, each COMMAND writing to a pipe that GNU's reads.
+tars() {
+    local a=$1 spec
+    shift
+    case "$a" in *.br | *.lz | *.lzfse | *.lzma | *.lz4 | *.Z) ;; *) tool "bsdtar (macOS)" "exec bsdtar --nopreserveHFSCompression -xf \"$a\" -C \"@D\"" ;; esac
+    case "$a" in *.br | *.lz | *.lzfse) ;; *) tool bsdtar "exec $LIBARCHIVE/bsdtar --nopreserveHFSCompression -xf \"$a\" -C \"@D\"" ;; esac
+    case "$a" in *.tar | *.gz | *.cpgz | *.bz2 | *.xz | *.zst) [[ $a == *.cpgz ]] || tool gtar "exec gtar --warning=no-unknown-keyword -xf \"$a\" -C \"@D\"" ;; esac
+    for spec in "$@"; do tool "${spec%%=*}+gtar" "set -o pipefail; ${spec#*=} \"$a\" | gtar --warning=no-unknown-keyword -xf - -C \"@D\""; done
+}
+# zips ARCHIVE: what reads a ZIP. ripunzip is the one that uses every core.
+zips() {
+    local a=$1
+    tool ditto "exec ditto -x -k \"$a\" \"@D\""
+    tool unzip "exec unzip -q \"$a\" -d \"@D\""
+    tool bsdtar "exec $LIBARCHIVE/bsdtar -xf \"$a\" -C \"@D\""
+    tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$a\""
+    tool unar "exec unar -q -f -o \"@D\" \"$a\""
+    tool "ripunzip (links as files)" "exec $RIVALS/ripunzip/bin/ripunzip unzip-file -q -d \"@D\" \"$a\""
+}
+# lines FUNCTION ARCHIVE…: its commands into `others`
+others=()
+lines() { local line; others=(); while IFS= read -r line; do others+=("$line"); done < <("$@"); }
 run_sdk() {
     local a
     need "$S/sdk-ditto.zip" "$S/sdk-zip-ry.zip" "$S/sdk.7z" "$S/sdk.aar" "$S/sdk.cpgz" "$S/sdk.tar.gz" || return
-    sdk_row "SDK zip (ditto -c -k)" "$S/sdk-ditto.zip"
-    a="$S/sdk-zip-ry.zip"
-    sdk_row "SDK zip (zip -ry)" "$a" "$(tool ditto "exec ditto -x -k \"$a\" \"@D\"")" "$(tool unzip "exec unzip -q \"$a\" -d \"@D\"")"
+    a="$S/sdk-ditto.zip"; lines zips "$a"; sdk_row "SDK zip (ditto -c -k)" "$a" "${others[@]}"
+    a="$S/sdk-zip-ry.zip"; lines zips "$a"; sdk_row "SDK zip (zip -ry)" "$a" "${others[@]}"
     a="$S/sdk.7z"
-    sdk_row "SDK 7z" "$a" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$a\"")"
+    sdk_row "SDK 7z" "$a" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$a\"")" "$(tool "7zz, one thread" "exec 7zz x -y -mmt1 -snld20 -o\"@D\" \"$a\"")" \
+        "$(tool bsdtar "exec $LIBARCHIVE/bsdtar -xf \"$a\" -C \"@D\"")"
     a="$S/sdk.aar"
     sdk_row "SDK aar" "$a" "$(tool aa "exec aa extract -i \"$a\" -d \"@D\"")"
-    sdk_row "SDK cpgz" "$S/sdk.cpgz"
-    for a in "$C/sdk.tar" "$S/sdk.tar.gz" "$C/sdk.tar.bz2" "$C/sdk.tar.xz"; do
-        need "$a" && sdk_row "SDK $(basename "$a" | sed 's/^sdk\.//')" "$a" "$(tool bsdtar "exec bsdtar -xf \"$a\" -C \"@D\"")"
+    a="$S/sdk.cpgz"
+    # (GNU's tar reads no cpio, and both bsdtars fail on this one: it has second names of read-only files, which they open for writing.)
+    sdk_row "SDK cpgz" "$a" "$(tool ditto "exec ditto -x \"$a\" \"@D\"")"
+    a="$C/sdk.tar"; need "$a" && { lines tars "$a"; sdk_row "SDK tar" "$a" "${others[@]}" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$a\"")"; }
+    a="$S/sdk.tar.gz"; lines tars "$a" "libdeflate=libdeflate-gunzip -c" "pigz=pigz -dc" "rapidgzip=$RIVALS/rapidgzip/bin/rapidgzip -d -c -P 0"; sdk_row "SDK tar.gz" "$a" "${others[@]}"
+    a="$C/sdk.tar.bz2"; need "$a" && { lines tars "$a" "lbzip2=$RIVALS/lbzip2/bin/lbzip2 -dc" "7zz=7zz x -so -tbzip2"; sdk_row "SDK tar.bz2" "$a" "${others[@]}"; }
+    a="$C/sdk.tar.xz"; need "$a" && { lines tars "$a" "xz=xz -dc"; sdk_row "SDK tar.xz" "$a" "${others[@]}"; }
+    a="$C/sdk.tar.lzma"; need "$a" && { lines tars "$a" "xz=xz --format=lzma -dc"; sdk_row "SDK tar.lzma" "$a" "${others[@]}"; }
+    a="$C/sdk.tar.lz4"; need "$a" && { lines tars "$a" "lz4=lz4 -dc"; sdk_row "SDK tar.lz4" "$a" "${others[@]}"; }
+    a="$C/sdk.tar.lzfse"; need "$a" && { lines tars "$a" "compression_tool=compression_tool -decode -a lzfse -i"; sdk_row "SDK tar.lzfse" "$a" "${others[@]}"; }
+    a="$C/sdk.tar.Z"; need "$a" && { lines tars "$a" "gzip=gzip -dc"; sdk_row "SDK tar.Z" "$a" "${others[@]}"; }
+    a="$C/sdk.tar.zst"; need "$a" && { lines tars "$a" "zstd=zstd -dc"; sdk_row "SDK tar.zst" "$a" "${others[@]}"; }
+    a="$C/sdk.tar.br"; need "$a" && { lines tars "$a" "brotli=brotli -dc"; sdk_row "SDK tar.br" "$a" "${others[@]}"; }
+    a="$C/sdk.tar.lz"; need "$a" && { lines tars "$a" "xz=xz --format=lzip -dc" "plzip=plzip -dc"; sdk_row "SDK tar.lz (one member)" "$a" "${others[@]}"; }
+    a="$C/sdk-members.tar.lz"; need "$a" && { lines tars "$a" "xz=xz --format=lzip -dc" "plzip=plzip -dc"; sdk_row "SDK tar.lz (16 MiB members)" "$a" "${others[@]}"; }
+}
+# One file of 212 MB (the Silesia corpus's twelve, one after the other), compressed on its own, as each format's own tool makes it: no files to make but the one.
+run_single() {
+    local d="$CACHE/single" corpus="$HOME/Scratch/corpus.noindex/silesia" a
+    need "$corpus/webster" || return
+    if [ ! -f "$d/made" ]; then
+        echo "making $d from $corpus" | tee -a "$log"
+        if ! { mkdir -p "$d" && cat "$corpus"/* > "$d/silesia.bin" && gzip -nk "$d/silesia.bin" && bzip2 -k "$d/silesia.bin" && xz -k "$d/silesia.bin" && zstd -q -12 -T0 -k "$d/silesia.bin" &&
+            pzstd -q -12 -k "$d/silesia.bin" -o "$d/silesia-frames.bin.zst" && lz4 -q -9 -k "$d/silesia.bin" "$d/silesia.bin.lz4" && brotli -q 9 -k "$d/silesia.bin" && plzip -k "$d/silesia.bin" &&
+            rm "$d/silesia.bin" && touch "$d/made"; }; then
+            echo "!! couldn't make $d" | tee -a "$log"
+            return
+        fi
+    fi
+    # into NAME COMMAND: a decompressor's output into the folder
+    into() { tool "$1" "$2 \"$a\" > \"@D/silesia.bin\""; }
+    a="$d/silesia.bin.gz"
+    sdk_row "one file, gz" "$a" "$(into "gzip (macOS)" "gzip -dc")" "$(into libdeflate "libdeflate-gunzip -c")" "$(into pigz "pigz -dc")" "$(into rapidgzip "$RIVALS/rapidgzip/bin/rapidgzip -d -c -P 0")" \
+        "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")"
+    a="$d/silesia.bin.bz2"
+    sdk_row "one file, bz2" "$a" "$(into bzip2 "bzip2 -dc")" "$(into lbzip2 "$RIVALS/lbzip2/bin/lbzip2 -dc")" "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")"
+    a="$d/silesia.bin.xz"
+    sdk_row "one file, xz" "$a" "$(into xz "xz -dc")" "$(into "xz, one thread" "xz -T1 -dc")" "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")"
+    a="$d/silesia.bin.zst"
+    sdk_row "one file, zst" "$a" "$(into zstd "zstd -dc")"
+    a="$d/silesia-frames.bin.zst"
+    sdk_row "one file, zst in frames (pzstd)" "$a" "$(tool pzstd "exec pzstd -q -d -f \"$a\" -o \"@D/silesia-frames.bin\"")" "$(tool zstd "zstd -dc \"$a\" > \"@D/silesia-frames.bin\"")"
+    a="$d/silesia.bin.lz4"
+    sdk_row "one file, lz4" "$a" "$(into lz4 "lz4 -dc")"
+    a="$d/silesia.bin.br"
+    sdk_row "one file, br" "$a" "$(into brotli "brotli -dc")"
+    a="$d/silesia.bin.lz"
+    sdk_row "one file, lz" "$a" "$(into plzip "plzip -dc")" "$(into xz "xz --format=lzip -dc")"
+    # One file of 2 GB in the largest blocks a tool makes by itself, each more than a decoder may have waiting: xz -9's 192 MB, and 7-Zip's 128 MB behind filters that
+    # read in order.
+    local b="$T/native7z-speed/one-file.7z" l="$CACHE/large"
+    need "$b" || return
+    if [ ! -f "$l/made" ]; then
+        echo "making $l from $b" | tee -a "$log"
+        if ! { mkdir -p "$l" && 7zz x -y -bso0 -bsp0 -o"$l" "$b" && xz -9 -T0 -kf "$l/one.bin" && 7zz a -bso0 -bsp0 -mf=BCJ2 "$l/one-bcj2.7z" "$l/one.bin" && 7zz a -bso0 -bsp0 -mf=Delta:4 "$l/one-delta.7z" "$l/one.bin" &&
+            rm "$l/one.bin" && touch "$l/made"; }; then
+            echo "!! couldn't make $l" | tee -a "$log"
+            return
+        fi
+    fi
+    a="$l/one.bin.xz"
+    row 5 1 "one 2 GB file, xz -9" "$a" "$(tool xz "xz -T0 -dc \"$a\" > \"@D/one.bin\"")" "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")"
+    for a in "$l/one-bcj2.7z" "$l/one-delta.7z"; do
+        row 5 1 "one 2 GB file, $(basename "$a")" "$a" "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")"
     done
-    for a in "$C/sdk.tar.lzma" "$C/sdk.tar.lz4" "$C/sdk.tar.lzfse" "$C/sdk.tar.Z"; do
-        need "$a" && sdk_row "SDK $(basename "$a" | sed 's/^sdk\.//')" "$a"
-    done
-    a="$C/sdk.tar.zst"
-    need "$a" && sdk_row "SDK tar.zst" "$a" "$(tool zstd+bsdtar "zstd -dc \"$a\" | bsdtar -xf - -C \"@D\"")"
-    a="$C/sdk.tar.br"
-    need "$a" && sdk_row "SDK tar.br" "$a" "$(tool brotli+bsdtar "brotli -dc \"$a\" | bsdtar -xf - -C \"@D\"")"
-    a="$C/sdk.tar.lz"
-    need "$a" && sdk_row "SDK tar.lz (one member)" "$a" "$(tool xz+bsdtar "xz --format=lzip -dc \"$a\" | bsdtar -xf - -C \"@D\"")"
-    a="$C/sdk-members.tar.lz"
-    need "$a" && sdk_row "SDK tar.lz (16 MiB members)" "$a" "$(tool xz+bsdtar "xz --format=lzip -dc \"$a\" | bsdtar -xf - -C \"@D\"")"
 }
 run_xar() {
     local x="$CACHE/sdk.xar"
@@ -414,27 +557,33 @@ run_xar() {
         fi
         chmod -R u+w "$CACHE/sdk-tree" && rm -rf "$CACHE/sdk-tree"
     fi
-    sdk_row "SDK XAR (gzip)" "$x" "$(tool xar "exec xar -xf \"$x\" -C \"@D\"")"
+    # (Not the current bsdtar: it says that a file's checksum is wrong, and fails.)
+    sdk_row "SDK XAR (gzip)" "$x" "$(tool xar "exec xar -xf \"$x\" -C \"@D\"")" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$x\"")"
 }
 run_big() {
     local b="$T/native7z-formats/big.7z" r="$T/rar-corpora/zenodo-rar5-solid/local3b_kf5_15_utm_vtk.rar"
     local v="$T/rar-corpora/zenodo-rar5-multivolume" cmds=()
     if need "$b"; then
-        sdk_row "big.7z" "$b" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$b\"")"
+        sdk_row "big.7z" "$b" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$b\"")" "$(tool "7zz, one thread" "exec 7zz x -y -mmt1 -snld20 -o\"@D\" \"$b\"")"
         # Verifying (`-t`, `7zz t`): decoding and CRCs only, nothing written, read from the archive in place.
         [ "$old" = none ] || cmds+=("$(tool old "exec \"$old\" $(verify_verb "$old") \"$b\"")")
-        cmds+=("$(tool new "exec \"$new\" $(verify_verb "$new") \"$b\"")" "$(tool 7zz "exec 7zz t \"$b\"")")
+        cmds+=("$(tool new "exec \"$new\" $(verify_verb "$new") \"$b\"")" "$(tool "new, one decoder" "exec \"$new\" test --decoders 1 \"$b\"")" "$(tool 7zz "exec 7zz t \"$b\"")" "$(tool "7zz, one thread" "exec 7zz t -mmt1 \"$b\"")")
         section "big.7z, verify" 10 1 "${cmds[@]}"
         cmds=()
     fi
+    # One large file with 7-Zip's own settings: blocks of 128 MB, more than a decoder may have waiting for the writer of the file.
+    b="$T/native7z-speed/one-file.7z"
+    if need "$b"; then
+        sdk_row "one 2 GB file.7z" "$b" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"$b\"")" "$(tool "7zz, one thread" "exec 7zz x -y -mmt1 -snld20 -o\"@D\" \"$b\"")"
+    fi
     if need "$r" "$UNRAR"; then
-        sdk_row "VTK RAR5 solid" "$r" "$(tool unrar "exec \"$UNRAR\" x -idq -y \"$r\" \"@D/\"")" \
+        sdk_row "VTK RAR5 solid" "$r" "$(tool unrar "exec \"$UNRAR\" x -idq -y \"$r\" \"@D/\"")" "$(tool "unrar, one thread" "exec \"$UNRAR\" x -mt1 -idq -y \"$r\" \"@D/\"")" \
             "$(tool unar "exec unar -q -f -o \"@D\" \"$r\"")"
     fi
     if need "$v/sg2.part01.rar" "$v/sg2.part07.rar" "$UNRAR"; then
         [ "$old" = none ] || cmds+=("$(unwrap_cmd old "$old" "$v"/sg2.part0[1-7].rar)")
         cmds+=("$(unwrap_cmd new "$new" "$v"/sg2.part0[1-7].rar)"
-            "$(tool unrar "exec \"$UNRAR\" x -idq -y \"$v/sg2.part01.rar\" \"@D/\"")"
+            "$(one_decoder "$v/sg2.part01.rar")" "$(tool unrar "exec \"$UNRAR\" x -idq -y \"$v/sg2.part01.rar\" \"@D/\"")"
             "$(tool unar "exec unar -q -f -o \"@D\" \"$v/sg2.part01.rar\"")")
         section "sg2 RAR5, 7 volumes" 10 1 "${cmds[@]}"
     fi
@@ -466,7 +615,7 @@ fresh_row() {
     [ ${#PARTS[@]} -eq 0 ] || files=("${PARTS[@]}")
     cmds=("$(unwrap_cmd new "$new" "${files[@]}")")
     while IFS= read -r line; do cmds+=("$line"); done < <(on_clones "$archive" "$(IFS='|'; echo "${files[*]}")" \
-        "$(tool "new, one thread" "exec \"$new\" extract --existing replace --decoders 1 --writers 1 --file-system-width 1 -d \"@D/out\" \"$archive\"")" "$@")
+        "$(one_decoder "$archive")" "$@")
     section "$title" 10 1 "${cmds[@]}"
 }
 run_packages() {
@@ -579,8 +728,11 @@ xcode_aea_row() {
     local key
     key="$out/$(basename "$1").pem"
     head -c 65536 "$1" | LC_ALL=C perl -0777 -ne 'print $1 if /(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)/s' | openssl x509 -pubkey -noout > "$key" 2>> "$log"
+    cat "$1" > /dev/null
     if [ -s "$key" ]; then
-        row 3 0 "$(basename "$1")" "$1" "$(tool aa "exec aa extract -i \"$1\" -d \"@D\" -sign-pub \"$key\"")"
+        row 3 0 "$(basename "$1")" "$1" "$(tool aa "exec aa extract -i \"$1\" -d \"@D\" -sign-pub \"$key\"")" \
+            "$(tool "xaea (LZ4 too, no dates)" "exec $RIVALS/xaea/bin/xaea extract \"$1\" \"@D\"")" \
+            "$(tool "xaea, LZBITMAP (no dates)" "exec $RIVALS/xaea/bin/xaea extract --compress-algo lzbitmap \"$1\" \"@D\"")"
     else
         row 3 0 "$(basename "$1")" "$1"
     fi
@@ -589,8 +741,8 @@ run_xcode() {
     local xip aea
     xip=$(xcode_archive xip) aea=$(xcode_archive aea)
     [ -n "$xip$aea" ] || { echo "!! no Xcode archive in ~/Scratch: xcode skipped" | tee -a "$log"; return; }
-    "$EXP/Tools/disk-space" --check 40 "$HOME/Scratch" > /dev/null 2>&1 || { echo "!! under 40 GB free: xcode skipped" | tee -a "$log"; return; }
-    if [ -n "$xip" ]; then row 3 0 "$(basename "$xip")" "$xip" "$(tool xip "cd \"@D\" && exec xip --expand \"$xip\"")"; fi
+    "$EXP/Tools/disk-space" --check 90 "$HOME/Scratch" > /dev/null 2>&1 || { echo "!! under 90 GB free (a tree of each tool's is kept until they're compared): xcode skipped" | tee -a "$log"; return; }
+    if [ -n "$xip" ]; then cat "$xip" > /dev/null; row 3 0 "$(basename "$xip")" "$xip" "$(tool xip "cd \"@D\" && exec xip --expand \"$xip\"")" "$(tool "unxip (checks nothing, no dates)" "exec unxip \"$xip\" \"@D\"")" "$(tool "unxip -c (nor compresses)" "exec unxip -c \"$xip\" \"@D\"")"; fi
     if [ -n "$aea" ]; then xcode_aea_row "$aea"; fi
     # Of two versions: the .xip's as an .aea too, so that there's a pair.
     if [ -n "$xip" ] && [ "${xip%.xip}" != "${aea%.aea}" ] && [ -f "${xip%.xip}.aea" ]; then xcode_aea_row "${xip%.xip}.aea"; fi

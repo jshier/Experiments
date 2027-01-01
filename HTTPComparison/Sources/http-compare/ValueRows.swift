@@ -205,7 +205,7 @@ var valueRows: [Row] { [
             Contestant("httpdate") { httpdate_write(1_700_000_000, 86_413, 1_000) },
         ]
     },
-    valueRow("URLs of requests", per: "URL", count: 3_934, urls, own: readURLs, [("ada", ada_urls), ("url", url_parse)]),
+    valueRow("URLs of requests (ada and url normalize by WHATWG; HTTPURL follows curl's rules, and doesn't)", per: "URL", count: 3_934, urls, own: readURLs, [("ada", ada_urls), ("url", url_parse)]),
     valueRow("cookies (Cookie)", per: "field", count: 790, { fieldValues([requests.value, top1kRequests.value], ["cookie"]) }, own: readCookies, [("cookie", cookie_parse)]),
     structuredRow("Priority", "u=5, i", own: readDictionaries, sfv_dictionary),
     structuredRow("dictionary of 6 members", #"a=1, b;x=?0;y="some string", c=(1 2 3);p=:cHJldGVuZCB0aGlzIGlzIGJpbmFyeQ==:, d=4.5, e=@1659578233, f=token"#, own: readDictionaries, sfv_dictionary),

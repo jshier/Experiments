@@ -54,7 +54,7 @@ public final class OtherHashContest: @unchecked Sendable {
         case .cryptoKit: cryptoKit()
         case .boringSSL: boringSSL()
         case .swiftCrypto: swiftCrypto()
-        case .commonCrypto, .security: preconditionFailure("not in \(implementation.rawValue)")
+        case .commonCrypto, .security, .awsLC: preconditionFailure("not in \(implementation.rawValue)")
         }
         return output.first
     }

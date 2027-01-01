@@ -74,37 +74,111 @@ enum Curve25519FieldInversion: SafeGCDModulus {
 
 /// What a round takes from f and g: divsteps on their low words, collected into a matrix. The same for every modulus and size:
 /// ``SafeGCD`` and ``WideSafeGCD`` apply the matrices.
-enum Divsteps {
+package enum Divsteps {
     /// The transition matrix of a round, [u v; q r], scaled by 2⁶²: (u·f + v·g, q·f + r·g) = 2⁶²·(f', g').
-    struct Matrix {
-        var u, v, q, r: Int64
+    package struct Matrix {
+        package var u, v, q, r: Int64
+
+        /// Low bits of f and g after a batch's 20 steps: this matrix, scaled by 2²⁰, applied to `f` and `g` (of whose low bits 42, then 22 are right afterwards: the next batches need 20 and 19).
+        @inline(__always)
+        func applied(_ f: UInt64, _ g: UInt64) -> (f: UInt64, g: UInt64) {
+            let u = UInt64(bitPattern: u), v = UInt64(bitPattern: v), q = UInt64(bitPattern: q), r = UInt64(bitPattern: r)
+            return ((u &* f &+ v &* g) &>> 20, (q &* f &+ r &* g) &>> 20)
+        }
+
+        /// This matrix times `first`: `first`'s steps, then these.
+        @inline(__always)
+        func after(_ first: Matrix) -> Matrix {
+            Matrix(u: u &* first.u &+ v &* first.q, v: u &* first.v &+ v &* first.r, q: q &* first.u &+ r &* first.q, r: q &* first.v &+ r &* first.r)
+        }
     }
 
-    /// 59 half-delta divsteps on f's and g's low bits (f odd), branch-free; the matrix comes scaled by 2³ · 2⁵⁹.
+    /// 59 half-delta divsteps on f's and g's low bits (f odd), branch-free; the matrix comes scaled by 2³ · 2⁵⁹, and all four of its entries
+    /// (so f', g', d, and e as well) with the opposite sign, which changes neither the next steps' choices nor, with f's sign, the inverse.
+    ///
+    /// Three batches of 20, 20, and 19 steps, each on 20 bits of f and g that share a word with their row of the batch's matrix (``Batch``), so
+    /// that one addition does for all three what took three. (59 steps on whole words, u, v, q, and r in words of their own: 438 cycles and 1,679
+    /// instructions a round on an M3 Ultra against 310 and 793; an inversion 4,963 cycles against 3,608. s2n-bignum's: 3,312.)
     @inline(__always)
-    static func halfDelta(_ zeta: inout Int64, _ f0: UInt64, _ g0: UInt64) -> Matrix {
-        var u: UInt64 = 8, v: UInt64 = 0, q: UInt64 = 0, r: UInt64 = 8
-        var f = f0, g = g0, z = zeta
-        for _ in 3..<62 {
-            // All ones where zeta < 0 (delta > 0), and where g is odd.
-            let negative = UInt64(bitPattern: z &>> 63)
-            let odd = 0 &- (g & 1)
-            // g += ±f (−f where delta > 0), where g is odd; the same for its coefficients.
-            g &+= ((f ^ negative) &- negative) & odd
-            q &+= ((u ^ negative) &- negative) & odd
-            r &+= ((v ^ negative) &- negative) & odd
-            // Where both: zeta becomes −zeta − 2, and f takes g's old value (f + (g − f)); else zeta − 1.
-            let swap = negative & odd
-            z = (z ^ Int64(bitPattern: swap)) &- 1
-            f &+= g & swap
-            u &+= q & swap
-            v &+= r & swap
-            g &>>= 1
-            u &<<= 1
-            v &<<= 1
+    package static func halfDelta(_ zeta: inout Int64, _ f0: UInt64, _ g0: UInt64) -> Matrix {
+        let a = batch(&zeta, f0, g0, steps: 20)
+        let (f1, g1) = a.applied(f0, g0)
+        let b = batch(&zeta, f1, g1, steps: 20)
+        let (f2, g2) = b.applied(f1, g1)
+        let ba = b.after(a)
+        // 19 steps leave a matrix scaled by 2²⁰ all the same, so the three are by 2⁶⁰.
+        let t = batch(&zeta, f2, g2, steps: 19).after(ba)
+        return Matrix(u: t.u &<< 2, v: t.v &<< 2, q: t.q &<< 2, r: t.r &<< 2)
+    }
+
+    /// f and g of a batch of at most 20 divsteps, each packed with its row of the matrix, and zeta.
+    ///
+    /// f's word is f₀ − 2⁴¹·u − 2⁶²·v in one integer: f's low 20 bits as they change (21 bits with the sign), then the row in units of 2²¹
+    /// and 2⁴², scaled by 2²⁰ and negated. Adding, negating, or halving the word does so to all three. Halving is exact: after k steps, the
+    /// row's entries are multiples of 2²⁰⁻ᵏ, and the low field is even. Nothing overflows: the low field stays within ±2²⁰, and the
+    /// entries in [−2²⁰, 2²⁰), 1 being −2²⁰ and −1 unreachable (g's row is halved in every step, and f's is 1 or an earlier g's).
+    struct Batch {
+        var f, g, zeta: Int64
+
+        @inline(__always)
+        init(zeta: Int64, _ f0: UInt64, _ g0: UInt64) {
+            f = Int64(bitPattern: f0 & 0xF_FFFF) &- 1 &<< 41
+            g = Int64(bitPattern: g0 & 0xF_FFFF) &- 1 &<< 62
+            self.zeta = zeta
         }
-        zeta = z
-        return Matrix(u: Int64(bitPattern: u), v: Int64(bitPattern: v), q: Int64(bitPattern: q), r: Int64(bitPattern: r))
+
+        /// One divstep. Thirteen instructions, and two steps in eight cycles: the longest chains are from g's lowest bit through zeta's sign, and
+        /// through f, to the next but one g.
+        @inline(__always)
+        mutating func step() {
+            // All ones where zeta < 0 (delta > 0), and where g is odd.
+            let negative = zeta &>> 63
+            let odd = 0 &- (g & 1)
+            // Where both: zeta becomes −zeta − 2, and f takes g's old value; else zeta − 1.
+            let swap = negative & odd
+            let old = g
+            // g += ±f (−f where delta > 0), where g is odd, halved. (−f is ~f + 1: the 1 goes to g beside the choice of f's sign, not after it.)
+            g = ((old &- swap) &+ ((f ^ negative) & odd)) &>> 1
+            f = (old & swap) | (f & ~swap)
+            zeta = (zeta ^ swap) &- 1
+        }
+
+        @inline(__always)
+        mutating func fiveSteps() {
+            step()
+            step()
+            step()
+            step()
+            step()
+        }
+
+        /// The matrix, scaled by 2²⁰ and negated: each field rounded to clear the borrows of those below it.
+        var matrix: Matrix {
+            @inline(__always) get {
+                let half = Int64(1) &<< 20, both = half &+ 1 &<< 41
+                return Matrix(u: Self.middle(f &+ half), v: (f &+ both) &>> 42, q: Self.middle(g &+ half), r: (g &+ both) &>> 42)
+            }
+        }
+
+        /// Bits 21 to 41, signed. (Hidden from LLVM, which moved the shift before the addition: two cycles, not one.)
+        @inline(__always)
+        private static func middle(_ word: Int64) -> Int64 { (Int64(optimizerBarrier(Int(word))) &<< 22) &>> 43 }
+    }
+
+    /// `steps` divsteps, 19 or 20, on the low 20 bits of f and g. (Written out, not a loop: the bits' tests and the halving then run side by side.)
+    @inline(__always)
+    static func batch(_ zeta: inout Int64, _ f0: UInt64, _ g0: UInt64, steps: Int) -> Matrix {
+        var batch = Batch(zeta: zeta, f0, g0)
+        batch.fiveSteps()
+        batch.fiveSteps()
+        batch.fiveSteps()
+        batch.step()
+        batch.step()
+        batch.step()
+        batch.step()
+        if steps == 20 { batch.step() }
+        zeta = batch.zeta
+        return batch.matrix
     }
 
     /// 62 divsteps (delta form), branching on the values: zeros skipped by counting, up to six bits of g cancelled

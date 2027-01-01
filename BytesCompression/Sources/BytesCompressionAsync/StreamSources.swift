@@ -8,8 +8,12 @@ extension ParallelStreamSource {
     /// The bytes a decoder may take when the client gives no budget: as NativeAEA's default, 1 GiB.
     static var defaultBudget: Int { 1 << 30 }
 
-    /// The largest unit decoded into a slot: larger `.xz` blocks and `.zst` frames decode in order.
+    /// The largest unit decoded into a slot: larger `.zst` frames decode in order.
     static var maximumUnitSize: Int { 128 << 20 }
+
+    /// The same for `.xz` blocks and lzip members, whose sizes are all known: what `xz -9` makes (three times its dictionary of 64 MiB). With less, all of what it packed
+    /// would decode on one core.
+    static var maximumIndexedUnitSize: Int { 192 << 20 }
 
     /// The most lzip members walked from the end: more decode in order (`plzip`'s default 16 MiB members, 1 TiB).
     static var maximumLzipMembers: Int { 1 << 16 }
@@ -45,8 +49,10 @@ extension ParallelStreamSource {
     /// independently (a multi-block `.xz` file, a `.zst` file of several frames, a `.bz2` file of 1 MiB or more,
     /// an `.lz` file of several members, an `.lz4` file of independent blocks, two runs or more) and at least two
     /// decoders fit the budget; a ``ParallelInflateSource`` for DEFLATE of 512 KB or more that the stage maps, whose blocks
-    /// several tasks look for; a ``StreamBlockSource`` otherwise. All hand out the same blocks, in the same
-    /// pool sizing, with the same contract.
+    /// several tasks look for; for an `.lz4` file of 512 KB or more with content checksums that isn't such a one (of
+    /// linked blocks, `lz4`'s default from 1.12), one that decodes in order with its reading and hashing on tasks beside it;
+    /// a ``StreamBlockSource`` otherwise. All hand out the same blocks with the same contract, from pools sized
+    /// the same way (the `.lz4` one's buffers have 64 KiB more, for what the next block may refer to, so a tight budget holds fewer).
     ///
     /// Reads a little of the stream through the stage first: an `.xz` file's indexes (from its end), a `.zst` file's
     /// first two frames' headers and block headers, a `.bz2` file's header, an `.lz` file's members' trailers and headers
@@ -77,6 +83,12 @@ extension ParallelStreamSource {
         if let source = makeParallel(
             stage: stage, format: format, file: file, blockSize: blockSize, decoders: decoders, chosenFor: system, expectedSize: expectedSize, extraBuffers: extraBuffers,
             heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
+        ) {
+            return source
+        }
+        if case .lz4Frame = format, let source = HashedLZ4Source(
+            stage: stage, file: file, blockSize: blockSize, decoders: decoders, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
+            consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
         ) {
             return source
         }
@@ -119,16 +131,19 @@ extension ParallelStreamSource {
             blockCapacity: blockSize, carryCapacity: carryCapacity, decoders: 1, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
             consumerBuffers: consumerBuffers, budget: budget
         )
-        let room = (budget ?? defaultBudget) - sizing.byteCount - extraSlots * shape.slotCapacity
+        let room = (budget ?? defaultBudget) - sizing.byteCount
         // (A stream that's mapped is read where it is: no read buffers. Unsafe: only whether it is.)
         let reads = unsafe mappedInput(stage: stage, file: file) == nil
         let perDecoder = shape.slotCapacity + (reads ? shape.readCapacity : 0) + shape.stateSize
         // Two at least: one would decode in order, where the checksum waits for the decoding.
         let useful = if let system, case .lz4(_, contentChecksums: true) = shape.plan { max(2, system.contentChecksumDecoders) } else { Int.max }
-        let count = min(decoders, useful, shape.units, max(0, room) / perDecoder)
+        // (No slots beyond the decoders' when every unit has its own: nothing comes after them.)
+        let isCounted = switch shape.plan { case .xz, .lzip: true; default: false }
+        let needed = min(decoders, useful, shape.units), hasAll = isCounted && needed == shape.units && needed <= max(0, room) / perDecoder
+        let count = hasAll ? needed : min(needed, max(0, room - extraSlots * shape.slotCapacity) / perDecoder)
         guard count >= 2 else { return nil }
         return ParallelStreamSource(
-            stage: stage, file: file, plan: shape.plan, sizing: sizing, blockSize: blockSize, decoders: count, slotCount: count + extraSlots,
+            stage: stage, file: file, plan: shape.plan, sizing: sizing, blockSize: blockSize, decoders: count, slotCount: hasAll ? count : count + extraSlots,
             slotCapacity: shape.slotCapacity, readCapacity: shape.readCapacity
         )
     }
@@ -179,7 +194,7 @@ extension ParallelStreamSource {
             for block in blocks {
                 // Each block refused past the unit size before it's added: the sum then can't overflow (a forged index
                 // claiming sizes near `Int.max / 4` in several streams trapped here).
-                guard block.uncompressedSize <= maximumUnitSize else { return nil }
+                guard block.uncompressedSize <= maximumIndexedUnitSize else { return nil }
                 largest = max(largest, block.uncompressedSize)
                 stored = max(stored, block.storedSize)
                 total += block.uncompressedSize
@@ -196,7 +211,7 @@ extension ParallelStreamSource {
             var largest = 0, stored = 0, total = 0
             for member in members {
                 // Refused past the unit size before it's added: the sum can't overflow.
-                guard member.dataSize <= maximumUnitSize else { return nil }
+                guard member.dataSize <= maximumIndexedUnitSize else { return nil }
                 largest = max(largest, member.dataSize)
                 stored = max(stored, member.memberSize)
                 total += member.dataSize

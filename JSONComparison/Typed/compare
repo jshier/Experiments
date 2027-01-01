@@ -1,9 +1,17 @@
 #!/bin/bash
-# Usage: JSONComparison/Typed/compare [ARGS…]
+# Usage: DIRECT_JSON=PATH|none JSONComparison/Typed/compare [ARGS…]
 #
-# Builds the references and `json-typed` in release and runs it with ARGS (`--help` lists them). DIRECT_JSON=PATH adds direct-json from a clone.
+# Builds the references and `json-typed` in release and runs it with ARGS (`--help` lists them). Every rival has to be there: what's missing stops it. direct-json (kemchenj/direct-json)
+# has no licence, so nothing of it is here: DIRECT_JSON is the path of a clone, or `none` to say that the run is without it.
 set -euo pipefail
 cd "$(dirname "$0")"
-RUSTFLAGS="-C target-cpu=native" cargo build --quiet --release --target-dir ../.build-rust --manifest-path ../Rust/Cargo.toml
-swift build -c release --quiet --product json-typed
+../references
+case ${DIRECT_JSON:-} in
+none) unset DIRECT_JSON; echo "Without direct-json, as asked for." >&2 ;;
+"") echo "JSONComparison/Typed: set DIRECT_JSON to a clone of kemchenj/direct-json, or to \"none\" for a run that says it's without it." >&2; exit 2 ;;
+*) [[ -f $DIRECT_JSON/Package.swift ]] || { echo "JSONComparison/Typed: no package at DIRECT_JSON=$DIRECT_JSON" >&2; exit 2; } ;;
+esac
+if [[ ! -d ../../../swift-serialization ]]; then echo "JSONComparison/Typed: swift-serialization's clone is missing beside this repository" >&2; exit 2; fi
+if [[ ../.build-rust/release/libjson_references.a -nt .build/release/json-typed ]]; then rm -f .build/release/json-typed; fi
+swift build -c release -j 8 --quiet --product json-typed
 exec .build/release/json-typed "$@"

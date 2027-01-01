@@ -14,7 +14,7 @@ public import Bytes
 /// little-endian sizes: `bv41`, the decoded size, the encoded size, and a raw block (whose matches may reach
 /// back into earlier blocks); `bv4-`, a size, and that many stored bytes; and `bv4$`, the end.
 ///
-/// The decoder keeps no state and allocates nothing. Its loop copies literals and matches 16 bytes at a time
+/// The decoder keeps no state and allocates nothing. Its loop copies literals and matches in moves of 16 bytes
 /// while there's room past them in both buffers, and exactly near their ends. Malformed input throws; it never
 /// reads or writes outside the buffers.
 @safe
@@ -140,7 +140,7 @@ public struct LZ4Decoder: Sendable {
     /// `outputEnd`.
     ///
     /// The block ends where the input does, after a sequence's literals or its match. Literals and matches are
-    /// copied 16 bytes at a time while `inputLimit` and `outputLimit` (the ends of the buffers, at or past the
+    /// copied up to 64 bytes at a time while `inputLimit` and `outputLimit` (the ends of the buffers, at or past the
     /// block's) leave room for the overrun.
     ///
     /// - Parameters:
@@ -155,59 +155,86 @@ public struct LZ4Decoder: Sendable {
         base: UnsafeMutableRawPointer, output: UnsafeMutableRawPointer, outputEnd: UnsafeMutableRawPointer,
         outputLimit: UnsafeMutableRawPointer
     ) throws(BytesError) -> UnsafeMutableRawPointer {
-        // Unsafe: loads from the input, and copies into the output. Safe: each load is preceded by a check that
-        // it's before `inputEnd`, and each copy by one that it fits before `outputEnd`; wild copies run only while
-        // `inputFast` and `outputFast` (at most the limits less the overrun) leave room for what they write and
-        // read past the bytes copied; matches start at `base` or later (checked).
+        // Unsafe: loads from the input, and copies into the output. Safe: in the first loop as said there; in the second,
+        // each load is preceded by a check that it's before `inputEnd`, and each copy by one that it fits before
+        // `outputEnd`; wild copies run only while `inputWild` and `outputWild` (at most the limits less the overrun) leave
+        // room for what they write and read past the bytes copied. Matches start at `base` or later (checked).
         var ip = unsafe input
         var op = unsafe output
-        // Where the 16-byte copies may run: literals ending before `inputFast` and `outputFast`, matches before
-        // `outputFast`. Both are within the block, and leave room for the overrun in the buffers; with less room
+
+        // Sequences with room for their copies' overruns, whatever their lengths. Each starts before `inputFast`, 17 bytes
+        // before the input's end (a token, 14 literals and an offset; or the 16 bytes that the literals' move reads), and
+        // before `outputFast`: 32 bytes before `outputEnd` (14 literals and a match of 18), and `fastRoom`, 80, before
+        // `outputLimit`, for what the moves write past them. That's at most 38 bytes with short lengths (14, and
+        // `copyShortMatch`'s 24). A length with continuation bytes is checked first: its bytes must end before `outputFast`
+        // too, past which `copyLong` writes up to 63, and literals 66 bytes before the input's end (the 63 that `copyLong`
+        // reads past them, and an offset). A sequence that doesn't fit is left whole to the loop below, which finds the end
+        // or what's wrong with it. (With less room than that in a buffer, `inputFast` or `outputFast` is its start, and no
+        // sequence comes here.)
+        //
+        // Made for the branches it mispredicts, which cost more than its copies (CPU Counters: 36% of the cycles on mozilla
+        // before, 21% in liblz4): a short match's three moves whatever its length and offset, from 8 on, and long copies in
+        // steps of 64 bytes, which most need one of.
+        let inputFast = unsafe input + max(0, inputEnd - input - 17)
+        let outputFast = unsafe output + max(0, min(outputEnd - output - 32, outputLimit - output - Self.fastRoom))
+        while unsafe ip < inputFast && op < outputFast {
+            let token = Int(unsafe ip.load(as: UInt8.self))
+            var at = unsafe ip + 1
+            var target = unsafe op
+            var literalLength = token &>> 4
+            if likely(literalLength != 15) {
+                unsafe LZCopy.copy16(target, at)
+            } else {
+                try unsafe readLength(&literalLength, &at, inputEnd)
+                guard unsafe literalLength &+ 66 <= inputEnd - at && literalLength < outputFast - target else { break }
+                unsafe copyLong(target, at, literalLength)
+            }
+            // Past the literals and the offset. The next token's load waits for this one's through the literals' count alone:
+            // it's added last, to an address that didn't wait (a cycle less a sequence: 9% on dickens). Hidden from LLVM, which
+            // would add the constant after the count.
+            // Unsafe: the address of `at + 2`, within the input or its end (checked above), through an integer.
+            unsafe at = UnsafeRawPointer(bitPattern: optimizerBarrier(Int(bitPattern: at) &+ 2)).unsafelyUnwrapped + literalLength
+            unsafe target += literalLength
+            let offset = Int(UInt16(littleEndian: unsafe (at - 2).loadUnaligned(as: UInt16.self)))
+            // 1 through the bytes written: one unsigned comparison.
+            guard unsafe UInt(bitPattern: offset &- 1) < UInt(bitPattern: target - base) else { throw .invalidValue }
+            var matchLength = token & 15
+            if likely(matchLength != 15) {
+                matchLength &+= 4
+                unsafe copyShortMatch(target, offset: offset, count: matchLength)
+            } else {
+                try unsafe readLength(&matchLength, &at, inputEnd)
+                matchLength &+= 4
+                guard unsafe matchLength < outputFast - target else { break }
+                if likely(offset >= 16) {
+                    unsafe copyLong(target, UnsafeRawPointer(target - offset), matchLength)
+                } else {
+                    unsafe LZCopy.repeating(target, offset: offset, count: matchLength)
+                }
+            }
+            unsafe ip = at
+            unsafe op = target + matchLength
+        }
+
+        // The rest, every length checked: the last sequences, near the buffers' ends.
+        //
+        // Where the 16-byte copies may run: literals ending before `inputWild` and `outputWild`, matches before
+        // `outputWild`. Both are within the block, and leave room for the overrun in the buffers; with less room
         // than the overrun they're the buffer's start. The comparisons against them are strict, so that then no
-        // copy (not even an empty one, which still moves 16 bytes) takes the fast path: `ip` is never before the
-        // start. (With `<=`, empty literals near the end copied 16 bytes, and the shortcut wrote 46, past the
-        // output. Offsets from the buffers' starts, compared with `<=`, fixed it too, for 10–17% more
-        // instructions: the offsets were recomputed for every sequence.)
-        let inputFast = unsafe min(inputEnd, inputLimit - min(LZCopy.overrun, inputLimit - input))
-        let outputFast = unsafe min(outputEnd, outputLimit - min(LZCopy.overrun, outputLimit - output))
-        // The shortcut, lz4's own: a sequence of at most 14 literals and a match of at most 18 bytes, starting
-        // more than 32 bytes before `inputFast` and 48 before `outputFast`, is a token, a 16-byte literal move, an
-        // offset, and two 16-byte match moves (or the short-offset copy), with no other checks: its offset is
-        // in the input (14 literals end 17 bytes before `inputFast`), and its 32 bytes of match fit. (The buffer's
-        // start, the same way, when there's less room: then no sequence takes it.)
-        let inputShortcut = unsafe inputFast - min(32, inputFast - input)
-        let outputShortcut = unsafe outputFast - min(48, outputFast - output)
+        // copy (not even an empty one, which still moves 16 bytes) is a wild one: `ip` is never before the
+        // start. (With `<=`, empty literals near the end copied 16 bytes, past the output.)
+        let inputWild = unsafe min(inputEnd, inputLimit - min(LZCopy.overrun, inputLimit - input))
+        let outputWild = unsafe min(outputEnd, outputLimit - min(LZCopy.overrun, outputLimit - output))
         while true {
             guard unsafe ip < inputEnd else { return unsafe op } // The block ends after a match.
             let token = Int(unsafe ip.load(as: UInt8.self))
             unsafe ip += 1
-            // (Chaining shortcut sequences without the end check above cost 2–3% more instructions: LLVM laid
-            // the loop out worse.)
-            if likely(unsafe ip < inputShortcut && op < outputShortcut && token & 0xF0 != 0xF0 && token & 0x0F != 0x0F) {
-                let literalLength = token &>> 4
-                unsafe LZCopy.copy16(op, ip)
-                unsafe ip += literalLength
-                unsafe op += literalLength
-                let offset = Int(UInt16(littleEndian: unsafe ip.loadUnaligned(as: UInt16.self)))
-                unsafe ip += 2
-                guard unsafe UInt(bitPattern: offset &- 1) < UInt(bitPattern: op - base) else { throw .invalidValue }
-                let matchLength = token & 0x0F &+ 4
-                if likely(offset >= 16) {
-                    unsafe LZCopy.copy16(op, op - offset)
-                    unsafe LZCopy.copy16(op + 16, op + (16 &- offset))
-                } else {
-                    unsafe ZstdCopy.overlapping(op, offset: offset, count: matchLength)
-                }
-                unsafe op += matchLength
-                continue
-            }
-
             // Literals.
             var literalLength = token &>> 4
             if unlikely(literalLength == 15) {
                 try unsafe readLength(&literalLength, &ip, inputEnd)
             }
-            if likely(unsafe literalLength < inputFast - ip && literalLength < outputFast - op) {
+            if likely(unsafe literalLength < inputWild - ip && literalLength < outputWild - op) {
                 unsafe LZCopy.wild(op, ip, literalLength)
             } else {
                 guard unsafe literalLength <= inputEnd - ip else { throw .insufficientData }
@@ -232,13 +259,49 @@ public struct LZ4Decoder: Sendable {
             matchLength &+= 4
             // 1 through the bytes written: one unsigned comparison.
             guard unsafe UInt(bitPattern: offset &- 1) < UInt(bitPattern: op - base) else { throw .invalidValue }
-            if likely(unsafe matchLength < outputFast - op) {
+            if likely(unsafe matchLength < outputWild - op) {
                 unsafe LZCopy.match(op, offset: offset, count: matchLength)
             } else {
                 guard unsafe matchLength <= outputEnd - op else { throw .insufficientCapacity }
                 unsafe LZCopy.exactMatch(op, offset: offset, count: matchLength)
             }
             unsafe op += matchLength
+        }
+    }
+
+    /// The room the fast loop leaves before the output's limit for what a sequence's copies write past its bytes: 64 less one
+    /// (``copyLong(_:_:_:)``) and 17 to spare. Its own, not ``LZCopy/overrun``, which other decoders and the callers' slack
+    /// rely on.
+    static var fastRoom: Int { 80 }
+
+    /// Copies `count` bytes 64 at a time: at least 64, and up to 63 past `count` (both reading and writing). The source is in
+    /// another buffer, or starts 16 or more bytes before the destination: each 16 bytes are stored before the next are
+    /// loaded, which may be among them.
+    @inline(__always)
+    static func copyLong(_ destination: UnsafeMutableRawPointer, _ source: UnsafeRawPointer, _ count: Int) {
+        // Unsafe: 16-byte moves. Safe: the fast loop leaves 63 bytes of room past both.
+        var index = 0
+        repeat {
+            unsafe LZCopy.copy16(destination + index, source + index)
+            unsafe LZCopy.copy16(destination + (index &+ 16), source + (index &+ 16))
+            unsafe LZCopy.copy16(destination + (index &+ 32), source + (index &+ 32))
+            unsafe LZCopy.copy16(destination + (index &+ 48), source + (index &+ 48))
+            index &+= 64
+        } while index < count
+    }
+
+    /// Copies a match of 4 to 18 bytes, from 1 or more back: up to 24 bytes written.
+    @inline(__always)
+    static func copyShortMatch(_ destination: UnsafeMutableRawPointer, offset: Int, count: Int) {
+        // Unsafe: moves within the output. Safe: the match starts in the output (checked), each move reads only bytes
+        // already written, and the fast loop leaves room for 24 bytes.
+        if likely(offset >= 8) {
+            let source = unsafe destination - offset
+            unsafe ZstdCopy.copy8(destination, source)
+            unsafe ZstdCopy.copy8(destination + 8, source + 8)
+            unsafe (destination + 16).storeBytes(of: (source + 16).loadUnaligned(as: UInt16.self), as: UInt16.self)
+        } else {
+            unsafe ZstdCopy.overlapping(destination, offset: offset, count: 24)
         }
     }
 

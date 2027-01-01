@@ -129,6 +129,9 @@ extension Sys {
         return result
     }
 
+    /// Whether a write past a file's end leaves what's between to be read as zeros, and doesn't write them, as vfat and exFAT do.
+    static func leavesGaps(_ descriptor: Int32) -> Bool { VolumeKind(descriptor) == .local }
+
     /// Whether `descriptor` is on vfat or exFAT, whose missing operations (hard and symbolic links, special files) Linux
     /// answers `EPERM` where Darwin answers `ENOTSUP`.
     static func isFAT(_ descriptor: Int32) -> Bool {

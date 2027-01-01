@@ -89,6 +89,9 @@ simdjson 5.5, yyjson 0.13, glaze 9.1, sonic-rs 0.5.12, serde_json 1.0.157, each 
 | `lines`: JSON Lines, one core | **2.49** | simdjson 2.27 | simdjson has a second thread; from pieces of 64 KB, 1.83 |
 | `lines`, 50 MB, all ten cores | **18.2** | | 7.0 times one core |
 
+(2026-12-30: simdjson's second thread was **not** on in these runs, though the row says it has one: simdjson.h uses it only when compiled with `-pthread`, which this package didn't say. So that row is one thread against
+one thread. Now both are measured, as `simdjson` and `simdjson, 2 threads`.)
+
 Against direct-json, typed reading is 1.7 times as fast on `twitter`, 1.5 on `citm_catalog`, and 2.5 on `canada`, and with members shuffled 1.4 and 1.2; typed writing 1.7 to 3.2 times.
 
 Where others are faster:
@@ -100,7 +103,9 @@ Where others are faster:
 
 What's compared:
 
-- **Every sum and result is compared** between parsers. All writers are measured by one byte count, the text without blanks.
+- **Every sum and result is compared** between parsers. (2026-12-30: not by the program, which compared nothing but how much writers wrote, and not all of them were the same. `visitor`'s sum lacked one for each string and number,
+  which is no work to speak of; glaze wrote control characters as they are, which isn't JSON, in `gsoc-2018` and `semanticscholar-corpus`; and what serde_json and sonic-rs wrote of types and serde_json of values had been read by serde_json, which is
+  often a double beside the nearest and so takes more digits to write. All of it is right now, and the program ends if parsers differ in anything they read or write.) All writers are measured by one byte count, the text without blanks.
 - **`validate` isn't the same check for all.** sonic-rs and serde_json do it by reading a value and ignoring it, which isn't all of the grammar: their answers for 1,430 damaged texts differ from the grammar's 47 and 18 times, and serde_json accepts text that
   isn't UTF-8. (The section below calls them the same work: they aren't.) simdjson's column is its first stage, which finds tokens and doesn't check what they say.
 - **Public texts flatter whoever guesses.** They repeat, and the harness repeats them: branch predictors learn them. `varied` and `shuffled` (`Tools/test-data fetch json-varied`) are records of varied lengths, with members in one order or any;
@@ -326,6 +331,8 @@ simdjson 5.5, yyjson 0.13, glaze 9.1, sonic-rs 0.5.12, serde_json 1.0.157, each 
 | `walk`: every value found and read | 1.29 | yyjson **1.80** | 0.72 times as fast |
 | Types, by swift-serialization's macros (`Typed`) | 0.91 | glaze **1.46** | 0.63 times as fast; the fastest of Swift's |
 | Types, by `Decodable` | 0.46 | | 3.5 times JSONDecoder's 0.133 |
+
+(2026-12-30: simdjson's second thread was **not** on here, for want of `-pthread`: `lines` is one thread against one thread, and JSONStream's place behind is by that measure.)
 
 What that comes from:
 

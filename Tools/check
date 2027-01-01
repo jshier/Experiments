@@ -197,8 +197,14 @@ if wants tests; then
         log="$output/$package-build.txt" start=$SECONDS
         (cd "$root/$package" && swift build --build-tests ${jobs[@]+"${jobs[@]}"} ${prebuilt[@]+"${prebuilt[@]}"}) > "$log" 2>&1 < /dev/null
         rc=$? details=''
-        # (A dependency's warnings aren't ours.)
-        if LC_ALL=C grep -aE '(warning|error):' "$log" | LC_ALL=C grep -aqvE '/\.build[^/]*/checkouts/'; then
+        # (A dependency's warnings aren't ours: one that was downloaded, or a package outside the repository.)
+        if ROOTS="$root:$(cd "$root" && pwd -P)" LC_ALL=C perl -ne '
+            BEGIN { @roots = split /:/, $ENV{ROOTS} }
+            s/\e\[[0-9;]*m//g;
+            next if !/(warning|error):/ || m{/\.build[^/]*/checkouts/} || /^[\s|]*[`|]- /;
+            next if m{^(/[^:]+):\d+:} && !grep { index($1, "$_/") == 0 } @roots;
+            $found = 1;
+            END { exit !$found }' "$log"; then
             [[ $rc != 0 ]] || details="warnings"
             rc=1
         fi
@@ -244,12 +250,15 @@ if [[ ${#bundles[@]} -gt 0 ]]; then
     [[ -f "$weights" ]] || : > "$weights"
     cat "$output"/*.weight "$weights" 2> /dev/null | perl -F'\t' -lane 'print unless $seen{"$F[0]\t$F[1]"}++' > "$weights.$$" && mv -f "$weights.$$" "$weights"
 fi
+# (They take a minute, or three with a build. A connection that a firewall asks the user about waits for ever.)
+limit="${CHECK_TIME_LIMIT:-600}"
 for other in ${others[@]+"${others[@]}"}; do
     package="${other%%|*}" command="${other#*|}" log="$output/${other%%|*}-tests.txt" start=$SECONDS
     files="$(files_directory)" || exit 2
     # shellcheck disable=SC2086 # The command's words.
-    (cd "$root/$package" && EXPERIMENTS_TEST_DIRECTORY="$files" $command) > "$log" 2>&1 < /dev/null
+    with_timeout "$limit" env -C "$root/$package" EXPERIMENTS_TEST_DIRECTORY="$files" $command > "$log" 2>&1 < /dev/null
     rc=$? details="$(LC_ALL=C grep -aoE 'Test run with .*' "$log" | paste -s -d ';' -)"
+    [[ $rc != 124 ]] || details="stopped after $limit s; $details"
     left="$(leftovers "$files" "$log")" || { rc=1; details="$left; $details"; }
     report "$rc" "$package" tests $((SECONDS - start)) "$details" "$log"
 done
@@ -265,7 +274,12 @@ if wants thresholds; then
         filter="$(cd "$directory/Thresholds" && printf '%s\n' *.json | perl -ne 's/\.p\d+\.json$//; s/^[^.]*\.//; chomp; $_ = quotemeta; s/_/./g; push @n, $_; END { print "(", join("|", @n), ")" }')"
         targets=()
         while IFS= read -r target; do targets+=(--target "$target"); done < <(cd "$directory/Thresholds" && printf '%s\n' *.json | sed 's/\..*//' | sort -u)
-        (cd "$directory" && swift package --disable-sandbox benchmark thresholds check "${targets[@]}" --filter "$filter") > "$log" 2>&1 < /dev/null
+        runner=()
+        if [[ -f "$root/$package/.swift-toolchain" ]]; then
+            "$TOOLS_DIR/toolchain" "$root/$package" env > /dev/null 2>&1 || { note "$package: its toolchain ($(cat "$root/$package/.swift-toolchain")) isn't installed: thresholds not checked"; continue; }
+            runner=("$TOOLS_DIR/toolchain" "$root/$package" --)
+        fi
+        (cd "$directory" && ${runner[@]+"${runner[@]}"} swift package --disable-sandbox benchmark thresholds check "${targets[@]}" --filter "$filter") > "$log" 2>&1 < /dev/null
         rc=$?
         expected="$(find "$directory/Thresholds" -name '*.json' | wc -l | tr -d ' ')"
         ran="$(LC_ALL=C tr '\r' '\n' < "$log" | LC_ALL=C grep -aoE '\| [A-Za-z0-9]+:[^|]*$' | sed 's/ *$//' | sort -u | wc -l | tr -d ' ')"

@@ -99,7 +99,7 @@ struct ReadTuning: ParsableArguments, Sendable {
     @Option(help: "Streams decoded at once, a task each: the Apple formats' segments, compressed streams' blocks, RAR's streams, 7z's folders, ZIP's entries when verifying. Default: every core when nothing is written; writing, as many as the format, the volume, and the machine can keep busy.")
     var decoders: Int?
 
-    @Option(help: "Decoded segments held beyond one per decoder and writer: 8 extracting, twice the decoders printing (cat), three times verifying, listing, or decrypting.")
+    @Option(help: "Decoded segments held beyond one per decoder and writer: 8 extracting, else twice the decoders (three times for an .aea with more than 16).")
     var extraBuffers: Int?
 
     @Option(help: "How segments are read: positioned reads (read) or a mapping (map). Default: a mapping, positioned reads for an encrypted archive or one on a volume where a mapping can fault (FAT, exFAT, network).")

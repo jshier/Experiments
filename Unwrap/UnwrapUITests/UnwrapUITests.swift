@@ -152,6 +152,54 @@ extension UnwrapUITests {
         }
     }
 
+    /// The inspector's toolbar, customized as a person does. (A toolbar of the tests' own, `-InspectorToolbar`, so that the person's arrangement
+    /// isn't touched; mise.toml's run_ui removes it.)
+    @MainActor
+    @Suite(.serialized, .appSession(opening: "tree-ditto.zip", as: .inspect, arguments: ["-InspectorToolbar", "UITests"]))
+    struct InspectorToolbarTests {
+        @Test func `a button dragged out of the toolbar is gone, and its command stays`() throws {
+            let inspector = try AppSession.require().app.inspector
+            try #require(inspector.waitUntilRead(entries: InspectorTests.entries), "status: \(inspector.status.descriptionIfPresent)")
+            try #require(inspector.outlineToggle.exists && inspector.extractButton.exists && inspector.searchField.exists)
+            attachPicture(of: inspector, named: "Icons")
+            // Where they are, before the sheet shows others like them.
+            let outlineToggle = inspector.outlineToggle.frame, searchField = inspector.searchField.frame
+
+            inspector.choose("Customize Toolbar…", in: "View")
+            try #require(inspector.customizationSheet.appears(), "no sheet")
+            attachPicture(of: inspector, named: "Customizing")
+            inspector.dragOutOfToolbar(itemAt: outlineToggle)
+            inspector.dragOutOfToolbar(itemAt: searchField)
+            inspector.customizationSheet.popUpButtons.firstMatch.click()
+            inspector.app.application.menuItems["Icon and Text"].click()
+            inspector.customizationSheet.buttons["Done"].click()
+            try #require(inspector.customizationSheet.disappears())
+            attachPicture(of: inspector, named: "Icons and text, two items fewer")
+            #expect(inspector.outlineToggle.disappears(), "\(inspector.toolbar.descriptionIfPresent)")
+            #expect(inspector.searchField.disappears(), "\(inspector.toolbar.descriptionIfPresent)")
+            #expect(inspector.extractButton.exists, "\(inspector.toolbar.descriptionIfPresent)")
+
+            // ⌘L without the button, and the menu's command.
+            #expect(inspector.showOutline())
+            inspector.choose("Hide Outline", in: "View")
+            #expect(inspector.outline.disappears())
+            // ⌘F brings the search field back.
+            inspector.app.application.typeKey("f", modifierFlags: .command)
+            try #require(inspector.searchField.appears(), "\(inspector.toolbar.descriptionIfPresent)")
+            inspector.searchField.typeText("long-names")
+            #expect(inspector.waitForMatches(1), "status: \(inspector.status.descriptionIfPresent)")
+            inspector.clearSearch()
+            #expect(inspector.waitUntilNotSearching())
+        }
+
+        private func attachPicture(of inspector: InspectorWindow, named name: String) {
+            let picture = XCTAttachment(screenshot: inspector.app.application.windows.firstMatch.screenshot())
+            picture.name = name
+            picture.lifetime = .keepAlways
+            XCTContext.runActivity(named: name) { $0.add(picture) }
+        }
+    }
+
     /// A password-protected Apple archive (profile 5) opened in the inspector.
     @MainActor
     @Suite(.serialized, .appSession(opening: "tree-p5-none-4m.aea", as: .inspect))

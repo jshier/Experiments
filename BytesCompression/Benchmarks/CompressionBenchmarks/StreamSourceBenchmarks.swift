@@ -137,6 +137,11 @@ enum StreamSourceFixtures {
         case "lz4":
             let compressed = StreamedFormatFixtures.lz4Frame(original, ["-B5"], key: "stream-source-mixed51-\(megabytes)MiB")
             return StreamSourceFixture(original: original, compressed: compressed, format: .lz4Frame)
+        // `lz4`'s default from 1.12 on: one frame of 256 KiB blocks that refer to the one before, with a content checksum.
+        // Decoded in order, its reading and hashing on tasks beside it (`HashedLZ4Source`).
+        case "lz4 linked":
+            let compressed = StreamedFormatFixtures.lz4Frame(original, ["-B5", "-BD", "--single-thread"], key: "stream-source-mixed51-\(megabytes)MiB")
+            return StreamSourceFixture(original: original, compressed: compressed, format: .lz4Frame)
         // A streaming writer's shape: 4 KiB blocks in a frame whose header says 4 MiB (`lz4 -B4096`'s blocks, its
         // header's block size made 4 MiB and its checksum byte to match), decoded in runs of 4 MiB by what each block
         // can decode to, not one block a run by the header's maximum.
@@ -161,9 +166,9 @@ enum StreamSourceFixtures {
 /// and `lz4 -B5` (one frame of 256 KiB blocks), each decoded in parallel (`ParallelStreamSource`, every core) and in
 /// order (`StreamBlockSource`), at 8 and 32 MiB, and at the smallest size each decodes in parallel through `make`
 /// (``StreamSourceFixtures/smallMegabytes(_:)``: a few units, where decoders a stream doesn't need showed); and, at
-/// 32 MiB, `.lz4` of 4 KiB blocks in a frame of 4 MiB ones. Setup checks every block against the input.
+/// 32 MiB, `.lz4` of 4 KiB blocks in a frame of 4 MiB ones, and at both of 256 KiB blocks that refer to the one before. Setup checks every block against the input.
 func registerStreamSourceBenchmarks() {
-    let small = ExternalTool.locate("lz4") != nil ? [("lz4 4 KiB blocks", [32])] : []
+    let small = ExternalTool.locate("lz4") != nil ? [("lz4 4 KiB blocks", [32]), ("lz4 linked", [8, 32])] : []
     for (format, sizes) in StreamSourceFixtures.formats.map({ ($0, [StreamSourceFixtures.smallMegabytes($0), 8, 32]) }) + small {
         for megabytes in sizes {
             let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }
@@ -177,7 +182,7 @@ func registerStreamSourceBenchmarks() {
                 } setup: {
                     let fixture = fixture.value
                     if parallel {
-                        precondition(fixture.source(parallel: true) is ParallelStreamSource<MemoryFileStage>, "\(name): not decoded in parallel")
+                        precondition(!(fixture.source(parallel: true) is StreamBlockSource<MemoryFileStage>), "\(name): not decoded in parallel")
                     }
                     let (count, matches) = await fixture.decode(parallel: parallel, checked: true)
                     precondition(count == fixture.original.count && matches, "\(name): wrong result")
@@ -206,6 +211,24 @@ func registerStreamSourceAllocationBenchmarks() {
                 }
             } setup: {
                 let fixture = fixture.value
+                let (count, matches) = await fixture.decode(parallel: true, decoders: decoders, checked: true)
+                precondition(count == fixture.original.count && matches, "\(name): wrong result")
+            }
+        }
+    }
+    // Linked blocks: three tasks, whatever the cores and the size.
+    if ExternalTool.locate("lz4") != nil {
+        for megabytes in [8, 32] {
+            let fixture = Lazy { StreamSourceFixtures.fixture("lz4 linked", megabytes: megabytes) }
+            let name = "Allocations:Stream_lz4_linked_\(megabytes)MiB"
+            Benchmark(name, configuration: StreamSourceFixtures.allocations) { (benchmark: Benchmark) async in
+                let fixture = fixture.value
+                for _ in benchmark.scaledIterations {
+                    await blackHole(fixture.decode(parallel: true, decoders: decoders))
+                }
+            } setup: {
+                let fixture = fixture.value
+                precondition(!(fixture.source(parallel: true) is StreamBlockSource<MemoryFileStage>), "\(name): decoded on one task")
                 let (count, matches) = await fixture.decode(parallel: true, decoders: decoders, checked: true)
                 precondition(count == fixture.original.count && matches, "\(name): wrong result")
             }

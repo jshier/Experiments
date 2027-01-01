@@ -72,6 +72,7 @@ fn main() {
             let is = is_same(&image, &file);
             let size = file.len();
             let (mut best, mut rounds, mut spent) = (u128::MAX, 0, 0);
+            let least_rounds = if budget == 0 { 1 } else { 5 };
             let before = counts();
             loop {
                 file.clear();
@@ -79,7 +80,7 @@ fn main() {
                 file = encode(&image, level, pool, file).unwrap();
                 let time = start.elapsed().as_nanos();
                 best = best.min(time); spent += time; rounds += 1;
-                if spent >= budget { break }
+                if spent >= budget && rounds >= least_rounds { break }
             }
             let after = counts();
             println!("{name}\t{path}\t{}\t{}\t{}\t{best}\t{}\t{}\t{size}\t{}", image.width, image.height, image.pixels.len(), (after.0 - before.0) / rounds, (after.1 - before.1) / rounds,

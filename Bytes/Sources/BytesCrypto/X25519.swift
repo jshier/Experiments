@@ -149,7 +149,7 @@ public enum X25519 {
     /// X25519(scalar, 9): a public key. The point with u = 9 is Ed25519's base point on the other form of the curve (RFC 7748,
     /// 4.1: u = (1 + y)/(1 − y)), whose multiples are in a table.
     ///
-    /// The scalar is taken mod L, the base point's order: clamped, it's too large for the windows' digits.
+    /// The scalar is taken mod L, the base point's order: clamped, it has more bits than the comb has digits for.
     static func multiplyBase(by scalar: InlineArray<4, UInt64>) -> InlineArray<4, UInt64> {
         let point = Ed25519.multiplyBase(by: Ed25519.Scalar(reducing: clamped(scalar)).canonicalWords)
         return ((point.z + point.y) * (point.z - point.y).inverted).canonicalWords

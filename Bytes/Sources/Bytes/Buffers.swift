@@ -667,6 +667,14 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     @discardableResult
     public mutating func compact() -> Bool {
         guard _start > 0 else { return false }
+        _moveToFront()
+        return true
+    }
+
+    /// The work of ``compact()``, out of line: it's rare, and inlined into every ``fill(_:)`` it kept those from being inlined themselves (the nine-byte
+    /// header of an HTTP/2 frame took 100 instructions more).
+    @usableFromInline @inline(never)
+    mutating func _moveToFront() {
         _noteEnd()
         let count = _end &- _start
         // Unsafe: `memmove` within the allocation. Safe: both ranges are inside it, and `copyMemory` allows
@@ -674,7 +682,6 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
         unsafe _base!.copyMemory(from: _base!.advanced(by: _start), byteCount: count)
         _start = 0
         _end = count
-        return true
     }
 
     /// Appends what `body` writes to an output span over the free space at the end. First compacts if less
@@ -726,7 +733,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     /// - Throws: What `body` throws; then nothing is added.
     /// - Precondition: `byteCount` is at most the free space (after compacting); `written` is at most the span's
     ///   size, and `body` leaves the span it was given in place.
-    @export(implementation)
+    @export(implementation) @inline(__always)
     public mutating func withFreeCapacity<R: ~Copyable, E: Error>(
         byteCount: Int? = nil, _ body: (inout MutableRawSpan, _ written: inout Int) throws(E) -> R
     ) throws(E) -> R {

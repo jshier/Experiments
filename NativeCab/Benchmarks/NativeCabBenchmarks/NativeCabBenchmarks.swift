@@ -83,7 +83,7 @@ let benchmarks: @Sendable () -> Void = {
                     metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                     warmupIterations: 1, maxDuration: .seconds(3), maxIterations: cores.iterations(10),
                     // Counts follow the workers and writers that start.
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: 12)])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: 7)])],
                     setup: { Fixtures.removeOutput() }, teardown: { Fixtures.removeOutput() }
                 )
             ) { benchmark in

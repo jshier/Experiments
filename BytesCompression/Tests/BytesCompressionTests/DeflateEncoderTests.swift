@@ -147,6 +147,22 @@ func encodeStreaming(_ data: [UInt8], format: DeflateFormat, level: Int, chunk: 
         }
     }
 
+    /// Long searches, then hardly any, and again: the positions move from one of the encoder's tables to the other and back, and nothing is forgotten on the way
+    /// (the sizes are those of an encoder with a single table).
+    @Test(arguments: [(5, 47809), (6, 47648), (7, 47641), (9, 47440)])
+    func movedPositionsAreAllFound(level: Int, byteCount: Int) {
+        var generator = SplitMix64(seed: 7), data: [UInt8] = []
+        for section in 0..<4 {
+            for _ in 0..<80000 {
+                let value = generator.next()
+                data.append(section % 2 == 0 ? UInt8(97 + value % 4) : value % 700 == 0 ? UInt8(value >> 32 & 0xFF) : 0)
+            }
+        }
+        let compressed = encodeAll(data, format: .raw, level: level)
+        #expect(compressed.count == byteCount)
+        #expect(zlibDecompress(compressed, format: .raw) == .decoded(data))
+    }
+
     @Test func incompressibleDataIsStored() {
         let random = samples()[3].bytes
         let compressed = encodeAll(random, format: .raw, level: 6)

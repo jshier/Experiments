@@ -279,6 +279,15 @@ Decided 2026-12-19 after an adversarial review of the inspector's plan; open ite
   wasn't drawn), veils the rest, and outlines matches; the outline shows matches and their folders (at most 2,000
   rows). The zoom before a search is remembered when the query goes from empty to non-empty and restored on clearing
   only if the map is still at the search's; the selection is kept. Return selects the top-most matches.
+- **The toolbar** is AppKit's (`InspectorToolbar`, an `NSToolbar`): every item has an SF Symbol and a name, and the person
+  chooses icons, icons and text, or text, and adds, removes, and moves items (View › Customize Toolbar…). AppKit saves that
+  for all inspector windows. SwiftUI's `toolbar(id:)` forgets the arrangement beside a split view or a search field
+  (`LESSONS.md`, 2026-12-31). Extract's label stays the same whatever is selected; its help tag and VoiceOver label say what it
+  extracts. The items follow the store through one `Observations` loop a window.
+- **Every command is in the menu bar too** (`InspectorCommands`: File › Extract ⌘E, Edit › Find ⌘F, View › Show Outline ⌘L,
+  Enclosing Folder ⌘↑, Color By), and the shortcuts belong to the menus: a button that was taken out of the toolbar has
+  none. They act on the main window's inspector (`MainInspector`, told by `HostedWindow`). Find puts the search field back if
+  it was taken out.
 - **Types take the mode**: an extensionless regular file with an execute bit is Programs & Libraries (Mach-O
   binaries, 42% of Xcode's bytes, were otherwise Other). A single gzip file of unknown size is one rectangle labelled
   "size unknown"; empty and link-only archives get an empty state; encrypted ZIPs (and 7z with encrypted headers) ask

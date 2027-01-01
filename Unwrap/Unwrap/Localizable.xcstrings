@@ -602,7 +602,7 @@
       }
     },
     "extract" : {
-      "comment" : "Inspector context menu: expands the chosen items beside the archive.\nVoiceOver action on a file in the map: expands it beside the archive.",
+      "comment" : "Inspector toolbar button and context menu: expands the chosen items beside the archive.\nVoiceOver action on a file in the map: expands it beside the archive.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
@@ -650,13 +650,13 @@
       }
     },
     "inspectorColorBy" : {
-      "comment" : "Inspector toolbar: label of the picker choosing what the map's colors show.",
+      "comment" : "Inspector toolbar and View menu: label of the picker choosing what the map's colors show.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Color by"
+            "value" : "Color By"
           }
         }
       }
@@ -734,7 +734,7 @@
       }
     },
     "inspectorExtractAll" : {
-      "comment" : "Inspector toolbar button with nothing selected: expands the whole archive.",
+      "comment" : "File menu command, and the toolbar button's VoiceOver label, with nothing selected in the inspector: expands the whole archive.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
@@ -746,19 +746,19 @@
       }
     },
     "inspectorExtractHelp" : {
-      "comment" : "Help tag of the inspector's Extract button.",
+      "comment" : "Help tag of the inspector's Extract button. The argument is what it extracts: the title of the menu's command, such as “Extract 3 Items”.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Expand beside the archive"
+            "value" : "%(title)@, beside the archive"
           }
         }
       }
     },
     "inspectorExtractItem" : {
-      "comment" : "Inspector toolbar button with one item selected: expands it beside the archive.",
+      "comment" : "File menu command, and the toolbar button's VoiceOver label, with one item selected in the inspector: expands it beside the archive.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
@@ -770,7 +770,7 @@
       }
     },
     "inspectorExtractItems" : {
-      "comment" : "Inspector toolbar button with several items selected. The variable is how many.",
+      "comment" : "File menu command, and the toolbar button's VoiceOver label, with several items selected in the inspector. The variable is how many.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
@@ -813,6 +813,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%(count)lld smaller items grouped"
+          }
+        }
+      }
+    },
+    "inspectorHideOutline" : {
+      "comment" : "View menu command: hides the inspector's outline.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide Outline"
           }
         }
       }
@@ -953,6 +965,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Search names"
+          }
+        }
+      }
+    },
+    "inspectorShowOutline" : {
+      "comment" : "View menu command: shows the archive's folders and files as an outline beside the map.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show Outline"
           }
         }
       }

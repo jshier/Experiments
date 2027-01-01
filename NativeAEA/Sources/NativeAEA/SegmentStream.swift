@@ -72,7 +72,7 @@ extension AEAArchive {
         let decoders = options.decoders(for: format, into: heldBuffers > 0 ? .files : .memory, checked: true)
         return ParallelBlockDecoder(
             stage: stage, blocks: range ?? 0..<segments.count, format: format, blockCapacity: rootHeader.segmentSize, decoders: decoders,
-            extraBuffers: options.resolvedExtraBuffers(held: heldBuffers, decoders: decoders), heldBuffers: heldBuffers,
+            extraBuffers: options.resolvedExtraBuffers(held: heldBuffers, decoders: decoders, ofSegments: true), heldBuffers: heldBuffers,
             consumerBuffers: consumerBuffers, heldUntilActivated: heldUntilActivated, scratchCapacity: scratch,
             carryCapacity: carryCapacity, budget: options.resolvedBufferBudget(held: heldBuffers)
         )

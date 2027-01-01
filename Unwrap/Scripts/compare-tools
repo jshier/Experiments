@@ -1,0 +1,28 @@
+#!/bin/bash
+# compare-tools — builds the tools that compare-cli measures against and Homebrew doesn't have, at the releases named here.
+#
+# usage: Scripts/compare-tools
+#
+# Into ~/Scratch/compare-tools.noindex: ripunzip (Google's, every core), xaea (Xcode's .aea), lbzip2 (every core on any .bz2), rapidgzip (every core on
+# any .gz; a wheel of PyPI's, whose Python takes some 0.1 s to start). What's there already is left. Downloads from GitHub, crates.io, and PyPI.
+#
+# Needs: cargo, uv, git, autoconf, automake (brew).
+set -euo pipefail
+dir="$HOME/Scratch/compare-tools.noindex"
+mkdir -p "$dir/logs"
+for tool in cargo uv git autoreconf automake; do command -v "$tool" > /dev/null || { echo "compare-tools: needs $tool (brew)" >&2; exit 2; }; done
+have() { [ -x "$dir/$1" ] && echo "$1 is there"; }
+have ripunzip/bin/ripunzip || cargo install --quiet --locked --root "$dir/ripunzip" --git https://github.com/google/ripunzip --tag v2.0.4 ripunzip
+have xaea/bin/xaea || cargo install --quiet --locked --root "$dir/xaea" --git https://github.com/timsutton/xaea --tag v0.3.2
+have rapidgzip/bin/rapidgzip || { uv venv --quiet "$dir/rapidgzip" && uv pip install --quiet --python "$dir/rapidgzip/bin/python" rapidgzip==0.17.0; }
+have lbzip2/bin/lbzip2 || {
+    [ -d "$dir/gnulib" ] || git clone --quiet --depth 1 https://github.com/coreutils/gnulib "$dir/gnulib"
+    [ -d "$dir/lbzip2-src" ] || git clone --quiet --depth 1 --branch v2.5 https://github.com/kjn/lbzip2 "$dir/lbzip2-src"
+    cd "$dir/lbzip2-src"
+    # Of 2014: today's gnulib asks for a newer autoconf, and declares no xalloc_die where a program has its own.
+    perl -pi -e 's/AC_PREREQ\(\[2\.63\]\)/AC_PREREQ([2.64])/' configure.ac
+    printf '_Noreturn void xalloc_die(void);\n' > "$dir/die.h"
+    flags="-O3 -mcpu=native -DNDEBUG -include $dir/die.h"
+    { PATH="$dir/gnulib:$PATH" ./build-aux/autogen.sh && ./configure --quiet --prefix="$dir/lbzip2" && make -j4 CFLAGS="$flags" && make install CFLAGS="$flags"; } > "$dir/logs/lbzip2.log" 2>&1 ||
+        { echo "compare-tools: lbzip2 didn't build ($dir/logs/lbzip2.log)" >&2; exit 1; }
+}

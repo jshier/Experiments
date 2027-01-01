@@ -1,5 +1,215 @@
 # Results
 
+## 2026-12-31: everyone again, on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2.7)
+
+`./compare --rounds 3`, two passes, the best of each pass's rounds; the first is shown (of 805 figures 789 are within 10% of the second's, 760 within 5%). The versions are those of the 28th. What it says is what it said on the M1 Max ("What we lose, and why" below holds for each row lost), with times mostly 15 to 50% lower for everybody, and these differences:
+
+- **Over TLS with one small message in flight our clients aren't the cheapest any more.** Twelve rounds in turn: 7.80 µs of CPU, fastwebsockets 7.40, tokio-websockets 7.48 (on the M1 Max 9.1, 11.2, and 11.9), and 3% fewer messages a second. Ours still needs the fewest
+  instructions (56 K; 59 and 60 K). 85% of its time is `recvfrom` and `sendto`; of the 1.2 µs that are its own, exclusivity checks on `SecureState` are a tenth. With 64 in flight ours needs 0.14 µs to their 2.8 (tokio-tungstenite, next, 0.26), and 1 MB costs it 16% less than anybody.
+- **uWebSockets' server uses 6 to 7% less CPU for an echo** with one message in flight (6.0 µs to 6.4), 2 to 7% less at 1,000 connections, and the same with 64 in flight. For 1 MB ours uses 14% less.
+- An idle connection takes 1.1 KB, uWebSockets' 0.2, the others' 6 to 144.
+- In memory ours is the fastest in 26 of 40 rows (22 then).
+
+### In memory, 2026-12-31
+
+In memory: ns and (instructions) a message. Of a server's sends, HTTPBytes in place, fastwebsockets, and tokio-websockets leave the payload where it is (a header and a reference); the others copy it.
+
+| Work | Size | HTTPBytes | HTTPBytes, in place | uWebSockets | sockudo-ws | fastwebsockets | tungstenite | tokio-websockets | ws (Node) |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| client receives, binary | 16 B | 2.4 (36.0) | | **2.0** (49.0) | 9.3 (180) | 16.9 (366) | 14.3 (334) | 26.2 (335) | 97.9 |
+| client receives, binary | 125 B | 2.4 (36.0) | | **2.1** (49.0) | 9.6 (180) | 18.8 (399) | 17.6 (374) | 31.8 (359) | 92.5 |
+| client receives, binary | 1 KB | 2.7 (46.0) | | **2.1** (59.0) | 9.5 (192) | 45.0 (778) | 67.9 (736) | 42.0 (599) | 181 |
+| client receives, binary | 16 KB | **2.2** (74.0) | | 2.9 (86.0) | 10.6 (237) | 329 (5113) | 1442 (7483) | 254 (3629) | 181 |
+| client receives, binary | 1 MB | 13.1 (879) | | **5.2** (594) | 31.2 (1137) | 42.4 K (464.3 K) | 22.8 K (287.6 K) | 17.3 K (198.0 K) | 1471 |
+| client receives, text | 16 B | 3.0 (88.0) | | **2.5** (78.0) | 11.9 (284) | 19.8 (471) | 17.6 (440) | 27.6 (479) | 108 |
+| client receives, text | 125 B | **3.8** (82.0) | | 6.8 (189) | 11.9 (275) | 23.7 (497) | 22.5 (541) | 30.4 (497) | 111 |
+| client receives, text | 1 KB | **9.5** (248) | | 25.8 (718) | 17.3 (393) | 51.5 (982) | 63.3 (1325) | 45.9 (872) | 151 |
+| client receives, text | 16 KB | **152** (2916) | | 390 (10.3 K) | 167 (3078) | 466 (7957) | 998 (15.8 K) | 374 (6511) | 309 |
+| client receives, text | 1 MB | **9557** (173.0 K) | | 24.6 K (656.0 K) | 10.0 K (181.4 K) | 60.1 K (752.3 K) | 37.9 K (811.9 K) | 23.5 K (378.3 K) | 11.9 K |
+| server receives, binary | 16 B | 3.0 (64.0) | | **2.2** (81.0) | 11.2 (266) | 22.1 (476) | 17.9 (450) | 27.6 (460) | 157 |
+| server receives, binary | 125 B | 3.8 (82.0) | | **3.4** (87.0) | 13.9 (329) | 27.7 (566) | 22.3 (531) | 30.3 (532) | 161 |
+| server receives, binary | 1 KB | 19.3 (253) | | **19.0** (288) | 31.3 (518) | 64.0 (1027) | 56.3 (957) | 54.0 (976) | 205 |
+| server receives, binary | 16 KB | **244** (2569) | | 290 (3195) | 256 (3273) | 586 (7767) | 872 (10.1 K) | 528 (8819) | 504 |
+| server receives, binary | 1 MB | **15.2 K** (156.7 K) | | 16.4 K (197.2 K) | 15.3 K (181.5 K) | 29.3 K (363.4 K) | 35.6 K (451.5 K) | 29.9 K (525.9 K) | 25.1 K |
+| server receives, text | 16 B | **2.5** (78.0) | | 3.2 (108) | 15.7 (370) | 28.7 (581) | 22.6 (556) | 28.9 (602) | 171 |
+| server receives, text | 125 B | **4.0** (115) | | 7.7 (225) | 16.6 (424) | 34.6 (664) | 30.0 (698) | 33.6 (667) | 173 |
+| server receives, text | 1 KB | **19.3** (316) | | 36.1 (945) | 36.7 (719) | 67.0 (1231) | 72.9 (1502) | 61.9 (1232) | 217 |
+| server receives, text | 16 KB | **244** (3532) | | 669 (13.5 K) | 354 (6114) | 681 (10.6 K) | 1178 (18.3 K) | 631 (11.7 K) | 598 |
+| server receives, text | 1 MB | **15.2 K** (218.1 K) | | 40.6 K (852.6 K) | 25.2 K (361.7 K) | 38.7 K (543.7 K) | 53.9 K (975.9 K) | 40.1 K (706.2 K) | 34.0 K |
+| client sends, binary | 16 B | **2.2** (72.0) | | 7.9 (216) | 3.5 (118) | 36.3 (1038) | 22.9 (550) | 23.3 (671) | 72.6 |
+| client sends, binary | 125 B | **4.0** (95.0) | | 42.0 (1220) | 4.5 (152) | 41.8 (1148) | 26.5 (618) | 29.6 (810) | 82.6 |
+| client sends, binary | 1 KB | **19.5** (283) | | 314 (9477) | 19.7 (286) | 74.5 (1878) | 46.5 (891) | 59.6 (1438) | 127 |
+| client sends, binary | 16 KB | **242** (2586) | | 4926 (150.6 K) | 286 (2472) | 366 (6895) | 472 (6195) | 471 (9379) | 592 |
+| client sends, binary | 1 MB | 20.6 K (156.4 K) | | 365.1 K (10682.9 K) | 23.8 K (148.1 K) | 27.3 K (363.6 K) | 28.2 K (361.6 K) | 28.5 K (527.3 K) | **16.3 K** |
+| client sends, text | 16 B | **2.3** (72.0) | | 7.6 (216) | 3.5 (118) | 37.0 (1025) | 22.6 (544) | 23.5 (671) | 75.6 |
+| client sends, text | 125 B | **4.1** (95.0) | | 41.9 (1220) | 4.6 (153) | 41.6 (1135) | 26.6 (612) | 29.8 (810) | 86.0 |
+| client sends, text | 1 KB | **19.5** (283) | | 303 (9477) | 19.7 (286) | 75.4 (1865) | 46.4 (885) | 60.0 (1438) | 107 |
+| client sends, text | 16 KB | **242** (2586) | | 4836 (150.6 K) | 286 (2472) | 365 (6932) | 533 (6189) | 470 (9379) | 1079 |
+| client sends, text | 1 MB | 20.6 K (156.4 K) | | 368.2 K (10682.9 K) | 23.8 K (148.1 K) | 27.3 K (363.6 K) | 28.1 K (361.6 K) | 28.4 K (527.3 K) | **18.8 K** |
+| server sends, binary | 16 B | **1.7** (53.0) | | 2.5 (32.0) | 4.1 (87.0) | 8.6 (234) | 10.8 (293) | 10.6 (262) | 54.7 |
+| server sends, binary | 125 B | 3.4 (68.0) | | **2.4** (52.0) | 4.6 (107) | 10.3 (255) | 12.3 (313) | 10.8 (265) | 49.5 |
+| server sends, binary | 1 KB | 16.8 (287) | | 15.7 (223) | 18.3 (282) | 19.6 (433) | 21.9 (496) | **11.8** (291) | 49.2 |
+| server sends, binary | 16 KB | 151 (3197) | **6.0** (197) | 139 (3129) | 162 (3188) | 8.5 (235) | 248 (3402) | 23.9 (535) | 50.8 |
+| server sends, binary | 1 MB | 12.5 K (197.3 K) | **7.8** (739) | 12.5 K (197.2 K) | 12.5 K (197.2 K) | 10.4 (763) | 12.5 K (197.4 K) | 28.6 (1066) | 823 |
+| server sends, text | 16 B | **1.7** (53.0) | | 2.5 (32.0) | 4.1 (87.0) | 8.5 (221) | 10.6 (287) | 10.6 (262) | 51.7 |
+| server sends, text | 125 B | 3.4 (68.0) | | **2.4** (52.0) | 4.8 (107) | 9.9 (242) | 12.4 (307) | 10.9 (265) | 49.6 |
+| server sends, text | 1 KB | 16.8 (287) | | 15.7 (223) | 18.3 (282) | 19.5 (420) | 22.0 (490) | **11.9** (291) | 49.2 |
+| server sends, text | 16 KB | 154 (3197) | **6.0** (197) | 139 (3129) | 167 (3188) | 8.3 (222) | 248 (3396) | 23.8 (535) | 543 |
+| server sends, text | 1 MB | 12.5 K (197.3 K) | **7.8** (739) | 12.5 K (197.2 K) | 12.5 K (197.2 K) | 13.0 (750) | 12.5 K (197.4 K) | 26.1 (1066) | 745 |
+
+### Servers, 2026-12-31
+
+Servers: one thread each, what a message costs the server.
+
+| 16 B, one at a time | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl's loop | 54,061 | 6,374 | 50,820 | 3.00 | 2.2 |
+| uWebSockets | 54,575 | 6,034 | 48,713 | 3.00 | 1.8 |
+| fastwebsockets | 51,298 | 6,785 | 50,408 | 3.01 | 2.3 |
+| tokio-websockets | 51,132 | 6,898 | 51,091 | 3.01 | 2.3 |
+| tokio-tungstenite | 47,949 | 7,923 | 59,053 | 3.01 | 2.4 |
+| sockudo-ws | 46,356 | 7,283 | 52,119 | 3.01 | 2.5 |
+| SwiftNIO | 48,407 | 9,230 | 69,477 | 3.00 | 2.7 |
+| ws (Node) | 42,989 | 13,010 | 96,543 | 3.91 | 26.5 |
+| (a server that doesn't look at the frames) | 52,592 | 6,030 | 48,009 | 3.00 | 1.8 |
+
+| 16 B, 64 in flight | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl's loop | 2,963,557 | 124 | 1,002 | 0.05 | 2.3 |
+| uWebSockets | 3,026,300 | 124 | 1,053 | 0.05 | 1.9 |
+| fastwebsockets | 395,703 | 2,316 | 19,022 | 1.19 | 2.3 |
+| tokio-websockets | 373,752 | 2,460 | 19,680 | 1.18 | 2.3 |
+| tokio-tungstenite | 2,498,303 | 197 | 1,945 | 0.05 | 2.5 |
+| sockudo-ws | 2,487,305 | 193 | 2,004 | 0.06 | 2.5 |
+| SwiftNIO | 1,029,270 | 839 | 13,049 | 0.06 | 2.7 |
+| ws (Node) | 337,694 | 3,113 | 28,376 | 1.06 | 25.6 |
+| (a server that doesn't look at the frames) | 3,081,729 | 106 | 764 | 0.05 | 1.8 |
+
+| 16 B, 1,000 connections | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl's loop | 245,990 | 3,759 | 34,092 | 2.06 | 3.3 |
+| uWebSockets | 244,574 | 3,668 | 33,164 | 2.06 | 2.1 |
+| fastwebsockets | 241,462 | 4,001 | 35,036 | 2.04 | 24.6 |
+| tokio-websockets | 236,469 | 4,056 | 35,651 | 2.05 | 25.1 |
+| tokio-tungstenite | 128,282 | 7,613 | 51,271 | 2.05 | 143.2 |
+| sockudo-ws | 239,070 | 3,952 | 35,865 | 2.08 | 49.9 |
+| SwiftNIO | 152,336 | 6,510 | 50,676 | 2.01 | 8.1 |
+| ws (Node) | 150,891 | 7,294 | 54,907 | 1.99 | 52.2 |
+| (a server that doesn't look at the frames) | 249,050 | 3,685 | 32,856 | 2.06 | 1.8 |
+
+| 1 MB, one at a time | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl's loop | 2,923 | 188,262 | 1,375,919 | 18.9 | 4.0 |
+| uWebSockets | 2,787 | 218,446 | 1,823,443 | 19.0 | 4.2 |
+| fastwebsockets | 2,929 | 200,105 | 1,443,952 | 23.8 | 3.3 |
+| tokio-websockets | 2,909 | 193,975 | 1,590,983 | 23.6 | 4.4 |
+| tokio-tungstenite | 2,797 | 227,558 | 1,788,639 | 24.6 | 4.4 |
+| sockudo-ws | 1,766 | 409,411 | 3,679,292 | 25.8 | 5.5 |
+| SwiftNIO | 570 | 1,480,368 | 22,864,899 | 27.8 | 5.9 |
+| ws (Node) | 2,343 | 422,386 | 3,028,792 | 24.8 | 99.8 |
+
+### Clients, 2026-12-31
+
+Clients, against uWebSockets: one thread each but for what a runtime starts; what a message costs the client.
+
+| 16 B, one at a time | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl, blocking | 52,795 | 6,383 | 50,053 | 2.00 | 2.2 |
+| swurl's loop | 51,514 | 6,729 | 53,329 | 3.00 | 2.3 |
+| fastwebsockets | 49,604 | 7,145 | 54,945 | 3.00 | 2.3 |
+| tokio-websockets | 49,657 | 7,199 | 55,591 | 3.00 | 2.3 |
+| tokio-tungstenite | 44,442 | 9,294 | 67,873 | 3.01 | 2.4 |
+| SwiftNIO | 45,806 | 9,604 | 72,626 | 3.00 | 2.7 |
+| libcurl | 49,212 | 7,820 | 61,110 | 4.00 | 3.2 |
+| URLSession | 16,697 | 58,111 | 469,399 | 22.5 | 4.3 |
+| Node's own | 44,089 | 13,398 | 94,922 | 3.91 | 33.8 |
+| ws (Node) | 45,845 | 12,757 | 96,587 | 3.68 | 27.3 |
+
+| 16 B, 64 in flight | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl, blocking | 2,809,422 | 131 | 1,047 | 0.03 | 2.3 |
+| swurl's loop | 2,800,933 | 129 | 1,033 | 0.05 | 2.4 |
+| fastwebsockets | 391,641 | 2,435 | 21,652 | 1.13 | 2.3 |
+| tokio-websockets | 376,259 | 2,505 | 21,267 | 1.12 | 2.3 |
+| tokio-tungstenite | 2,223,820 | 231 | 2,165 | 0.05 | 2.5 |
+| SwiftNIO | 900,524 | 906 | 13,669 | 0.05 | 2.6 |
+| libcurl | 383,285 | 2,503 | 22,344 | 1.07 | 3.2 |
+| URLSession | 31,837 | 38,167 | 330,413 | 9.50 | 4.9 |
+| Node's own | 284,845 | 3,572 | 31,140 | 1.06 | 40.1 |
+| ws (Node) | 325,633 | 3,123 | 29,494 | 1.06 | 27.9 |
+
+| 16 B, 1,000 connections | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl's loop | 243,014 | 4,100 | 36,141 | 2.00 | 6.0 |
+| fastwebsockets | 216,634 | 4,601 | 38,282 | 2.00 | 12.3 |
+| tokio-websockets | 235,557 | 4,176 | 39,259 | 2.06 | 11.8 |
+| tokio-tungstenite | 117,063 | 8,526 | 64,035 | 2.02 | 130.2 |
+| SwiftNIO | 145,533 | 6,805 | 55,866 | 2.05 | 4.8 |
+| Node's own | 124,371 | 8,504 | 59,437 | 2.04 | 108.9 |
+| ws (Node) | 157,793 | 6,413 | 52,982 | 2.03 | 34.5 |
+
+| 1 MB, one at a time | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl, blocking | 2,419 | 200,457 | 1,491,767 | 4.00 | 5.3 |
+| swurl's loop | 2,551 | 201,802 | 1,507,144 | 20.2 | 5.5 |
+| fastwebsockets | 2,500 | 224,093 | 1,742,525 | 24.7 | 8.4 |
+| tokio-websockets | 2,531 | 218,199 | 1,899,504 | 25.4 | 6.4 |
+| tokio-tungstenite | 2,558 | 233,311 | 1,886,778 | 24.6 | 5.5 |
+| SwiftNIO | 495 | 1,618,787 | 23,151,512 | 31.2 | 7.9 |
+| libcurl | 2,137 | 370,637 | 3,737,336 | 65.3 | 8.6 |
+| URLSession | 888 | 915,699 | 16,917,124 | 60.7 | 14.7 |
+| Node's own | 561 | 1,643,635 | 31,707,125 | 34.7 | 96.8 |
+| ws (Node) | 2,069 | 487,887 | 3,655,245 | 26.0 | 183.7 |
+
+### Clients over TLS 1.3, 2026-12-31
+
+Clients over TLS 1.3 (AES-128-GCM, X25519, for everybody), against uWebSockets on OpenSSL.
+
+| 16 B, one at a time | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl, blocking | 47,813 | 7,761 | 56,122 | 2.00 | 2.6 |
+| swurl's loop | 44,803 | 8,175 | 59,299 | 3.00 | 2.7 |
+| fastwebsockets, rustls | 48,949 | 7,273 | 58,682 | 3.01 | 2.7 |
+| tokio-websockets, rustls | 48,093 | 7,866 | 60,597 | 3.03 | 2.8 |
+| tokio-tungstenite, rustls | 45,364 | 10,067 | 73,906 | 3.01 | 2.8 |
+| libcurl, OpenSSL | 41,762 | 10,266 | 74,939 | 4.00 | 3.7 |
+| ws (Node), OpenSSL | 33,849 | 19,887 | 140,500 | 3.95 | 29.8 |
+
+| 16 B, 64 in flight | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl, blocking | 2,489,700 | 144 | 1,230 | 0.03 | 2.6 |
+| swurl's loop | 2,388,456 | 151 | 1,228 | 0.05 | 2.7 |
+| fastwebsockets, rustls | 360,407 | 2,767 | 24,329 | 1.06 | 2.7 |
+| tokio-websockets, rustls | 354,836 | 2,801 | 24,733 | 1.06 | 2.8 |
+| tokio-tungstenite, rustls | 1,966,753 | 258 | 2,382 | 0.05 | 2.8 |
+| libcurl, OpenSSL | 295,908 | 3,377 | 31,015 | 1.02 | 3.7 |
+| ws (Node), OpenSSL | 874,107 | 1,044 | 13,192 | 0.13 | 35.1 |
+
+| 1 MB, one at a time | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |
+|---|--:|--:|--:|--:|--:|
+| swurl, blocking | 1,249 | 620,012 | 8,327,985 | 82.6 | 5.8 |
+| swurl's loop | 1,235 | 640,419 | 8,447,992 | 128 | 6.9 |
+| fastwebsockets, rustls | 1,213 | 734,601 | 8,972,405 | 198 | 8.8 |
+| tokio-websockets, rustls | 1,193 | 744,583 | 9,158,652 | 201 | 7.8 |
+| tokio-tungstenite, rustls | 1,187 | 766,874 | 9,158,308 | 185 | 6.1 |
+| libcurl, OpenSSL | 970 | 936,254 | 11,203,563 | 155 | 7.5 |
+| ws (Node), OpenSSL | 909 | 1,028,293 | 11,615,753 | 88.2 | 108.0 |
+
+### Idle, 2026-12-31
+
+Servers with 1,000 connections that have said something once and are silent.
+
+| | Memory, MB | A connection, KB |
+|---|--:|--:|
+| swurl's loop | 3.3 | 1.1 |
+| uWebSockets | 2.1 | 0.2 |
+| fastwebsockets | 24.7 | 22.9 |
+| tokio-websockets | 25.0 | 23.3 |
+| tokio-tungstenite | 143.2 | 144.1 |
+| sockudo-ws | 50.0 | 48.8 |
+| SwiftNIO | 8.3 | 5.9 |
+| ws (Node) | 40.1 | 22.3 |
+
 ## 2026-12-28: Rust 1.101 and new versions of everything change no place (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3.5)
 
 `./compare --rounds 3` with Rust 1.101.0 (1.100.1 before), curl 8.24.0, and the packages as they are today: 486 of the tables' 519 figures are within 10% of those below. What isn't was measured again, the Rust programs of before and of now in turn:

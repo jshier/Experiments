@@ -174,7 +174,7 @@ int main(int count, char **arguments) {
                 if (time < best) best = time;
                 spent += time;
                 rounds++;
-            } while (spent < budget);
+            } while (spent < budget || rounds < leastRounds(budget));
             counts(&instructionsAfter, &cyclesAfter);
             printf("%s\t%s\t%u\t%u\t%zu\t%llu\t%llu\t%llu\t%08lx\n", decoders[i].name, path, width, height, produced, best, (instructionsAfter - instructions) / rounds, (cyclesAfter - cycles) / rounds, sum);
         }

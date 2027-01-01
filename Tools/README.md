@@ -111,10 +111,10 @@ Tools/codegen-gates BytesCompression --filter 'RAR5'  # rows whose target, patte
 **`Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...|--changed|--since REV [--no-clients] [--list]`** — whether packages are right after a
 change: name the changed one and its clients, or have `--changed` find them: every package with an uncommitted change (`--since REV`: or a committed one; Markdown alone is none),
 every one that uses it, directly or not, by the manifests as SwiftPM reads them (kept in the tools' cache by content; Unwrap's by its Xcode project), the thresholds of those that only
-measure with it (`PKG/Benchmarks`), and the changed tools' own checks. `--list` says which and why. It builds each package's tests (a warning of its own fails it), runs every test bundle of all of them in one pool,
+measure with it (`PKG/Benchmarks`), and the changed tools' own checks. `--list` says which and why. It builds each package's tests (a warning of its own fails it, one of a package outside the repository doesn't), runs every test bundle of all of them in one pool,
 as `swift test` starts them but side by side, beside their codegen gates, and then, with nothing else running, the thresholds of the rows that have a file.
 The pool keeps the performance cores busy and no more, by what each bundle took the last time (five of the largest at once put the load at 130, and failed by time limits only). A bundle that failed by time limits
-alone runs again on its own (`NAME-alone`), and the check fails all the same: a lost wakeup shows only on a busy machine. swurl's tests, which need servers, run by its mise task, as Unwrap's do; SocketStream's by `Tools/toolchain`. A line for each part as it ends: `ok` or `FAIL`, package, part, seconds, details. A threshold file
+alone runs again on its own (`NAME-alone`), and the check fails all the same: a lost wakeup shows only on a busy machine. swurl's tests, which need servers, run by its mise task, as Unwrap's do; SocketStream's, and its thresholds, by `Tools/toolchain`. Such a command is stopped, and fails, after ten minutes (`CHECK_TIME_LIMIT`, in seconds). A line for each part as it ends: `ok` or `FAIL`, package, part, seconds, details. A threshold file
 that no benchmark ran for fails. Each bundle gets an empty directory for its tests' files (`EXPERIMENTS_TEST_DIRECTORY`), and fails for anything
 still in it at the end, which is listed and removed, its disk images detached first. `--root` names another clone, for agents. Exit 0, 1 when anything failed, 2 for bad usage.
 
@@ -423,6 +423,11 @@ saves the empty recording). `profile`, `counters`, `tasks`, and `syscalls` say s
 
 **`Tools/bench-spread [--rounds N] [--background] PKG TARGET FILTER`** — how far each metric of the matching rows moves when nothing changed: every round is a process of its own, and the
 largest median is compared with the smallest. A difference between two versions that's smaller says nothing. Values are exact (influx export); `--background` runs on the efficiency cores.
+
+**`Tools/bench-rivals [--rounds N] [--ours REGEX] [--raw FILE] [--list] PKG TARGET [FILTER] [-- BUILD-OPTIONS]`** — a suite's rows named `WHAT: WHO` against somebody else's of the same WHAT, in
+turns: three rounds by default, each row in a process of its own, another WHO first each round. Prints medians of cycles, time, and instructions, how far the rounds are apart, and for ours "won",
+"lost", or "tie" (closer than the rounds are apart) against the best other, by cycles and by time. It builds once and then runs package-benchmark's tool directly: 0.2 to 0.8 seconds a row
+instead of the plugin's several. A verdict is only as fair as its row: `Bytes encodedString` allocates and simdutf doesn't.
 
 **`Tools/bench-table PKG [--metric R] [--filter R] [--percentile p50] BASELINE...`** — baselines side by side
 with change, units normalized (counts unscaled from K–P, times in µs from ns–Ms). A benchmark name used in two
@@ -1063,7 +1068,7 @@ Script gotchas met on this machine:
 - Benchmarks are a package of their own, `PKG/Benchmarks`, with their `.benchmarkBaselines/` and `Thresholds/` (`Tools/bench-table PKG`, `slim-baselines PKG`, and `check
   PKG` find them there). In it, run: `swift package --disable-sandbox benchmark [--filter REGEX]`; save: `… baseline update NAME`;
   compare: `… baseline compare A B` or `Tools/bench-table PKG A B`. Thresholds: `… thresholds update`.
-- **Allocation limits and the machine's width.** An expansion's allocations grow with its tasks, and its tasks with the cores: a buffer or two and a frame for each, 3 to 22 a core by row, whatever the archive's size. So each counted
+- **Allocation limits and the machine's width.** An expansion's allocations grow with its tasks, and its tasks with the cores: a buffer or two and a frame for each, up to 12 a core by row, whatever the archive's size. So each counted
   expansion is three rows, by the machine that `MeasuredCores` (`BytesBenchmarking`, product `BytesBenchmarkCores`) describes to it:
 
   | Row | Describes | What its limit says |

@@ -1,47 +1,124 @@
 #!/bin/bash
-# turns — one row of the library benchmarks, client after client and round after round: for times that differ by less than 30%.
+# turns — the library benchmarks, every client in turn, round after round: what `mise run libraries` runs.
 #
-# usage: ./turns [--rounds N] ROW CLIENT...     (default 3 rounds)
+# usage: ./turns [--rounds N] [--rows REGEX]... [--clients REGEX] [--no-build] [--workers N] [--raw FILE]     (default: all rows, 3 rounds)
+#        ./turns [--rounds N] [--no-build] [--workers N] [--raw FILE] ROW CLIENT...
 #
-#   ROW     a row's name up to the colon, as `swift package benchmark list` has it: 'HTTP1 GET 100 MB', 'HTTP3 GET 13 B, 100 at a time ×2000'
-#   CLIENT  as the row has it: swurl, 'swurl (parallel)', ureq, h3, 'libcurl (brew)'
+#   ROW        a row's name up to the colon: 'HTTP1 GET 100 MB', 'HTTP3 GET 13 B, 100 at a time ×2000'
+#   CLIENT     as the row has it: swurl, 'swurl (parallel)', ureq, h3, 'libcurl (brew)'
+#   --rows, --clients   a regex that's found in the row's name, or matches the whole client's: --rows 'HTTP2 .*100 at a time' --clients 'swurl.*|hyper.*'
+#   --list     the rows and clients, instead of measuring them
+#   --workers  nginx's processes (./servers), 4 without it
+#   --raw      where each measurement goes, tab-separated: round, row, client, medians of wall ms, CPU ms, M cycles, M instructions, cores the busiest server used, and all
+#              of them; Benchmarks/.build/turns.tsv without it
 #
-# In `mise run libraries` a client's row runs whole, then the next one's, and what a large transfer over the loopback interface takes drifts by half within
-# seconds: 100 MB is 14 to 24 ms for everybody. Here each round measures every client once, in a process of its own (RESULTS.md, 2026-12-28).
+# Each round measures every client of a row once, in a process of its own (the benchmark program itself, not package-benchmark's plugin), and starts with another client than the
+# round before: what a transfer over the loopback interface takes drifts by half within seconds (RESULTS.md, 2026-12-28), and whoever comes after a heavy one isn't always the same.
 #
-# Output, tab-separated: round, client, then the medians of wall ms, CPU ms, M cycles, M instructions; at the end each client's least and median wall time.
-# Exit 2 if there is no such row.
+# The kernel keeps a closed TCP connection for 30 seconds, and `connect` slows as they gather (44 µs with none, 185 µs after two thousand). So those that make a connection for
+# each request wait until the others' are gone (HTTP/1.1: 50 left; with TLS, where a connection costs a millisecond: 1,000), and rows without new connections run meanwhile.
+#
+# Output: a Markdown table for each row: medians over the rounds, and the least wall time. A row where a server's process was busy for 85% of the time or more is marked with "≥":
+# it's the server's speed (an nginx connection is one process's), and clients differ by CPU only. Exit 1 if a client failed, 2 if there is no such row or a client isn't built.
 # shellcheck source-path=SCRIPTDIR source=../Tools/lib/common.sh
 source "$(dirname "$0")/../Tools/lib/common.sh" || exit 2
 cd "$(dirname "$0")" || exit 2
-rounds=3
+rounds=3 rows=() clients='.*' builds=yes lists='' raw=Benchmarks/.build/turns.tsv
 while [[ "${1:-}" == -* ]]; do
     case "$1" in
         --rounds) need_value "$@"; need_number "$1" "$2"; rounds="$2"; shift 2 ;;
+        --rows) need_value "$@"; rows+=("$2"); shift 2 ;;
+        --clients) need_value "$@"; clients="$2"; shift 2 ;;
+        --workers) need_value "$@"; need_number "$1" "$2"; export SWURL_SERVERS_WORKERS="$2"; shift 2 ;;
+        --raw) need_value "$@"; raw="$2"; shift 2 ;;
+        --no-build) builds=no; shift ;;
+        --list) lists=yes; shift ;;
         -h|--help) usage ;;
         *) die "unknown option $1" ;;
     esac
 done
-[[ $# -ge 2 ]] || usage 2
-row="$1"; shift
+[[ $# -ne 1 ]] || usage 2
+program=Benchmarks/.build/release/LibraryBenchmarks
+if [[ $builds == yes ]]; then
+    command -v cargo > /dev/null || die "Rust's clients need cargo: brew install rust"
+    Benchmarks/Rust/build >&2 || exit 2
+    swift build --quiet -c release -j 8 --package-path Benchmarks --product LibraryBenchmarks >&2 || exit 2
+fi
+[[ -x $program ]] || die "it isn't built: $program"
+names="$(SWURL_LIST_ROWS=1 "$program")" || die "no rows: see above"
+# (A name's client is what follows its last colon.)
+chosen="$(ROW="${1:-}" CLIENTS="$clients" perl -e '
+    use utf8; use open qw(:std :utf8); use Encode;
+    my ($row, $clients) = map { decode("UTF-8", $ENV{$_}) } qw(ROW CLIENTS);
+    my $count = shift; my @rows = map { decode("UTF-8", $_) } splice @ARGV, 0, $count; shift; my %wanted = map { decode("UTF-8", $_) => 1 } @ARGV;
+    while (<STDIN>) {
+        chomp; my ($name, $client) = /^(.*): (.*)$/ or next;
+        next if length $row ? $name ne $row || !delete $wanted{$client} : (@rows && !grep { $name =~ /$_/ } @rows) || $client !~ /^(?:$clients)$/;
+        print "$name\t$client\n";
+    }
+    if (length $row) { print STDERR "turns: no row \"$row: $_\"\n" for sort keys %wanted; exit 1 if %wanted }' "${#rows[@]}" ${rows[@]+"${rows[@]}"} "$@" <<< "$names")" || exit 2
+[[ -n "$chosen" ]] || die "no such rows"
+[[ -z "$lists" ]] || { echo "$chosen"; exit 0; }
 
+# (Records of closed UDP sockets that the kernel never gives back, LESSONS.md: they slow who doesn't connect its sockets, as quinn, more than others.)
+[[ "$(sysctl -n net.inet.udp.pcbcount)" -lt 1000 ]] || note "turns: HTTP/3 rows aren't for the record: the kernel has $(sysctl -n net.inet.udp.pcbcount) records of UDP sockets, which slow quinn's more than ours; only a restart of the Mac clears them"
 started="$(./servers start)" || exit 1
-results="$(mktemp "${TMPDIR:-/tmp}/turns.XXXXXX")" || exit 2
-trap '[[ -z "$started" ]] || ./servers stop; rm -f "$results"' EXIT
+output="$(mktemp "${TMPDIR:-/tmp}/turns.XXXXXX")" || exit 2
+trap '[[ -z "$started" ]] || ./servers stop; rm -f "$output"' EXIT
+SWURL_SERVER_PIDS="$(./servers workers | paste -sd, -)" || die "no servers"
+export SWURL_SERVER_PIDS
 quoted() { perl -e 'print quotemeta shift' "$1" | perl -pe 's/\\([^][(){}.*+?|^\$\\])/$1/g'; }
 
-for ((round = 1; round <= rounds; round++)); do
-    for client in "$@"; do
-        line="$(cd Benchmarks && swift package --disable-sandbox benchmark --no-progress --target LibraryBenchmarks \
-            --filter "$(quoted "$row: $client")" 2> /dev/null | perl -ne '
-                next unless /^│ (Time \((total CPU|wall clock)\)|Cycles|Instructions)([^│]*)│([^│]*│){2}\s*([\d.]+)/;
-                my ($name, $unit, $value) = ($2 // $1, $3, $5);
-                $value *= $unit =~ /\(G\)/ ? 1000 : $unit =~ /\(K\)/ ? 1e-3 : $unit =~ /\((μs|us)\)/ ? 1e-3 : $unit =~ /\(ns\)/ ? 1e-6 : $unit =~ /\(s\)/ ? 1000 : 1;
-                $of{$name} = $value;
-                END { print join "\t", map { sprintf "%.4g", $_ } @of{"wall clock", "total CPU", "Cycles", "Instructions"} if %of }')"
-        [[ -n "$line" ]] || die "no row '$row: $client'"
-        printf '%s\t%s\t%s\n' "$round" "$client" "$line" | tee -a "$results"
-    done
+# The measurements in order: of each round every row, its clients starting with another each time.
+jobs=() waiting=()
+while IFS= read -r job; do
+    if [[ "$job" == *"new connections"* && "$job" != *$'\t'HTTP3* ]]; then waiting+=("$job"); else jobs+=("$job"); fi
+done < <(ROUNDS="$rounds" perl -F'\t' -lane '
+    push @order, $F[0] unless $of{$F[0]}; push @{$of{$F[0]}}, $F[1];
+    END { for my $round (0 .. $ENV{ROUNDS} - 1) { for my $row (@order) {
+        my @c = @{$of{$row}}; my $step = int(@c / $ENV{ROUNDS}) || 1;
+        print join "\t", $round + 1, $row, $c[($_ + $round * $step) % @c] for 0 .. $#c } } }' <<< "$chosen")
+
+: > "$raw" || exit 2
+failed='' done=0 total=$((${#jobs[@]} + ${#waiting[@]})) next=0 nextWaiting=0
+note "turns: $total measurements, about $((total * 13 / 600 + 1)) minutes, and more for new connections; $raw"
+measure() { # ROUND ROW CLIENT
+    local line
+    if ! gtimeout 45 "$program" --filter "$(quoted "$2: $3")" > "$output" 2>&1 || ! line="$(perl -ne '
+            if (/^servers: (\S+) (\S+)/) { @servers = ($1, $2) }
+            elsif (/^(Time \(wall clock\)|Time \(total CPU\)|Cycles|Instructions):/) { $metric = $1 }
+            elsif ($metric && /^\s*([\d.]+)\s+([\d.]+)\s+\d+/ && $2 >= 0.5) { $of{$metric} = $1 / 1e6; $metric = "" }
+            END { exit 1 if keys %of < 4 || !@servers; print join "\t", map { sprintf "%.4g", $_ } @of{"Time (wall clock)", "Time (total CPU)", "Cycles", "Instructions"}, @servers }' "$output")"; then
+        echo "turns: $2: $3 failed: $(grep -v 'ETA' "$output" | grep . | head -2)" >&2
+        failed=yes
+        return
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$line" >> "$raw"
+}
+while [[ $done -lt $total ]]; do
+    job=''
+    if [[ $nextWaiting -lt ${#waiting[@]} ]]; then
+        resting="$(netstat -anp tcp | grep -c TIME_WAIT || true)" most=1000
+        [[ "${waiting[nextWaiting]}" != *$'\t'HTTP1* ]] || most=50
+        if [[ $resting -le $most ]]; then job="${waiting[nextWaiting]}"; nextWaiting=$((nextWaiting + 1)); fi
+    fi
+    if [[ -z "$job" ]]; then
+        [[ $next -lt ${#jobs[@]} ]] || { sleep 0.5; continue; }
+        job="${jobs[next]}"; next=$((next + 1))
+    fi
+    IFS=$'\t' read -r round row client <<< "$job"
+    measure "$round" "$row" "$client"
+    done=$((done + 1))
+    [[ $((done % 50)) != 0 ]] || note "turns: $done of $total after $((SECONDS / 60)) min"
 done
-perl -F'\t' -ane 'push @order, $F[1] unless $of{$F[1]}; push @{$of{$F[1]}}, $F[2];
-    END { for (@order) { my @t = sort { $a <=> $b } @{$of{$_}}; printf "wall ms\t%s\tleast %.4g\tmedian %.4g\n", $_, $t[0], $t[@t / 2] } }' "$results"
+
+ORDER="$chosen" perl -F'\t' -lane '
+    push @{$of{"$F[1]\t$F[2]"}[$_]}, $F[$_ + 3] for 0 .. 5;
+    sub median { my @s = sort { $a <=> $b } @_; $s[$#s / 2] }
+    END { for (split /\n/, $ENV{ORDER}) {
+        my ($row, $client) = split /\t/; my $m = $of{$_} or next;
+        print "\n| $row | Wall, ms | Least | CPU, ms | M cycles | M instructions | Busiest server, cores | All |\n|---|--:|--:|--:|--:|--:|--:|--:|" if $row ne $last; $last = $row;
+        my $busiest = median(@{$m->[4]});
+        printf "| %s | %s%.4g | %.4g | %.4g | %.4g | %.4g | %.2f | %.2f |\n", $client, $busiest >= 0.85 ? "≥ " : "", median(@{$m->[0]}), (sort { $a <=> $b } @{$m->[0]})[0], (map { median(@{$m->[$_]}) } 1 .. 3), $busiest, median(@{$m->[5]});
+    } }' "$raw"
+[[ -z "$failed" ]]

@@ -1,52 +1,6 @@
 #include "CxxReferences.h"
 #include "glaze/glaze.hpp"
-#include <optional>
-#include <string>
-#include <unordered_map>
-#include <vector>
-
-// Typed/Sources/json-typed/Models.swift's types, which glaze reads by reflection.
-
-namespace typed {
-struct User {
-    int64_t id;
-    std::string name, screen_name, location, description;
-    std::optional<std::string> url;
-    int64_t followers_count, friends_count;
-    std::string created_at;
-    bool verified;
-    int64_t statuses_count;
-    std::string profile_image_url;
-};
-struct Status {
-    std::string created_at;
-    int64_t id;
-    std::string text;
-    std::optional<int64_t> in_reply_to_status_id;
-    std::optional<std::string> in_reply_to_screen_name;
-    User user;
-    int64_t retweet_count, favorite_count;
-    bool favorited, retweeted;
-    std::string lang;
-};
-struct Timeline { std::vector<Status> statuses; };
-struct Geometry { std::string type; std::vector<std::vector<std::vector<double>>> coordinates; };
-struct Feature { std::string type; Geometry geometry; };
-struct FeatureCollection { std::string type; std::vector<Feature> features; };
-struct Event { int64_t id; std::optional<std::string> logo; std::string name; std::vector<int64_t> subTopicIds, topicIds; };
-struct Price { int64_t amount, audienceSubCategoryId, seatCategoryId; };
-struct Area { int64_t areaId; std::vector<int64_t> blockIds; };
-struct SeatCategory { std::vector<Area> areas; int64_t seatCategoryId; };
-struct Performance {
-    int64_t eventId, id;
-    std::optional<std::string> logo;
-    std::vector<Price> prices;
-    std::vector<SeatCategory> seatCategories;
-    int64_t start;
-    std::string venueCode;
-};
-struct Catalog { std::unordered_map<std::string, std::string> areaNames; std::unordered_map<std::string, Event> events; std::vector<Performance> performances; };
-}
+#include "Typed.hpp"
 
 /// glaze's own options leave the grammar of what's passed over unchecked; these check it, as BytesJSON, serde_json, and JSONDecoder do.
 struct CheckedOptions : glz::opts { bool validate_skipped = true; };
@@ -71,6 +25,21 @@ template <bool isChecked> static uint64_t typedCount(const uint8_t *text, size_t
     }
 }
 
+template <bool isChecked, class T> static uint64_t typedDigest(const uint8_t *text, size_t count, json_digest *all) {
+    T value;
+    if (!read<isChecked>(value, text, count)) return 0;
+    typed::digest(value, *all);
+    return 1;
+}
+
+extern "C" uint64_t glaze_reference_typed_digest(const uint8_t *text, size_t count, int32_t kind, bool isChecked, json_digest *all) {
+    switch (kind) {
+    case 0: return isChecked ? typedDigest<true, typed::Timeline>(text, count, all) : typedDigest<false, typed::Timeline>(text, count, all);
+    case 1: return isChecked ? typedDigest<true, typed::FeatureCollection>(text, count, all) : typedDigest<false, typed::FeatureCollection>(text, count, all);
+    default: return isChecked ? typedDigest<true, typed::Catalog>(text, count, all) : typedDigest<false, typed::Catalog>(text, count, all);
+    }
+}
+
 extern "C" uint64_t glaze_reference_typed(const uint8_t *text, size_t count, int32_t kind) { return typedCount<false>(text, count, kind); }
 extern "C" uint64_t glaze_reference_typed_checked(const uint8_t *text, size_t count, int32_t kind) { return typedCount<true>(text, count, kind); }
 
@@ -91,16 +60,24 @@ extern "C" void *glaze_reference_open(const uint8_t *text, size_t count, int32_t
     return isRead ? written : nullptr;
 }
 
+// What was written last. (Its memory is kept.)
+static std::string output;
+extern "C" const uint8_t *glaze_reference_output(void) { return (const uint8_t *)output.data(); }
+
+/// By default glaze writes control characters as they are, which isn't JSON (`gsoc-2018` and `semanticscholar-corpus` have some). These escape them, as all the others do,
+/// which costs glaze 3 to 10%.
+struct WritingOptions : glz::opts { bool escape_control_characters = true; };
+
+template <class T> static bool write(const T &value) { return !glz::write<WritingOptions{}>(value, output); }
+
 extern "C" uint64_t glaze_reference_write(const void *value) {
-    // (Its memory is kept.)
-    static std::string output;
     auto *written = (const Written *)value;
-    bool hasFailed = false;
+    bool isWritten = false;
     switch (written->kind) {
-    case -1: hasFailed = bool(glz::write_json(written->value, output)); break;
-    case 0: hasFailed = bool(glz::write_json(written->timeline, output)); break;
-    case 1: hasFailed = bool(glz::write_json(written->features, output)); break;
-    default: hasFailed = bool(glz::write_json(written->catalog, output));
+    case -1: isWritten = write(written->value); break;
+    case 0: isWritten = write(written->timeline); break;
+    case 1: isWritten = write(written->features); break;
+    default: isWritten = write(written->catalog);
     }
-    return hasFailed ? 0 : output.size();
+    return isWritten ? output.size() : 0;
 }

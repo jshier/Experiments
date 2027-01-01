@@ -1407,3 +1407,36 @@ Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, no other builds 
 | X.509, P-384 self-signature checked | | 109 | 154 | | 0.71 |
 
 P-521's "before" is from the section that added it. P-384's signing, at 0.93, is the closest row: BoringSSL needs 93 K cycles and Bytes 77 K by `CryptoTiming`, but this row also has what's around the arithmetic.
+
+## 2026-12-31: AES key schedules in vector registers (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`Tools/bench-rivals CryptoComparison CryptoComparisonBenchmarks 'AES-.*-CTR 1 KB.*'`. Cycles a key are the difference of the rows with a new key and with one kept.
+
+| | Before | Now | Fastest other |
+|---|---:|---:|---:|
+| AES-128 key | 276 cycles | **74** | |
+| AES-256 key | 930 cycles | **98** | |
+| AES-128-CTR, 1 KB, new key | 1.60 of BoringSSL's cycles | **0.96** | BoringSSL |
+| AES-256-CTR, 1 KB, new key | 3.10 | 1.01, a tie | BoringSSL |
+
+A round key at a time (`tbl`, `aese`, two `ext`, XORs) in place of words in memory; 192-bit keys and the portable builds keep the loop. LLVM takes a shuffle apart that's XORed with something, into moves of single bytes through general registers (366 cycles
+for a 256-bit key; hiding the zeros from it instead: 636): each result passes `bytes_in_register`, an empty `asm`. `Tools/ct-check`: all 18 AES rows the same; `SecretScan --strict` finds what it found before.
+
+## 2026-12-31: the curves against AWS-LC (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`Tools/bench-rivals --rounds 3 CryptoComparison CryptoComparisonBenchmarks`, others building: thousands of cycles of one core.
+
+| | Bytes before | Bytes | AWS-LC | BoringSSL | Bytes ÷ the faster of the two |
+|---|---:|---:|---:|---:|---:|
+| X25519 public key from private | 20.5 | **15.7** | 16.8 | 31.6 | 0.94 |
+| X25519 shared secret | 64.1 | 62.7 | **57.1** | 88.7 | 1.10 |
+| Ed25519 sign 64 B | 22.0 | **17.1** | 18.5 | 33.5 | 0.93 |
+| Ed25519 verify 64 B | 65.4 | **64.0** | 83.9 | 106.8 | 0.76 |
+| P-256 key generation | 26.4 | **23.5** | 36.6 | 29.3 | 0.80 |
+| P-256 public key from private | 25.9 | 23.1 | **22.8** | 29.0 | 1.01 |
+| P-256 sign digest | 34.8 | **30.6** | 53.1 | 44.9 | 0.68 |
+| P-256 ECDH | 106.1 | **94.2** | 96.1 | 107.0 | 0.98 |
+| P-256 verify digest | 115.0 | **109.5** | 114.5 | 112.5 | 0.97 |
+
+A faster inversion for every curve, a signed comb for Ed25519 and X25519's public key, and a shorter reduction and runs of doublings for P-256. What was measured, what was rejected, and what's left of the shared secret's gap:
+`Bytes/Benchmarks/RESULTS-ecc.md`, the section of the same day.

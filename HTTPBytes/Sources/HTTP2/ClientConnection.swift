@@ -612,13 +612,15 @@ public struct HTTP2ClientConnection: ~Copyable {
             body &+= payload
             if payload > 0 { report(HTTP2StreamID(uncheckedRawValue: splice.stream), payload) }
             left &-= payload
-            splices[firstSplice] = splice
-            guard splice.ownByteCount == 0, splice.bodyByteCount == 0 else { break }
+            guard splice.ownByteCount == 0, splice.bodyByteCount == 0 else {
+                splices[firstSplice] = splice
+                break
+            }
             firstSplice = (firstSplice &+ 1) & 15
             spliceCount &-= 1
         }
         precondition(left == 0 || spliceCount == 0, "sent more than there was")
-        output.consume(left)
+        if left > 0 { output.consume(left) }
         replyByteCount = Swift.min(replyByteCount, output.unreadByteCount)
         if hasSecretOutput, output.isEmpty {
             output.clear()

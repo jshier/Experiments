@@ -25,6 +25,9 @@ public final class Requester {
         self.options = options
     }
 
+    /// Has the next request make a connection.
+    public func closeConnections() { client.closeIdleConnections() }
+
     /// Makes the request; the size of the response's body.
     public func run() -> Int {
         var counter = Counter(), info = TransferInfo()

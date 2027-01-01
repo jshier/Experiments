@@ -253,7 +253,36 @@ struct RFCVector: Sendable, CustomTestStringConvertible {
 
     @Test func tables() {
         #expect(Ed25519Tables.literalOddMultiples == Ed25519Tables.oddMultiples)
-        #expect(Ed25519Tables.literalWindows == Ed25519Tables.windows)
+        let comb = Ed25519Tables.literalComb
+        #expect(comb == Ed25519Tables.comb)
+        // What negating an entry's third part without a borrow needs of its lowest limb.
+        #expect(stride(from: 8, to: comb.count, by: 12).allSatisfy { comb[$0] <= .max - 37 })
+    }
+
+    /// The comb against verification's digits: scalars at the edges (0, 1, 2, L − 1, L − 2, the halves of L, single bits, runs of ones), and random ones.
+    @Test func combAgainstCombination() {
+        let order: [UInt64] = [0x5812_631A_5CF5_D3ED, 0x14DE_F9DE_A2F7_9CD6, 0, 0x1000_0000_0000_0000]
+        var scalars: [[UInt64]] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [.max, .max, .max, .max >> 4], [.max - 1, .max, .max, .max >> 4]]
+        for less: UInt64 in 1...4 {
+            scalars.append([order[0] - less, order[1], order[2], order[3]])
+        }
+        for more: UInt64 in 0...1 { // (L − 1) / 2 and (L + 1) / 2
+            scalars.append([(order[0] >> 1 | order[1] << 63) + more, order[1] >> 1, 0, order[3] >> 1])
+        }
+        for bit in 0..<252 {
+            var single: [UInt64] = [0, 0, 0, 0], ones = single
+            single[bit / 64] = 1 << UInt64(bit % 64)
+            for lower in 0...bit { ones[lower / 64] |= 1 << UInt64(lower % 64) }
+            scalars += [single, ones]
+        }
+        var generator = SplitMix64(seed: 0xED25)
+        for _ in 0..<500 {
+            scalars.append([generator.next(), generator.next(), generator.next(), generator.next() >> 4])
+        }
+        for k in scalars {
+            let (comb, reference) = Ed25519Tables.checkComb([k[0], k[1], k[2], k[3]])
+            #expect((0..<4).allSatisfy { comb[$0] == reference[$0] }, "\(k)")
+        }
     }
 
     // MARK: X.509

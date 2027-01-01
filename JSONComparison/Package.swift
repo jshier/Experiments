@@ -21,20 +21,23 @@ let package = Package(
         // The references, as their projects build them for speed. Each function returns a number that depends on what it read, so that none can be left out.
         .target(
             name: "CReferences",
-            cSettings: [.define("NDEBUG"), .unsafeFlags(["-O3", "-mcpu=apple-m1", "-I\(testData)/yyjson/src"])]
+            cSettings: [.define("NDEBUG"), .unsafeFlags(["-O3", "-mcpu=native", "-I\(testData)/yyjson/src"])]
         ),
         .target(
             name: "CxxReferences",
+            dependencies: ["CReferences"],
             cxxSettings: [
-                .define("NDEBUG"), .unsafeFlags(["-O3", "-mcpu=apple-m1", "-I\(testData)/simdjson/singleheader", "-I\(testData)/glaze/include"]),
+                // (`-pthread` is what turns on simdjson's second thread for JSON Lines.)
+                .define("NDEBUG"), .unsafeFlags(["-O3", "-mcpu=native", "-pthread", "-I\(testData)/simdjson/singleheader", "-I\(testData)/glaze/include"]),
             ]
         ),
         .target(
             name: "RustReferences",
+            dependencies: ["CReferences"],
             linkerSettings: [.unsafeFlags(["-L\(Context.packageDirectory)/.build-rust/release"]), .linkedLibrary("json_references")]
         ),
         // Texts, contestants, the clock, and the table.
-        .target(name: "Comparing", swiftSettings: [.enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("ExistentialAny")]),
+        .target(name: "Comparing", dependencies: ["CReferences"], swiftSettings: [.enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("ExistentialAny")]),
         .executableTarget(
             name: "json-compare",
             dependencies: ["Comparing", "CReferences", "CxxReferences", "RustReferences", .product(name: "BytesJSON", package: "Bytes"), .product(name: "BytesJSONAsync", package: "Bytes"), .product(name: "Bytes", package: "Bytes")],

@@ -1,9 +1,19 @@
 #!/bin/bash
 # Usage: HTTPComparison/compare [ARGS…]
 #
-# Builds the references and `http-compare` in release and runs it with ARGS (`--help` lists them).
+# Builds the references and `http-compare` in release and runs it with ARGS (`--help` lists them). Every rival has to be there: what's missing stops it.
 set -euo pipefail
 cd "$(dirname "$0")"
+missing=()
+for tool in cargo zig; do command -v "$tool" > /dev/null || missing+=("$tool (brew install ${tool/cargo/rust})"); done
+for set in qifs http-corpus http-top1k hpack-test-case picohttpparser llhttp cursed-http ls-hpack ls-qpack nghttp2 nghttp3 ada hparse quiche; do
+    [[ -d ../TestData/$set ]] || missing+=("TestData/$set (Tools/test-data fetch $set)")
+done
+if [[ ${#missing[@]} -gt 0 ]]; then
+    printf 'HTTPComparison: nothing is compared without every rival. Missing:\n' >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    exit 2
+fi
 RUSTFLAGS="-C target-cpu=native" cargo build -j 8 --quiet --release --target-dir .build-rust --manifest-path Rust/Cargo.toml
 mkdir -p .build-zig/release
 # hparse is written for a Zig before 0.17, which made `std.meta.Int` the builtin `@Int`: nothing else of it changes.

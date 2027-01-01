@@ -11,17 +11,25 @@ final class HostedWindow: NSObject, NSWindowDelegate {
     let window: NSWindow
     private let closeRequested: () -> Void
     private let becameVisible: (() -> Void)?
+    private let mainChanged: ((Bool) -> Void)?
+    private let toolbar: InspectorToolbar?
     private var representing: Task<Void, Never>?
 
     /// - Parameter previews: The inspector whose files the Quick Look panel shows over this window.
     /// - Parameter becameVisible: Called when the window comes into view: shown on its own, or its tab selected (each
     ///   time; a tab behind others isn't in view).
+    /// - Parameter mainChanged: Called when the window becomes the app's main one (true) or stops being it, closing included.
+    /// - Parameter toolbar: The window's toolbar: then the view has none of its own.
     init(
         title: String, content: some View, size: CGSize, minimumSize: CGSize? = nil, autosaveName: String? = nil,
-        tabbingIdentifier: String? = nil, hasSidebar: Bool = false, previews: StoreOf<Inspector>? = nil, becameVisible: (() -> Void)? = nil,
+        tabbingIdentifier: String? = nil, hasSidebar: Bool = false, previews: StoreOf<Inspector>? = nil, toolbar: InspectorToolbar? = nil,
+        becameVisible: (() -> Void)? = nil,
+        mainChanged: ((Bool) -> Void)? = nil,
         closeRequested: @escaping () -> Void
     ) {
         self.becameVisible = becameVisible
+        self.mainChanged = mainChanged
+        self.toolbar = toolbar
         var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
         if minimumSize != nil { style.insert(.resizable) }
         // A sidebar (a `NavigationSplitView`'s) runs the window's full height, under the toolbar, as the system's do.
@@ -44,7 +52,11 @@ final class HostedWindow: NSObject, NSWindowDelegate {
             window.tabbingMode = .automatic
         }
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: content)
+        let hosting = NSHostingView(rootView: content)
+        // Nothing of the view's in the title bar: a split view's own toolbar would take this one's place.
+        if toolbar != nil { hosting.sceneBridgingOptions = [] }
+        window.contentView = hosting
+        window.toolbar = toolbar?.toolbar
         if let minimumSize { window.contentMinSize = minimumSize }
         window.delegate = self
         // A fixed-size window fits its content; a resizable one starts at its default size.
@@ -71,8 +83,10 @@ final class HostedWindow: NSObject, NSWindowDelegate {
 
     func close() {
         representing?.cancel()
+        toolbar?.stop()
         (window as? PreviewingWindow)?.previews?.stop()
         window.delegate = nil
+        mainChanged?(false)
         window.close()
     }
 
@@ -87,6 +101,14 @@ final class HostedWindow: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         noteIfVisible()
+    }
+
+    func windowDidBecomeMain(_ notification: Notification) {
+        mainChanged?(true)
+    }
+
+    func windowDidResignMain(_ notification: Notification) {
+        mainChanged?(false)
     }
 
     /// Tells `becameVisible` once the event that may have shown the window is over: adding tabs selects each in turn

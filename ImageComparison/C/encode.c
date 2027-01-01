@@ -120,7 +120,7 @@ int main(int count, char **arguments) {
                 uint64_t time = nanoseconds() - start;
                 if (time < best) best = time;
                 spent += time; rounds++;
-            } while (spent < budget);
+            } while (spent < budget || rounds < leastRounds(budget));
             counts(&after[0], &after[1]);
             printf("%s\t%s\t%u\t%u\t%zu\t%llu\t%llu\t%llu\t%zu\t%s\n", encoders[i].name, path, image.width, image.height, image.count, best, (after[0] - before[0]) / rounds,
                 (after[1] - before[1]) / rounds, made, same ? "ok" : "bad");

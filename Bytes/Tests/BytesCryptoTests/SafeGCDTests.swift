@@ -126,6 +126,52 @@ import Testing
         #expect(WideSafeGCDRounds.count(bitCount: 521) == 21)
     }
 
+    /// 59 divsteps one by one on whole words: what `Divsteps.halfDelta` does twenty at a time on packed ones, its matrix negated.
+    static func plainRound(_ zeta: inout Int64, _ f0: UInt64, _ g0: UInt64) -> (UInt64, UInt64, UInt64, UInt64) {
+        var u: UInt64 = 8, v: UInt64 = 0, q: UInt64 = 0, r: UInt64 = 8, f = f0, g = g0
+        for _ in 0..<59 {
+            let isOdd = g & 1 == 1
+            if zeta < 0, isOdd {
+                (f, g) = (g, g &- f)
+                (u, q) = (q, q &- u)
+                (v, r) = (r, r &- v)
+                zeta = -zeta - 2
+            } else {
+                if isOdd {
+                    g &+= f
+                    q &+= u
+                    r &+= v
+                }
+                zeta -= 1
+            }
+            g >>= 1
+            u <<= 1
+            v <<= 1
+        }
+        return (0 &- u, 0 &- v, 0 &- q, 0 &- r)
+    }
+
+    /// Every round's matrix and zeta: f and g at the packed fields' edges against each other, from every zeta that matters, and random ones.
+    @Test func packedDivstepsMatchPlainOnes() {
+        let edges: [UInt64] = [0, 1, 2, 3, 0xF_FFFF, 0xF_FFFE, 0x10_0000, 0x10_0001, 0x8_0000, 0x7_FFFF, 0xFF_FFFF_FFFF, 0x55_5555_5555_5555, .max, .max - 1,
+                               .max >> 2, 1 << 61, 1 << 62, 1 << 63, 0xAAAA_AAAA_AAAA_AAAA]
+        var pairs = edges.flatMap { f in edges.map { (f | 1, $0) } }
+        var generator = SplitMix64(seed: 0xD175)
+        for _ in 0..<2000 {
+            pairs.append((UInt64.random(in: 0...UInt64.max, using: &generator) | 1, UInt64.random(in: 0...UInt64.max, using: &generator)))
+        }
+        var mismatches = 0
+        for (index, (f, g)) in pairs.enumerated() {
+            for start in index < edges.count * edges.count ? Array(-60...60) : [-1, Int(index % 1181) - 590] {
+                var zeta = Int64(start), plainZeta = zeta
+                let matrix = Divsteps.halfDelta(&zeta, f, g), plain = Self.plainRound(&plainZeta, f, g)
+                if zeta != plainZeta || UInt64(bitPattern: matrix.u) != plain.0 || UInt64(bitPattern: matrix.v) != plain.1
+                    || UInt64(bitPattern: matrix.q) != plain.2 || UInt64(bitPattern: matrix.r) != plain.3 { mismatches += 1 }
+            }
+        }
+        #expect(mismatches == 0)
+    }
+
     /// Curve25519's field takes any four limbs (values up to 2²⁵⁶ − 1, not reduced): the edges and random values
     /// unfiltered, so values from p to 2²⁵⁶ − 1 are inverted too.
     @Test func curve25519Field() {

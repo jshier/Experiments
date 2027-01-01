@@ -11,6 +11,19 @@ swift package --disable-sandbox benchmark baseline update NAME --no-progress
 ../../Tools/slim-baselines . && ../../Tools/bench-table . selection-before selection-after
 ```
 
+## 2026-12-30: several archives side by side on 32 cores (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
+
+`unwrap test A B C…`, by the bytes that count as one share of the machine (`ReadingAdmission.bytesPerShare`):
+
+| | 1 MB | 4 MB | 8 MB | **16 MB** | 32 or 64 MB | Unwrap 1.5.0 |
+|---|---:|---:|---:|---:|---:|---:|
+| 154 cabinets | 0.038 s | 0.032 | – | **0.032** | 0.032 | 0.371 |
+| 40 tarballs of 15 MB | 0.429 | 0.133 (95 MiB) | 0.126 (182 MiB) | **0.124 (349 MiB)** | 0.125 | – |
+
+It stays. 8 MB would need half the memory for 1.6% more time.
+
+`sevenZipCollisions` (d) failed since brew's 7-Zip became 26.07: its `rn` puts renamed folders in another order, and the test's model expected the old one. The test now reads the order from the archive.
+
 ## 2026-12-29: `list -j` without `JSONObject` and Foundation's dates (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 10,200 entries, instructions of the whole program: `many.zip` 300 M → 135 M (`list` without `-j`: 121 M), `many.7z` 385 M → 142 M. The same bytes on the 13,317 of 13,331 files that no other change of the day reaches.

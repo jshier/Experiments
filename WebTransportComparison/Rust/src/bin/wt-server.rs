@@ -25,7 +25,12 @@ fn main() {
 
     tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
         // The builder makes its own socket with the system's buffers, so quinn's endpoint is made here as it does.
-        let provider = crypto::default_provider();
+        // One cipher and one key exchange, which every client has: by themselves rustls' clients ask for AES-256-GCM first, the others for AES-128-GCM.
+        let mut provider = (*crypto::default_provider()).clone();
+        provider.cipher_suites.retain(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+        provider.kx_groups.retain(|group| group.name() == rustls::NamedGroup::X25519);
+        assert!(provider.cipher_suites.len() == 1 && provider.kx_groups.len() == 1);
+        let provider = Arc::new(provider);
         let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(&[&rustls::version::TLS13]).unwrap()
             .with_no_client_auth().with_single_cert(vec![certificate.der().clone()], rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into())).unwrap();
         tls.alpn_protocols = vec![b"h3".to_vec()];

@@ -173,3 +173,47 @@ package enum LZ4FrameBlocks {
         return end
     }
 }
+
+/// `.lz4` frames decoded in order into a caller's buffers, each after the 64 KiB that its matches may reach, with their
+/// contents' checksums left to the caller: for a decoder that has another task hash what it wrote (BytesCompressionAsync's
+/// `HashedLZ4Source`). ``LZ4FrameDecoder``, which it wraps, hashes as it decodes.
+@safe
+package struct LZ4FrameStream: ~Copyable, Sendable {
+    /// How far back a block's matches reach: the bytes to keep before what's decoded next.
+    package static var historySize: Int { LZ4FrameDecoder.historySize }
+    /// The bytes to read at a time: a call collects a block that its input ends in, a copy, so several of them.
+    package static func inputCapacity(blockMaximum: Int) -> Int { max(2 << 20, blockMaximum) }
+
+    /// What a call did.
+    package struct Step: Sendable {
+        package var consumed: Int
+        package var produced: Int
+        /// ``TransformStatus/finished`` at a frame's end (``endedFrame``), or between frames with all the input consumed;
+        /// ``TransformStatus/needsInput`` inside one; ``TransformStatus/needsOutput`` when the buffer is full, or the next
+        /// block didn't fit it: called again with the same buffer, it's decoded apart and delivered over several.
+        package var status: TransformStatus
+        /// The call stopped at a frame's end: what it produced is that frame's.
+        package var endedFrame: Bool
+        /// Whether what it produced (one frame's, always) goes into a content checksum.
+        package var isHashed: Bool
+        /// The content checksum that a frame ended with, if it has one.
+        package var checksum: UInt32?
+    }
+
+    private var decoder = LZ4FrameDecoder(leavingContentChecksums: true)
+
+    package init() {}
+
+    /// Decodes what it can of `input` into `buffer`, after its first `historyCount` bytes: the latest output, at least its
+    /// last ``historySize`` bytes, or (before it all) bytes that aren't output, which no match reaches: a frame's matches
+    /// are checked against its own bytes so far.
+    ///
+    /// - Throws: As ``LZ4FrameDecoder/decompress(_:into:historyCount:)``, but for content checksums, which aren't compared.
+    package mutating func decode(_ input: RawSpan, into buffer: inout MutableRawSpan, historyCount: Int) throws(BytesError) -> Step {
+        let progress = try decoder.decompress(input, into: &buffer, historyCount: historyCount)
+        return Step(
+            consumed: progress.consumed, produced: progress.produced, status: progress.status, endedFrame: decoder.endedFrame,
+            isHashed: decoder.hashesContent, checksum: decoder.contentChecksum
+        )
+    }
+}

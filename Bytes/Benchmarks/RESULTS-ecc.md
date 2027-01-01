@@ -192,8 +192,61 @@ X25519, its public key, and Ed25519's signing don't change. The portable build, 
 - **`P384Field` holds plain values**, reduced by folding with 2³⁸⁴ ≡ 2¹²⁸ + 2⁹⁶ − 2³² + 1 twice and one conditional subtraction. The order keeps Montgomery's form (`P384Scalar`).
 - **Inversions by divsteps for any number of limbs** (`WideSafeGCD`, over the rounds that P-256's have): 15 rounds of 59 steps for 384 bits, 21 for 521, in constant time, and a variable-time form for public values. Fermat's had 450 products and more.
 - **The ladders of P-384 and P-521 have their table in affine coordinates**, made with one inversion (variable-time: the point is the peer's), so that every addition is a mixed one. Verification on P-521 has a static table of G's odd multiples.
-- **Not taken**: a comb of this kind for Ed25519 and X25519's public key. 51 or 52 additions instead of 64 save about 85 products, and reading 320 to 900 more entries costs as much.
+- **Not taken** (until 2026-12-31, below): a comb of this kind for Ed25519 and X25519's public key. 51 or 52 additions instead of 64 save about 85 products, and reading 320 to 900 more entries costs as much.
 
 Correct: all of Wycheproof's vectors for the three curves, CryptoKit both ways, the combs against the ladders on every edge scalar, both inversions against Fermat's, the tables against what the arithmetic makes (93 tests in the bulk set). Constant time: `ct-gates.tsv`'s rows for
 the curves are `same` in the default, portable, and no-C builds, now with (n − 1)/2 and its neighbours, where k turns into n − k, among the secrets; `nobranch` rows for the recoding and the inversions; `SecretScan --strict` as before. An independent review, with probes of
 its own (428,800 products at the reduction's edges, 35,000 scalars, 60,000 inversions), found no defect.
+
+## 2026-12-31: every curve's inversion, P-256's reduction, and a comb for Ed25519
+
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, others building: cycles of one core. `Tools/bench-rivals --rounds 3 CryptoComparison CryptoComparisonBenchmarks`, before and after in runs of their own, thousands an operation. The last column
+is our cycles over AWS-LC's (Homebrew's, with s2n-bignum's assembly) in the same run.
+
+| Operation | Cycles before | after | Instructions before | after | ÷ AWS-LC before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| X25519 public key | 20.5 | 15.7 | 85.7 | 68.4 | 1.22 | **0.94** |
+| X25519 shared secret | 64.1 | 62.7 | 250.1 | 241.3 | 1.12 | 1.10 |
+| Ed25519 sign, 64 B | 22.0 | 17.1 | 88.3 | 71.0 | 1.19 | **0.93** |
+| Ed25519 verify, 64 B | 65.4 | 64.0 | 256.5 | 247.7 | 0.78 | 0.76 |
+| P-256 key generation | 26.4 | 23.5 | 114.1 | 99.5 | 0.72 | 0.64 |
+| P-256 public key | 25.9 | 23.1 | 112.1 | 97.4 | 1.13 | 1.01 |
+| P-256 sign digest | 34.8 | 30.6 | 143.7 | 120.4 | 0.66 | 0.58 |
+| P-256 ECDH | 106.1 | 94.2 | 450.0 | 408.0 | 1.11 | **0.98** |
+| P-256 verify digest | 115.0 | 109.5 | 489.1 | 468.5 | 1.01 | **0.96** |
+
+The "after" run still read the NIST combs' entries ahead; the code as it is doesn't. `CryptoTiming`, which compared the two, found no difference (P-256 public key 23.2 K and 23.3 K cycles). By the same tool, before the reduction's change and that one, P-384's
+ECDH went from 273.0 K to 263.0 K cycles.
+
+What changed (cycles of the pieces are from a probe with the same sources):
+
+- **Divsteps twenty at a time** (`Divsteps.Batch`): 20 bits of f share a word with f's row of the matrix, g's likewise, so that one addition does what took three. A round takes 310 cycles and 793 instructions, from 438 and 1,679; an inversion
+  modulo 2²⁵⁵ − 19 3,608 cycles, from 4,963. s2n-bignum's for P-256 takes 3,312. Every curve's inversion uses it.
+- **Ed25519's signed comb** (five teeth, spacing 4, 13 blocks; 200 entries, 19 KB): 51 additions and 3 doublings in place of 64 and 4, and each entry read before the addition of the one before it. [k]B went from 14.4 K cycles to 12.7 K by reading ahead with the
+  old windows and a cheaper scan and sign, and to 11.2 K with the comb. The section above turned the comb down because the reading costs as much as the additions saved. Alone it does; beside an addition, whose units it doesn't use, it nearly doesn't.
+- **P-256's reduction in a window of four words**: a round no longer carries on through the words above it, and the product's upper half is added once at the end. 7 instructions fewer a product; five doublings 1,245 → 1,168 cycles, a mixed addition 349 → 325.
+- **Runs of doublings in modified Jacobian coordinates** (`doubled(times:)`, the ladders of P-256 and P-384): as many products, three deep and not four. Five doublings of P-256 1,325 → 1,245 cycles, before the reduction's change.
+- **The ladder's table read in vectors**, before the doublings; a comb row's digits moved together at once and not one by one.
+
+Tried and rejected:
+
+| Variant | Result |
+|---|---|
+| Divsteps written with `?:` | branches on the secret (their 189 cycles a round were the branch predictor's) |
+| The next steps' values computed ahead, by masks | 320 to 372 cycles a round against 310 |
+| f and g in words apart from the matrix's, two batches of 30 and 29 | 306 cycles a round, for 1,097 instructions against 793; an inversion 1.2% faster |
+| Ed25519's comb with six teeth | 3% fewer cycles for a table of 31 KB and not 19 |
+| Ed25519: two sums side by side | 14.0 K cycles against 14.4 K: an addition's products already fill the multipliers |
+| P-256's comb: the entries read ahead, as Ed25519's | no difference |
+| P-256's comb: the scan spread through the addition | a public key 24.7 K → 26.1 K cycles, P-384's 58.3 K → 64.1 K |
+| P-256: m·p₃ by a borrow chain, in the new window | five doublings 1,168 → 1,230 cycles |
+| Curve25519: 38 times a low half by shifts and additions | the ladder 57.8 K → 66.2 K cycles (times 19 alone: 59.0 K) |
+| Curve25519: s2n-bignum's fold, two high halves added in the last chain | the ladder 57.8 K → 58.6 K |
+| LLVM's scheduling options, for the ladder | no better than ±0.1%, or worse |
+
+Left: X25519's ladder, about 226 cycles a step against about 211 for s2n-bignum's (its total less its inversion), with fewer instructions. And P-256's public key: two sums side by side made a pair of additions 549 cycles against 2 × 325 in a probe, but the comb would
+then end in a full addition without branches, and one scalar would need a doubling there.
+
+Correct: the 127 tests of the curves in the default, portable, and no-C builds (the portable ones before the NIST combs went back to reading in turn), with new ones for each round's matrix against steps done one by one and for Ed25519's comb against verification's
+arithmetic. An independent review, over 3 billion cases, found no defect in results, constant time, or erasure. Constant time: all 16 curve rows of `ct-gates.tsv` are `same`. `SecretScan --strict` finds what it found before. New rows of `codegen-gates.tsv` look
+for saved flags, calls, and branches in the runs of doublings and for calls in the point formulas.

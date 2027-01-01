@@ -19,6 +19,36 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-31: Base64 in lines, a line at a time (`BytesBase64`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`Tools/bench-rivals Bytes Base64Benchmarks 'Decode 16 KB, 76.*'`, thousands of cycles and instructions of the row's iteration:
+
+| | Cycles | Instructions | simdutf's cycles |
+|---|---:|---:|---:|
+| Before: each run found by a scan, copied by `memmove` | 4,940 | 22,430 | 1,786 |
+| 64 bytes at a time, up to the next whitespace | 4,055 | 12,820 | |
+| Lines like the first taken whole | 2,245 | 12,624 | |
+| … with one bounds check a line | **2,042** | 9,830 | 1,783 |
+| … and a buffer of 2,048 (not kept: 3%) | 1,977 | 9,150 | |
+
+Where the next line starts depended on where this one's whitespace was found: a chain of about 25 cycles, twice a line. Now a line is taken to be as long as the first, with the same line break after it; whitespace inside it is an invalid character to
+the decoder, and then the text is decoded again looking at every character, which gives the bytes or the error there really is. Lines of 16 to 256 characters. Still 1.15 times simdutf's cycles; text without whitespace is 0.85.
+
+## 2026-12-30: how many cores read JSON (`BytesJSONAsync`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
+
+Records of about 300 bytes, `readConcurrently` and `[Value](concurrentlyReading:)`, medians in ms (CPU time in brackets), by the cores described to them:
+
+| Cores | 4 MB of lines | 50 MB of lines | 50 MB, an array | 400 MB of lines |
+|---:|---:|---:|---:|---:|
+| 1 | 4.54 | 54.6 (56) | 35.2 (36) | 429 (429) |
+| 8 | 0.77 | 8.18 (62) | 7.35 (55) | 65.2 (497) |
+| 16 | 0.52 | 5.67 (80) | **5.46** (75) | 38.2 (559) |
+| **24** | **0.45** | **5.42** (112) | 5.98 (122) | **32.7** (683) |
+| 32 (before) | 0.46 | 7.06 (191) | 7.74 (199) | 38.3 (1,032) |
+
+All 32 were slower than the 24 performance cores and took 1.5 to 1.7 times the CPU time, most likely for the memory of the values, whose pages the kernel gives out (not traced). So a machine with more than 16 cores uses its performance cores only, no fewer than 16
+(`_ParallelParts.workers(_:)`); one with up to 16 uses all, as before. Parts for each worker, 1, 2, 4, or 8, are within 8% of each other: still 4.
+
 ## 2026-12-29: `@JSONRecord` enums whose cases have values (`BytesJSON`, `BytesJSONMacros`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 13.9, others building: instructions and allocations are the firm numbers)
 
 A feed of 1,000 commits of seven members, 130 bytes each, as an array of an enum, against the struct that reads the same bytes; `json-enums-new`, instructions and cycles for each:

@@ -25,7 +25,7 @@ public extension JSONLines {
         let count = _ParallelParts<Value>.count(forByteCount: text.count, resources), stride = text.count / count
         guard count > 1 else { return try read(Value.self, from: text.span.bytes, maximumDepth: maximumDepth) }
         let parts = _ParallelParts<Value>(count: count)
-        await forEachClaimed(count, workers: resources.cores, state: {}) { index, _ in
+        await forEachClaimed(count, workers: _ParallelParts<Value>.workers(resources), state: {}) { index, _ in
             guard parts.isWanted(index) else { return }
             // From the first line that starts in the part, to the first that starts after it.
             let bytes = text.span.bytes
@@ -56,10 +56,10 @@ public extension Array where Element: JSONReadable & Sendable {
     /// - Parameter resources: The machine: how many cores it has.
     @export(implementation)
     init(concurrentlyReading text: [UInt8], maximumDepth: Int = 128, resources: SystemResources = .current) async throws(JSONReadingError) {
-        let count = _ParallelParts<Element>.count(forByteCount: text.count, resources)
-        if count > 1, let cuts = await _cuts(in: text, count: count, workers: resources.cores), cuts.places.count > 1 {
+        let count = _ParallelParts<Element>.count(forByteCount: text.count, resources), workers = _ParallelParts<Element>.workers(resources)
+        if count > 1, let cuts = await _cuts(in: text, count: count, workers: workers), cuts.places.count > 1 {
             let parts = _ParallelParts<Element>(count: cuts.places.count)
-            await forEachClaimed(cuts.places.count, workers: resources.cores, state: {}) { index, _ in
+            await forEachClaimed(cuts.places.count, workers: workers, state: {}) { index, _ in
                 guard parts.isWanted(index) else { return }
                 var elements = _JSONStack<Element>()
                 let end = index + 1 < cuts.places.count ? cuts.places[index + 1] : nil
@@ -126,10 +126,16 @@ public final class _ParallelParts<Value: Sendable>: Sendable {
 
     public init(count: Int) { state = Mutex(State(parts: [Part?](repeating: nil, count: count))) }
 
+    /// How many tasks read at once: every core up to 16, and of a machine that has more its performance cores.
+    ///
+    /// Reading makes memory for its values, whose pages the system hands out to one after the other, so what many cores gain gets less: of an M3 Ultra (24 + 8) 24 read
+    /// 50 MB of lines in 5.4 ms and all 32 in 7.1, for 1.7 times the CPU time; 400 MB took 33 and 38 ms, and an array of 50 MB 6.0 and 7.7. (An M1 Max's ten were measured together, 2026-12-26.)
+    public static func workers(_ resources: SystemResources) -> Int { min(resources.cores, Swift.max(16, resources.performanceCores)) }
+
     /// How many parts a text is worth: none is smaller than what takes longer to read than a task to start.
     public static func count(forByteCount count: Int, _ resources: SystemResources) -> Int {
-        let cores = resources.cores
-        return cores > 1 ? Swift.max(1, min(count / (64 << 10), cores * 4)) : 1
+        let workers = workers(resources)
+        return workers > 1 ? Swift.max(1, min(count / (64 << 10), workers * 4)) : 1
     }
 
     /// Whether a part's values are still needed: not after one that couldn't be read.

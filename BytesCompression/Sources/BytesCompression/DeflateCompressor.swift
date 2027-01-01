@@ -172,6 +172,7 @@ struct DeflateCompressor: ~Copyable {
     /// `MaskedTable`: no bounds check left, and no mask where the index is a hash's top bits). The parsers state each
     /// table's count once, so the optimizer knows the masks.
     typealias Table = MaskedTable<Int16>
+    typealias LinkTable = MaskedTable<UInt64>
 
     /// Hash-chain heads for 3-byte prefixes (one entry each), at levels 2–9; at 0 and 1, which never read it (so resets
     /// don't clear it either), one entry.
@@ -182,6 +183,11 @@ struct DeflateCompressor: ~Copyable {
     /// Each position's previous position with the same 4-byte hash, indexed by relative position (levels 2–9; one
     /// entry at 0 and 1).
     private var chains: Table
+    /// The same with the next four positions in each entry (``Hops``), for the lazy levels (5–9) while their searches are long (`choosePlaces`); one entry until
+    /// a stream has needed it.
+    private var links: LinkTable
+    /// Which of the two the current stream's positions are in.
+    private var isInLinks = false
     /// The buffer offset that relative position 0 stands for.
     var base = 0
     /// Hashes of the next position, computed when the previous one is searched.
@@ -237,6 +243,7 @@ struct DeflateCompressor: ~Copyable {
         hash3 = Table(uninitializedCount: chained ? 1 << Self.hash3Bits : 1)
         hash4 = Table(uninitializedCount: hashed ? 1 << Self.hash4Bits : 1)
         chains = Table(uninitializedCount: chained ? Self.windowSize : 1)
+        links = LinkTable(count: 1, repeating: Hops.empty)
         sequences = UninitializedBuffer(count: Self.maximumSequences &+ 1)
         staging = StagingBuffer(count: Self.stagingCapacity)
         lengthSlots = Self.makeLengthSlots()
@@ -269,6 +276,8 @@ struct DeflateCompressor: ~Copyable {
         }
         if chained && hash3.count == 1 {
             hash3 = Table(uninitializedCount: 1 << Self.hash3Bits)
+        }
+        if chained && chains.count == 1 {
             chains = Table(uninitializedCount: Self.windowSize)
             chains.fill(Self.emptyEntry, groupedAs: TableGroup.self) // As `init`: a rebase reads every entry.
         }
@@ -282,6 +291,7 @@ struct DeflateCompressor: ~Copyable {
     /// the empty head). The heads are cleared 64 bytes per store, only those the level reads: none at level 0, no
     /// 3-byte heads at level 1 (the review's measurement: level 1's 64-byte streams 74.5 K → 45.9 K instructions).
     mutating func reset() {
+        isInLinks = false
         switch parameters.strategy {
         case .stored:
             break
@@ -449,11 +459,12 @@ struct DeflateCompressor: ~Copyable {
             let blockEnd = Self.maximumBlockEnd(start, limit, Self.fastBlockLength)
             end = parseFastest(buffer, from: start, blockEnd: blockEnd, dataEnd: dataEnd)
         case .greedy, .lazy, .lazy2:
-            if minimumMatch == 0 { // The stream's first block.
+            let isFirst = minimumMatch == 0
+            if isFirst {
                 minimumMatch = Self.minimumMatchLength(scanning: buffer, from: start, to: dataEnd, depth: parameters.maxSearchDepth)
             }
             let blockEnd = Self.maximumBlockEnd(start, limit, Self.softMaximumBlockLength)
-            end = parseChained(buffer, from: start, blockEnd: blockEnd, dataEnd: dataEnd)
+            end = parseChained(buffer, from: start, blockEnd: blockEnd, dataEnd: dataEnd, isFirst: isFirst)
             minimumMatch = Self.minimumMatchLength(frequencies, depth: parameters.maxSearchDepth)
         }
         writeBlock(buffer, from: start, to: end, isFinal: isFinal && end >= limit)
@@ -565,6 +576,18 @@ struct DeflateCompressor: ~Copyable {
     static func rebase(_ table: inout Table) {
         var entries = table.mutableSpan
         rebase(&entries)
+    }
+
+    /// The same over the four positions of every link.
+    static func rebase(_ table: inout LinkTable) {
+        var entries = table.mutableSpan
+        entries.withUnsafeMutableBytes { bytes in
+            // Unsafe: the links' memory as 16-bit positions. Safe: any bits are an `Int16`, the memory is aligned to 64 bytes, and nothing else uses it meanwhile.
+            unsafe bytes.withMemoryRebound(to: Int16.self) { positions in
+                var span = unsafe positions.mutableSpan
+                rebase(&span)
+            }
+        }
     }
 
     /// The distance's symbol: 0–3 for distances 1–4, then two symbols per power of two.
@@ -750,59 +773,203 @@ struct DeflateCompressor: ~Copyable {
     // MARK: - Levels 2–9: hash chains
 
     /// Parses a block with hash chains (libdeflate's `hc_matchfinder`): greedy, lazy, or lazy2.
-    private mutating func parseChained(_ buffer: RawSpan, from start: Int, blockEnd: Int, dataEnd: Int) -> Int {
-        var sequences = sequences.mutableSpan
+    private mutating func parseChained(_ buffer: RawSpan, from start: Int, blockEnd: Int, dataEnd: Int, isFirst: Bool) -> Int {
         precondition(
             hash3.count == 1 << Self.hash3Bits && hash4.count == 1 << Self.hash4Bits
                 && chains.count == Self.windowSize && sequences.count == Self.maximumSequences &+ 1
         )
-        var state = ChainState(
-            base: base, nextHash3: nextHash3, nextHash4: nextHash4, frequencies: DeflateFrequencies(),
-            split: BlockSplitStatistics(), run: 0, count: 0
-        )
-        let position: Int = switch parameters.strategy {
-        case .greedy:
-            Self.parseGreedy(buffer, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots, &hash3, &hash4, &chains, &sequences, &state)
-        case .lazy:
-            Self.parseLazy(buffer, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots, lazy2: false, &hash3, &hash4, &chains, &sequences, &state)
-        default:
-            Self.parseLazy(buffer, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots, lazy2: true, &hash3, &hash4, &chains, &sequences, &state)
+        var state = ChainState(place: ChainPlace(base: base, nextHash3: nextHash3, nextHash4: nextHash4))
+        var position = start
+        if parameters.strategy == .greedy {
+            var sequences = sequences.mutableSpan
+            position = Self.parseGreedy(buffer, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots.span, &hash3, &hash4, &chains, &sequences, &state)
+        } else {
+            // The stream's first positions say how long its searches are; after that each block says it for the next.
+            let trialEnd = isFirst && blockEnd &- start >= 2 &* Self.trialLength ? start &+ Self.trialLength : blockEnd
+            position = parseLazily(buffer, start, start, trialEnd, dataEnd, &state)
+            choosePlaces(start, position, dataEnd, state)
+            // (What the parser asks between two positions.)
+            if position >= trialEnd && position < blockEnd && state.counters.count < Self.maximumSequences
+                && !state.statistics.split.shouldEndBlock(blockStart: start, position: position, end: dataEnd) {
+                position = parseLazily(buffer, start, position, blockEnd, dataEnd, &state)
+                choosePlaces(start, position, dataEnd, state)
+            }
         }
-        sequences[state.count] = UInt64(state.run)
-        sequenceCount = state.count &+ 1
-        frequencies = state.frequencies
-        base = state.base
-        nextHash3 = state.nextHash3
-        nextHash4 = state.nextHash4
+        var sequences = sequences.mutableSpan
+        sequences[state.counters.count] = UInt64(state.counters.run)
+        sequenceCount = state.counters.count &+ 1
+        frequencies = state.statistics.frequencies
+        base = state.place.base
+        nextHash3 = state.place.nextHash3
+        nextHash4 = state.place.nextHash4
         return position
     }
 
-    /// The hash-chain parsers' running state, kept in registers by passing it to one function.
-    struct ChainState {
+    private mutating func parseLazily(
+        _ buffer: RawSpan, _ blockStart: Int, _ start: Int, _ blockEnd: Int, _ dataEnd: Int, _ state: inout ChainState
+    ) -> Int {
+        let lazy2 = parameters.strategy == .lazy2
+        var sequences = sequences.mutableSpan
+        if isInLinks {
+            precondition(links.count == Self.windowSize)
+            return Self.parseLazy(Hops.self, buffer, blockStart, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots.span, lazy2: lazy2, &hash3, &hash4, &links, &sequences, &state)
+        }
+        return Self.parseLazy(SingleHop.self, buffer, blockStart, start, blockEnd, dataEnd, parameters, minimumMatch, lengthSlots.span, lazy2: lazy2, &hash3, &hash4, &chains, &sequences, &state)
+    }
+
+    /// How much of a stream is parsed before that's first decided. Files shorter than twice this aren't worth moving anything for.
+    static var trialLength: Int { 16 << 10 }
+
+    /// Puts the window's positions where what comes next is parsed faster, if it's like what the block was so far (`start..<position`): four to a link where
+    /// searches are long (one and a half positions a byte, from where nearly every text and image gained by it), one where they aren't: there putting a position before the
+    /// others costs more than following saves, up to twice the time in an image's flat areas. The matches are the same either way.
+    private mutating func choosePlaces(_ start: Int, _ position: Int, _ dataEnd: Int, _ state: ChainState) {
+        guard dataEnd &- position >= 2 &* Self.trialLength else { return }
+        // In sixteenths a byte, and less to stay with links than to go to them.
+        let steps = state.place.walked &* 16 / (position &- start)
+        let isLong = steps >= (isInLinks ? 16 : 24)
+        if isLong != isInLinks { movePlaces(position &- state.place.base) }
+    }
+
+    /// Moves the window's positions, the last of which is before `current`, into the other of the two tables.
+    @inline(never)
+    private mutating func movePlaces(_ current: Int) {
+        if isInLinks {
+            for index in 0..<Self.windowSize { chains[index] = Int16(truncatingIfNeeded: links[index]) }
+        } else {
+            if links.count == 1 { links = LinkTable(count: Self.windowSize, repeating: Hops.empty) }
+            // From the oldest on: a link is made of the one before.
+            var place = current &- Self.windowSize
+            while place < current {
+                links[place] = Hops.link(before: chains[place], links)
+                place &+= 1
+            }
+        }
+        isInLinks.toggle()
+    }
+
+    /// Where the hash-chain parsers are. Each has it in a local of its own and gives it back at its end: within ``ChainState``, which is
+    /// memory for its tables' sake, every byte waited for the hashes the one before had just stored.
+    struct ChainPlace {
         var base: Int
         var nextHash3: Int
         var nextHash4: Int
-        var frequencies: DeflateFrequencies
-        var split: BlockSplitStatistics
-        var run: UInt32
-        var count: Int
+        /// How many positions the lazy parser's searches have gone on to.
+        var walked = 0
+    }
+
+    /// The literals since the last match, and the matches so far. The greedy parser has them in a local too (3 to 7% of its cycles); the lazy one,
+    /// which runs out of registers with them, leaves them where they are (2 to 4%).
+    struct ChainCounters {
+        var run: UInt32 = 0
+        var count = 0
+    }
+
+    /// The hash-chain parsers' running state.
+    struct ChainState {
+        var place: ChainPlace
+        var counters = ChainCounters()
+        var statistics = ChainStatistics()
+    }
+
+    /// What the parsers count for the block's codes, and for where it ends.
+    struct ChainStatistics {
+        var frequencies = DeflateFrequencies()
+        var split = BlockSplitStatistics()
 
         @inline(__always)
-        mutating func literal(_ byte: UInt8, observe: Bool = true) {
+        mutating func literal(_ byte: UInt8, _ counters: inout ChainCounters) {
             frequencies.literalLength[Int(byte)] &+= 1
-            if observe { split.observeLiteral(byte) }
-            run &+= 1
+            split.observeLiteral(byte)
+            counters.run &+= 1
         }
 
         @inline(__always)
-        mutating func match(length: Int, distance: Int, _ lengthSlots: InlineArray<259, UInt8>, _ sequences: inout MutableSpan<UInt64>) {
+        mutating func match(
+            length: Int, distance: Int, _ lengthSlots: Span<UInt8>, _ sequences: inout MutableSpan<UInt64>, _ counters: inout ChainCounters
+        ) {
             frequencies.literalLength[257 &+ Int(lengthSlots[length])] &+= 1
             frequencies.distance[DeflateCompressor.distanceSlot(distance)] &+= 1
             split.observeMatch(length: length)
-            sequences[count] = UInt64(run) | UInt64(length) &<< 32 | UInt64(distance) &<< 48
-            count &+= 1
-            run = 0
+            sequences[counters.count] = UInt64(counters.run) | UInt64(length) &<< 32 | UInt64(distance) &<< 48
+            counters.count &+= 1
+            counters.run = 0
         }
+    }
+
+    /// Where a search is in a hash chain: how its next position is found, and how one is put before the others. `Int16` tables hold one position an entry, links four.
+    ///
+    /// Following single positions is a chain of loads, each waiting for the one before, from tables larger than the first cache. With four in an entry only every
+    /// fourth step waits, for a load that began four steps before; putting one before the others takes another load, so it's for levels that search deeply.
+    /// (libdeflate 1.27's `multi_hop`.) The positions visited are the same.
+    protocol ChainWalk {
+        associatedtype Entry: BitwiseCopyable & FixedWidthInteger
+        /// Whether searches are long, so that it's worth asking for the next position's buckets before they're needed.
+        static var isLong: Bool { get }
+        /// Links `current` to the chain that starts at `first`, and starts a search there.
+        init(prepending current: Int, to first: Int16, in table: inout MaskedTable<Entry>)
+        /// The position after `node`.
+        mutating func next(after node: Int, in table: borrowing MaskedTable<Entry>) -> Int
+        static func prepend(_ current: Int, to first: Int16, in table: inout MaskedTable<Entry>)
+        static func rebase(_ table: inout MaskedTable<Entry>)
+    }
+
+    struct SingleHop: ChainWalk {
+        static var isLong: Bool { false }
+        @inline(__always)
+        init(prepending current: Int, to first: Int16, in table: inout Table) { table[current] = first }
+        @inline(__always)
+        mutating func next(after node: Int, in table: borrowing Table) -> Int { Int(table[node]) }
+        @inline(__always)
+        static func prepend(_ current: Int, to first: Int16, in table: inout Table) { table[current] = first }
+        @inline(__always)
+        static func rebase(_ table: inout Table) { DeflateCompressor.rebase(&table) }
+    }
+
+    /// Four positions in a link, the next in its low 16 bits.
+    struct Hops: ChainWalk {
+        static var isLong: Bool { true }
+        /// The positions left of the current link, and the link after its last, already loading.
+        var link: UInt64
+        var following: UInt64
+        var left = 4
+
+        /// A link to nothing, four times (``emptyEntry``).
+        static var empty: UInt64 { 0x8000_8000_8000_8000 }
+
+        /// The link of what's put before `first`: that, and the first three of its own link. (What follows an empty position or one outside the window is
+        /// anything, and never looked at.)
+        @inline(__always)
+        static func link(before first: Int16, _ table: borrowing LinkTable) -> UInt64 { table[Int(first)] &<< 16 | UInt64(UInt16(bitPattern: first)) }
+
+        @inline(__always)
+        static func last(of link: UInt64) -> Int { Int(truncatingIfNeeded: link &>> 48) }
+
+        @inline(__always)
+        init(prepending current: Int, to first: Int16, in table: inout LinkTable) {
+            link = table[Int(first)]
+            table[current] = link &<< 16 | UInt64(UInt16(bitPattern: first))
+            following = table[Self.last(of: link)]
+        }
+
+        @inline(__always)
+        mutating func next(after node: Int, in table: borrowing LinkTable) -> Int {
+            let next = Int(Int16(truncatingIfNeeded: link))
+            left &-= 1
+            if left != 0 {
+                link &>>= 16
+            } else {
+                link = following
+                left = 4
+                following = table[Self.last(of: link)]
+            }
+            return next
+        }
+
+        @inline(__always)
+        static func prepend(_ current: Int, to first: Int16, in table: inout LinkTable) { table[current] = link(before: first, table) }
+        @inline(__always)
+        static func rebase(_ table: inout LinkTable) { DeflateCompressor.rebase(&table) }
     }
 
     /// The longest match at `position` (libdeflate's `hc_matchfinder_longest_match`), inserting `position`
@@ -812,34 +979,41 @@ struct DeflateCompressor: ~Copyable {
     ///   - bestLength: Only longer matches count (the minimum match length minus 1, or the current match's).
     ///   - maxLength: The longest match allowed: at most the bytes left.
     ///   - niceLength: Stop searching at a match this long.
+    ///   - prefetches: Whether to ask for the next position's buckets, which pays where searches wait for memory.
+    ///   - counts: Whether to add the positions gone on to to `place.walked`.
     ///   - depth: The most chain entries to visit.
     /// - Returns: The best length (`bestLength` if nothing longer was found) and its distance.
-    @inline(__always)
-    static func longestMatch(
+    @inline(always)
+    static func longestMatch<Walk: ChainWalk>(
+        _ walking: Walk.Type, prefetches: Bool, counts: Bool,
         _ buffer: RawSpan, _ position: Int, bestLength initialLength: Int, maxLength: Int, niceLength: Int, depth: Int,
-        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout Table,
-        _ state: inout ChainState
+        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout MaskedTable<Walk.Entry>,
+        _ place: inout ChainPlace
     ) -> (length: Int, distance: Int) {
         var bestLength = initialLength
         guard maxLength >= 5 else { return (bestLength, 0) }
-        var current = position &- state.base
+        var current = position &- place.base
         while current >= windowSize {
             rebase(&hash3)
             rebase(&hash4)
-            rebase(&chains)
-            state.base &+= windowSize
+            Walk.rebase(&chains)
+            place.base &+= windowSize
             current &-= windowSize
         }
-        let base = state.base
+        let base = place.base
         let cutoff = current &- windowSize
-        let node3 = Int(hash3[state.nextHash3])
-        var node4 = Int(hash4[state.nextHash4])
-        hash3[state.nextHash3] = Int16(truncatingIfNeeded: current)
-        hash4[state.nextHash4] = Int16(truncatingIfNeeded: current)
-        chains[current] = Int16(truncatingIfNeeded: node4)
+        let node3 = Int(hash3[place.nextHash3])
+        var node4 = Int(hash4[place.nextHash4])
+        hash3[place.nextHash3] = Int16(truncatingIfNeeded: current)
+        hash4[place.nextHash4] = Int16(truncatingIfNeeded: current)
+        var walk = Walk(prepending: current, to: Int16(truncatingIfNeeded: node4), in: &chains)
         let next = load32(buffer, position &+ 1)
-        state.nextHash3 = hash(next & 0xFF_FFFF, bits: hash3Bits)
-        state.nextHash4 = hash(next, bits: hash4Bits)
+        place.nextHash3 = hash(next & 0xFF_FFFF, bits: hash3Bits)
+        place.nextHash4 = hash(next, bits: hash4Bits)
+        if prefetches {
+            hash3.prefetch(place.nextHash3)
+            hash4.prefetch(place.nextHash4)
+        }
 
         var remaining = depth
         var bestCandidate = position
@@ -855,16 +1029,11 @@ struct DeflateCompressor: ~Copyable {
             guard node4 > cutoff else { return (bestLength, position &- bestCandidate) }
             // The first 4-byte match.
             while load32(buffer, base &+ node4) != sequence {
-                node4 = Int(chains[node4])
-                remaining &-= 1
-                guard node4 > cutoff && remaining > 0 else { return (bestLength, position &- bestCandidate) }
+                guard advance(&walk, &node4, &remaining, cutoff, chains) else { return (bestLength, position &- bestCandidate) }
             }
             bestCandidate = base &+ node4
             bestLength = extend(buffer, position, bestCandidate, from: 4, maxLength: maxLength)
-            guard bestLength < niceLength else { return (bestLength, position &- bestCandidate) }
-            node4 = Int(chains[node4])
-            remaining &-= 1
-            guard node4 > cutoff && remaining > 0 else { return (bestLength, position &- bestCandidate) }
+            guard bestLength < niceLength, advance(&walk, &node4, &remaining, cutoff, chains) else { return (bestLength, position &- bestCandidate) }
         } else {
             guard node4 > cutoff && bestLength < niceLength else { return (bestLength, 0) }
         }
@@ -882,38 +1051,54 @@ struct DeflateCompressor: ~Copyable {
                     if bestLength >= niceLength { break }
                 }
             }
-            node4 = Int(chains[node4])
-            remaining &-= 1
-            guard node4 > cutoff && remaining > 0 else { break }
+            // The depth before the next entry is loaded, a branch of its own: tested together (one `ccmp`), the end of a search that the branch predictor
+            // missed was only known when every entry of the chain had come from memory (a fifth of the time).
+            guard advance(&walk, &node4, &remaining, cutoff, chains) else { break }
         }
+        if counts { place.walked &+= depth &- remaining }
         return (bestLength, bestCandidate == position ? 0 : position &- bestCandidate)
+    }
+
+    /// Goes to the next position of the chain; `false` at its end, or the search's.
+    @inline(__always)
+    static func advance<Walk: ChainWalk>(_ walk: inout Walk, _ node: inout Int, _ remaining: inout Int, _ cutoff: Int, _ chains: borrowing MaskedTable<Walk.Entry>) -> Bool {
+        if Walk.isLong {
+            remaining &-= 1
+            guard remaining > 0 else { return false }
+            node = walk.next(after: node, in: chains)
+            return node > cutoff
+        }
+        node = walk.next(after: node, in: chains)
+        remaining &-= 1
+        return node > cutoff && remaining > 0
     }
 
     /// Inserts `count` positions from `position` without searching (libdeflate's
     /// `hc_matchfinder_skip_bytes`), if 5 bytes remain after them for their hashes.
-    @inline(__always)
-    static func skip(
+    @inline(always)
+    static func skip<Walk: ChainWalk>(
+        _ walking: Walk.Type, prefetches: Bool,
         _ buffer: RawSpan, _ position: Int, count: Int, dataEnd: Int,
-        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout Table,
-        _ state: inout ChainState
+        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout MaskedTable<Walk.Entry>,
+        _ place: inout ChainPlace
     ) {
         guard count > 0 && count &+ 5 <= dataEnd &- position else { return }
-        var current = position &- state.base
+        var current = position &- place.base
         var inserted = position
-        var h3 = state.nextHash3
-        var h4 = state.nextHash4
+        var h3 = place.nextHash3
+        var h4 = place.nextHash4
         var remaining = count
         while remaining > 0 { // Not `for … in`: see `rebase`.
             remaining &-= 1
             while current >= windowSize {
                 rebase(&hash3)
                 rebase(&hash4)
-                rebase(&chains)
-                state.base &+= windowSize
+                Walk.rebase(&chains)
+                place.base &+= windowSize
                 current &-= windowSize
             }
             hash3[h3] = Int16(truncatingIfNeeded: current)
-            chains[current] = hash4[h4]
+            Walk.prepend(current, to: hash4[h4], in: &chains)
             hash4[h4] = Int16(truncatingIfNeeded: current)
             inserted &+= 1
             current &+= 1
@@ -921,48 +1106,57 @@ struct DeflateCompressor: ~Copyable {
             h3 = hash(next & 0xFF_FFFF, bits: hash3Bits)
             h4 = hash(next, bits: hash4Bits)
         }
-        state.nextHash3 = h3
-        state.nextHash4 = h4
+        place.nextHash3 = h3
+        place.nextHash4 = h4
+        if prefetches {
+            hash3.prefetch(h3)
+            hash4.prefetch(h4)
+        }
     }
 
     /// Greedy parsing: take the longest match at each position (libdeflate's levels 2–4).
     @inline(never)
     static func parseGreedy(
         _ buffer: RawSpan, _ start: Int, _ blockEnd: Int, _ dataEnd: Int, _ parameters: DeflateLevelParameters,
-        _ minimumMatch: Int, _ lengthSlots: InlineArray<259, UInt8>,
+        _ minimumMatch: Int, _ lengthSlots: Span<UInt8>,
         _ hash3: inout Table, _ hash4: inout Table, _ chains: inout Table,
         _ sequences: inout MutableSpan<UInt64>, _ state: inout ChainState
     ) -> Int {
         var position = start
+        var place = state.place
+        var counters = state.counters
         let depth = parameters.maxSearchDepth
         repeat {
             let maxLength = min(Deflate.maximumMatch, dataEnd &- position)
             let niceLength = min(parameters.niceLength, maxLength)
             let (length, distance) = longestMatch(
+                SingleHop.self, prefetches: true, counts: false,
                 buffer, position, bestLength: minimumMatch &- 1, maxLength: maxLength, niceLength: niceLength,
-                depth: depth, &hash3, &hash4, &chains, &state
+                depth: depth, &hash3, &hash4, &chains, &place
             )
             // A 3-byte match far away costs about as much as its literals.
             if length >= minimumMatch && (length > 3 || distance <= 4096) {
-                state.match(length: length, distance: distance, lengthSlots, &sequences)
-                skip(buffer, position &+ 1, count: length &- 1, dataEnd: dataEnd, &hash3, &hash4, &chains, &state)
+                state.statistics.match(length: length, distance: distance, lengthSlots, &sequences, &counters)
+                skip(SingleHop.self, prefetches: true, buffer, position &+ 1, count: length &- 1, dataEnd: dataEnd, &hash3, &hash4, &chains, &place)
                 position &+= length
             } else {
-                state.literal(byte(buffer, position))
+                state.statistics.literal(byte(buffer, position), &counters)
                 position &+= 1
             }
-        } while position < blockEnd && state.count < maximumSequences
-            && !state.split.shouldEndBlock(blockStart: start, position: position, end: dataEnd)
+        } while position < blockEnd && counters.count < maximumSequences
+            && !state.statistics.split.shouldEndBlock(blockStart: start, position: position, end: dataEnd)
+        state.place = place
+        state.counters = counters
         return position
     }
 
     /// Lazy parsing: before taking a match, look for a better one at the next position (and with `lazy2`,
     /// the one after), weighing a longer length against a farther distance (libdeflate's levels 5–9).
     @inline(never)
-    static func parseLazy(
-        _ buffer: RawSpan, _ start: Int, _ blockEnd: Int, _ dataEnd: Int, _ parameters: DeflateLevelParameters,
-        _ minimumMatch: Int, _ lengthSlots: InlineArray<259, UInt8>, lazy2: Bool,
-        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout Table,
+    static func parseLazy<Walk: ChainWalk>(
+        _ walking: Walk.Type, _ buffer: RawSpan, _ blockStart: Int, _ start: Int, _ blockEnd: Int, _ dataEnd: Int, _ parameters: DeflateLevelParameters,
+        _ minimumMatch: Int, _ lengthSlots: Span<UInt8>, lazy2: Bool,
+        _ hash3: inout Table, _ hash4: inout Table, _ chains: inout MaskedTable<Walk.Entry>,
         _ sequences: inout MutableSpan<UInt64>, _ state: inout ChainState
     ) -> Int {
         var position = start
@@ -971,11 +1165,12 @@ struct DeflateCompressor: ~Copyable {
             var maxLength = min(Deflate.maximumMatch, dataEnd &- position)
             var niceLength = min(parameters.niceLength, maxLength)
             var (length, distance) = longestMatch(
+                Walk.self, prefetches: Walk.isLong, counts: true,
                 buffer, position, bestLength: minimumMatch &- 1, maxLength: maxLength, niceLength: niceLength,
-                depth: depth, &hash3, &hash4, &chains, &state
+                depth: depth, &hash3, &hash4, &chains, &state.place
             )
             if length < minimumMatch || (length == 3 && distance > 8192) {
-                state.literal(byte(buffer, position))
+                state.statistics.literal(byte(buffer, position), &state.counters)
                 position &+= 1
                 continue
             }
@@ -983,8 +1178,8 @@ struct DeflateCompressor: ~Copyable {
             // A match at the position before `position`.
             while true {
                 if length >= niceLength {
-                    state.match(length: length, distance: distance, lengthSlots, &sequences)
-                    skip(buffer, position, count: length &- 1, dataEnd: dataEnd, &hash3, &hash4, &chains, &state)
+                    state.statistics.match(length: length, distance: distance, lengthSlots, &sequences, &state.counters)
+                    skip(Walk.self, prefetches: Walk.isLong, buffer, position, count: length &- 1, dataEnd: dataEnd, &hash3, &hash4, &chains, &state.place)
                     position &+= length &- 1
                     break
                 }
@@ -992,12 +1187,13 @@ struct DeflateCompressor: ~Copyable {
                 maxLength = min(Deflate.maximumMatch, dataEnd &- position)
                 niceLength = min(parameters.niceLength, maxLength)
                 let (nextLength, nextDistance) = longestMatch(
+                    Walk.self, prefetches: Walk.isLong, counts: true,
                     buffer, position, bestLength: length &- 1, maxLength: maxLength, niceLength: niceLength,
-                    depth: depth &>> 1, &hash3, &hash4, &chains, &state
+                    depth: depth &>> 1, &hash3, &hash4, &chains, &state.place
                 )
                 position &+= 1
                 if nextLength >= length && 4 &* (nextLength &- length) &+ (log2(distance) &- log2(nextDistance)) > 2 {
-                    state.literal(byte(buffer, position &- 2))
+                    state.statistics.literal(byte(buffer, position &- 2), &state.counters)
                     length = nextLength
                     distance = nextDistance
                     continue
@@ -1006,31 +1202,32 @@ struct DeflateCompressor: ~Copyable {
                     maxLength = min(Deflate.maximumMatch, dataEnd &- position)
                     niceLength = min(parameters.niceLength, maxLength)
                     let (thirdLength, thirdDistance) = longestMatch(
+                        Walk.self, prefetches: Walk.isLong, counts: true,
                         buffer, position, bestLength: length &- 1, maxLength: maxLength, niceLength: niceLength,
-                        depth: depth &>> 2, &hash3, &hash4, &chains, &state
+                        depth: depth &>> 2, &hash3, &hash4, &chains, &state.place
                     )
                     position &+= 1
                     if thirdLength >= length && 4 &* (thirdLength &- length) &+ (log2(distance) &- log2(thirdDistance)) > 6 {
-                        state.literal(byte(buffer, position &- 3))
-                        state.literal(byte(buffer, position &- 2))
+                        state.statistics.literal(byte(buffer, position &- 3), &state.counters)
+                        state.statistics.literal(byte(buffer, position &- 2), &state.counters)
                         length = thirdLength
                         distance = thirdDistance
                         continue
                     }
-                    state.match(length: length, distance: distance, lengthSlots, &sequences)
+                    state.statistics.match(length: length, distance: distance, lengthSlots, &sequences, &state.counters)
                     if length > 3 {
-                        skip(buffer, position, count: length &- 3, dataEnd: dataEnd, &hash3, &hash4, &chains, &state)
+                        skip(Walk.self, prefetches: Walk.isLong, buffer, position, count: length &- 3, dataEnd: dataEnd, &hash3, &hash4, &chains, &state.place)
                         position &+= length &- 3
                     }
                 } else {
-                    state.match(length: length, distance: distance, lengthSlots, &sequences)
-                    skip(buffer, position, count: length &- 2, dataEnd: dataEnd, &hash3, &hash4, &chains, &state)
+                    state.statistics.match(length: length, distance: distance, lengthSlots, &sequences, &state.counters)
+                    skip(Walk.self, prefetches: Walk.isLong, buffer, position, count: length &- 2, dataEnd: dataEnd, &hash3, &hash4, &chains, &state.place)
                     position &+= length &- 2
                 }
                 break
             }
-        } while position < blockEnd && state.count < maximumSequences
-            && !state.split.shouldEndBlock(blockStart: start, position: position, end: dataEnd)
+        } while position < blockEnd && state.counters.count < maximumSequences
+            && !state.statistics.split.shouldEndBlock(blockStart: blockStart, position: position, end: dataEnd)
         return position
     }
 

@@ -153,6 +153,14 @@ import FoundationXML
         #expect(extra(held: 0) == 64)
         options.extraBuffersPerDecoder = 3
         #expect(extra(held: 0) == 96)
+        // An `.aea`'s segments: three times on a wide machine, twice up to 16; for one that writes, and where it's been said, as for any.
+        options.extraBuffersPerDecoder = nil
+        #expect(options.resolvedExtraBuffers(held: 0, decoders: 32, ofSegments: true) == 96)
+        #expect(options.resolvedExtraBuffers(held: 0, decoders: 17, ofSegments: true) == 51)
+        #expect(options.resolvedExtraBuffers(held: 0, decoders: 16, ofSegments: true) == 32)
+        #expect(options.resolvedExtraBuffers(held: 24, decoders: 32, ofSegments: true) == 8)
+        options.extraBuffersPerDecoder = 2
+        #expect(options.resolvedExtraBuffers(held: 0, decoders: 32, ofSegments: true) == 64)
     }
 
     static let m3Ultra = SystemResources(coreLevels: [.init(.performance, count: 24, clusterCores: 6), .init(.efficiency, count: 8)], memory: 256 << 30)

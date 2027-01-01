@@ -1,4 +1,5 @@
 internal import BytesCrypto
+internal import CAWSLC
 internal import CCryptoBoringSSL
 internal import Crypto
 internal import CryptoKit
@@ -44,7 +45,7 @@ public final class X25519Contest: @unchecked Sendable {
         swiftPeer = try! Crypto.Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerRaw)
     }
 
-    public var implementations: [Implementation] { [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] }
+    public static let implementations: [Implementation] = [.bytes, .cryptoKit, .boringSSL, .awsLC, .swiftCrypto]
 
     /// The result `recording` stored.
     public var recorded: [UInt8] { output.bytes(32) }
@@ -96,6 +97,12 @@ public final class X25519Contest: @unchecked Sendable {
             return output.first
         case (.boringSSL, .sharedSecret):
             precondition(X25519(output.typed, privateBuffer.typed, peerBuffer.typed) == 1)
+            return output.first
+        case (.awsLC, .publicKey):
+            awslc_x25519_public(output.typed, privateBuffer.typed)
+            return output.first
+        case (.awsLC, .sharedSecret):
+            precondition(awslc_x25519(output.typed, privateBuffer.typed, peerBuffer.typed) == 1)
             return output.first
         default:
             preconditionFailure("no X25519 in \(implementation.rawValue)")

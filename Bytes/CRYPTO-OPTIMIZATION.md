@@ -928,7 +928,7 @@ let valid = publicKey.isValidSignature(signature, for: Data(message))
 **Why it's faster.** The private-key operations use a comb for the generator and signed windows for any other point,
 all constant time ([§3.8](#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows)). Each curve has a field written for its
 prime ([§3.9](#39-p-384-in-swift) for P-384). P-256 is level with BoringSSL's assembly or ahead of it, and P-384 is ahead of the
-assembly that a newer BoringSSL has for it:
+assembly that a newer BoringSSL has for it (2026-12-28, before P-256's last changes):
 
 | M1 Max, no other builds running | Bytes | Best other | Ratio |
 |---|---:|---:|---:|
@@ -949,18 +949,20 @@ ECDH, and Security 125 and 118. An ECDH makes no mallocs in Bytes and BoringSSL,
 14 in Security.
 <!-- src: CryptoComparison baseline `cmp-final-optimized` (M1 Max, p50): the P-256 rows and "Allocations: P-256 ECDH" -->
 
-The M3 Ultra has no run of the current code. Its last one, on an idle machine, is from before the changes to P-256's
-products and point formulas:
+On the M3 Ultra, the current code's cycles of one core, against BoringSSL and against AWS-LC, whose assembly for these curves is partly
+s2n-bignum's:
 
-| M3 Ultra, p50, earlier code | Bytes | BoringSSL | Bytes ÷ BoringSSL |
-|---|---:|---:|---:|
-| P-256 ECDH | 32 µs | 26 µs | 1.23 |
-| P-256 sign digest | 13 µs | 11 µs | 1.18 |
-| P-384 sign digest | 135 µs | 267 µs | 0.51 |
+| M3 Ultra, cycles, others building | Bytes | BoringSSL | AWS-LC | Bytes ÷ best other |
+|---|---:|---:|---:|---:|
+| P-256 key generation | 23.5 K | 29.3 K | 36.6 K | 0.80 |
+| P-256 public key | 23.1 K | 29.0 K | 22.8 K | 1.01 |
+| P-256 sign digest | 30.6 K | 44.9 K | 53.1 K | 0.68 |
+| P-256 ECDH | 94.2 K | 107.0 K | 96.1 K | 0.98 |
+| P-256 verify digest | 109.5 K | 112.5 K | 114.5 K | 0.97 |
 
-What closed P-256's gap on the M1 Max, and where BoringSSL is still ahead inside it, is in
+On the same Mac, ECDH took 1.23 times BoringSSL's time on 2026-12-21, and signing 1.18. What closed the gap is in
 [§3.8](#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows).
-<!-- src: CryptoComparison/RESULTS.md "2026-12-21: P-256 order and field products", "Against BoringSSL, quiet"; "2026-12-24: every other method", "Curves" bullet -->
+<!-- src: CryptoComparison/RESULTS.md "2026-12-31: the curves against AWS-LC"; "2026-12-21: P-256 order and field products", "Against BoringSSL, quiet" -->
 
 
 **Reference** (the same for `P384`, with 48-byte coordinates and SHA-384)
@@ -1766,7 +1768,9 @@ CommonCrypto.
 | Ed25519 verify, 64 B | 23.0 µs | 37.2 µs | 0.62 |
 <!-- src: CryptoComparison/RESULTS.md, "2026-12-24: every other method", rows "X25519 public key", "X25519 shared secret", "Ed25519 sign (BoringSSL's deterministic too), verify 64 B" -->
 
-The signing row includes BoringSSL's deterministic signing among the others.
+The signing row includes BoringSSL's deterministic signing among the others. The code is faster since, and AWS-LC, with s2n-bignum's assembly, is the best other
+now: on an M3 Ultra, by cycles, a public key is at 0.94 of it, a shared secret at 1.10, signing at 0.93, and verification at 0.76.
+<!-- src: CryptoComparison/RESULTS.md "2026-12-31: the curves against AWS-LC" -->
 [§3.15](#315-x25519-and-ed25519) describes the field, the ladder, the base point's table, and the inversion.
 <!-- src: CryptoComparison/RESULTS.md, same section, the Ed25519 row's label -->
 
@@ -2006,7 +2010,7 @@ the purpose. Addresses are the object's. Nothing is typed from memory.
 | [3.12](#312-the-portable-builds-bitsliced-aes-ghash-by-integer-products-renamed-rounds) | Bitsliced AES, GHASH by integer products, renamed SHA rounds | No AES, `pmull`, or SHA instructions, and no tables allowed |
 | [3.13](#313-parsing-without-allocating-asn1-der-pem-x509) | *A result*: parsing as views of the input | |
 | [3.14](#314-sha-3-keccak) | Lanes as separate values, two states a vector on the SHA-3 instructions | A permutation of 25 lanes |
-| [3.15](#315-x25519-and-ed25519) | A base-point table shared by two schemes, signed digits, safegcd | Fixed-base multiplication and inversion |
+| [3.15](#315-x25519-and-ed25519) | A base-point comb shared by two schemes, its entries read ahead, safegcd on packed words | Fixed-base multiplication and inversion |
 | [3.16](#316-p-521-nine-limbs-of-58-bits) | Unsaturated limbs | Carries in a 521-bit field |
 | [3.17](#317-ml-kem-768) | Vector arithmetic and paired hashing | Hashing takes most of the time |
 | [3.18](#318-rsa-signing) | Chinese remainder theorem and masked windows | A secret exponent |
@@ -3602,7 +3606,9 @@ flowchart TD
   S["combSelect: NEON scan of a block's 32 entries"] --> C["signedCombMultiply: k·G, 4 passes over 11 blocks"]
   M --> C
   D --> C
-  D --> L["multiply: k·P, 52 Booth windows"]
+  F --> R["doubled(times: 5): 41 products"]
+  R --> L["multiply: k·P, 52 Booth windows"]
+  S --> L
   M --> L
   A --> V["Q's odd multiples, in verification"]
   C --> I
@@ -3631,8 +3637,8 @@ m·p₃ = m·(2⁶⁴ − 2³² + 1)  one full-width multiply in the source (the
 **The technique.** `P256Field` holds the four limbs as stored properties and computes the full 512-bit product first,
 row by row (each row's products summed in one `adcs` chain and added at its offset in another: `WideProduct.multiply`), then
 runs four reduction rounds, each adding m·2³² and m·p₃ with no subtraction (`P256Field.reductionRound`), then one
-conditional subtraction of p chosen by a mask. A product is about 120 instructions.
-<!-- src: Bytes/Sources/BytesCrypto/P256Field.swift, header comment ("this one about 120") -->
+conditional subtraction of p chosen by a mask. A product is about 115 instructions.
+<!-- src: Bytes/Sources/BytesCrypto/P256Field.swift, header comment ("this one about 115") -->
 
 ```swift
 // P256Field.reductionRound
@@ -3641,13 +3647,34 @@ var c: UInt64 = 0
 s1 = adc(s1, m &<< 32, &c)
 s2 = adc(s2, m &>> 32, &c)
 s3 = adc(s3, low, &c)
-s4 = adc(s4, high, &c)
-return c
+return high &+ c
 ```
 
+**A window of four words.** A round works on the four lowest words only. It clears the lowest, m, and returns a new top
+word: the high half of m·p₃ with the carry, at most 2⁶⁴ − 2³² + 1, so it can't overflow. The product's upper half waits
+until the four rounds are done, and is added once:
+
+```swift
+// P256Field.reduce
+var w1 = z1, w2 = z2, w3 = z3
+var w4 = reductionRound(z0, &w1, &w2, &w3)
+var w5 = reductionRound(w1, &w2, &w3, &w4)
+var w6 = reductionRound(w2, &w3, &w4, &w5)
+let w7 = reductionRound(w3, &w4, &w5, &w6)
+var carry: UInt64 = 0
+let r0 = adc(z4, w4, &carry), r1 = adc(z5, w5, &carry), r2 = adc(z6, w6, &carry), r3 = adc(z7, w7, &carry)
+return reduceOnce(r0, r1, r2, r3, top: carry)
+```
+
+Before that, each round's carry ran on through all the words above it, up to z₈: three words after the first round, two after the
+second. The core runs only two or three flag-setting instructions a cycle, so those additions of zero cost time as well as
+instructions. The window saves 7 instructions a product. Five doublings in a row went from 1,245 to 1,168 cycles, and a mixed
+addition from 349 to 325 (M3 Ultra).
+<!-- src: Bytes/Sources/BytesCrypto/P256Field.swift, `reduce` and `reductionRound` comments; Bytes/Benchmarks/RESULTS-ecc.md "2026-12-31: every curve's inversion, P-256's reduction, and a comb for Ed25519" -->
+
 **A square of its own.** `P256Field.squared` is BoringSSL's dedicated square: the six cross products in three chains,
-doubled as x + x by `adds`/`adcs`, the diagonal in one chain, then the same reduction. It is 102 instructions against
-109 for the product used as a square, and saves an ECDH 3.8% of its instructions and 2.0% of its cycles. The doubling
+doubled as x + x by `adds`/`adcs`, the diagonal in one chain, then the same reduction. It is 96 instructions. When it replaced the
+product used as a square (102 against 109 then, with the earlier reduction), it saved an ECDH 3.8% of its instructions and 2.0% of its cycles. The doubling
 matters: done by shifts it is one serial chain, which costs more cycles than the saved multiplies
 return.<!-- src: CryptoComparison/RESULTS.md "2026-12-21: P-256 order and field products", bullet "#13b, BoringSSL's dedicated square"; P256Field.squared comment -->
 
@@ -3659,34 +3686,29 @@ them, and a product built that way takes 12% more cycles an ECDH than the intrin
 form.<!-- src: LESSONS.md "Interleaved carry chains make LLVM save the flags"; Bytes/Sources/BytesCrypto/P256Field.swift header comment; CryptoComparison/RESULTS.md "2026-11-28: phase 3, the curves" -->
 
 Every specialized P-256 function inlines the product fully unrolled: `JacobianPoint.doubled` for P-256 is straight-line
-code, with no loop and no call, and the nine words of the running value stay in registers. One
+code, with no loop and no call, and the words of the running value stay in registers. One
 reduction round inside it:
 
 ```asm
-; One Montgomery reduction round of P-256's field product (inlined into JacobianPoint.doubled).
-; x16 = m, the word being cleared (z_i); x17, x10, x11, x12, x13, x14, x15 = the next words of z (z_{i+1} and up);
-; p3 = 2^64 - 2^32 + 1 is P-256's top prime word; the next round's work (x20, x26) is already interleaved here.
-; adds/adcs chain the carry flag from one word to the next; xzr is the always-zero register, so adcs ..., xzr
-; just adds the carry. w16 is the low 32 bits of x16 (writing a w register zeroes the upper 32 bits).
-mov	x2, #-0xffffffff        ; x2 = p3 as a 64-bit constant (0xffffffff00000001)
-umulh	x0, x16, x2             ; high 64 bits of m × p3 (umulh: the high half of a 64 × 64 product)
-lsl	x20, x16, #32           ; m << 32
-sub	x25, x16, x20           ; m - (m << 32): the low 64 bits of m × p3 (no mul needed)
-adds	x17, x17, x20           ; z_{i+1} += m << 32: starts the carry chain (z_i itself becomes zero)
-lsr	x16, x16, #32           ; m >> 32
-lsl	x20, x17, #32           ; the next round's m << 32, from the word just updated
-sub	x26, x17, x20           ; the next round's low half of m × p3
-adcs	x10, x10, x16           ; z_{i+2} += m >> 32, plus the carry
-adcs	x11, x11, x25           ; z_{i+3} += the low half of m × p3, plus the carry
-adcs	x12, x12, x0            ; z_{i+4} += the high half of m × p3, plus the carry
-adcs	x13, x13, xzr           ; carry on into the next word: add zero plus the carry
-adcs	x14, x14, xzr           ; and the next
-adcs	x15, x15, xzr           ; and the next, up to the top word
-cset	w16, hs                 ; w16 = 1 if the last addition carried out (carry set), else 0
+; The first Montgomery reduction round of one of P-256's squares (inlined into JacobianPoint.doubled).
+; x23 = m, the word being cleared (z0); x11, x12, x13 = the next three words (z1, z2, z3); x5 = p3 = 2^64 - 2^32 + 1,
+; P-256's top prime word. The next round's work (x24, x26) is already interleaved here.
+; adds/adcs chain the carry flag from one word to the next.
+umulh	x22, x23, x5            ; high 64 bits of m × p3 (umulh: the high half of a 64 × 64 product)
+lsl	x24, x23, #32           ; m << 32
+sub	x25, x23, x24           ; m - (m << 32): the low 64 bits of m × p3 (no mul needed)
+adds	x11, x11, x24           ; z1 += m << 32: starts the carry chain (z0 itself becomes zero)
+lsr	x23, x23, #32           ; m >> 32
+lsl	x24, x11, #32           ; the next round's m << 32, from the word just updated
+sub	x26, x11, x24           ; the next round's low half of m × p3
+adcs	x12, x12, x23           ; z2 += m >> 32, plus the carry
+adcs	x13, x13, x25           ; z3 += the low half of m × p3, plus the carry
+cinc	x22, x22, hs            ; the window's new top word: the high half of m × p3, plus 1 if the chain carried out
 ```
+<!-- src: xcrun objdump of CryptoTiming, release, Swift 6.4.4, `specialized JacobianPoint.doubled`, 2026-12-31 -->
 
-m is in x16 here: `m ≪ 32` and `m ≫ 32` are the two shifts, `m − (m ≪ 32)` is the low half of m·p₃ (p₃ = 2⁶⁴ − 2³² + 1),
-`umulh` by p₃ its high half, and the `adcs` chain carries through to the top word. The next round's shifts of x17 are
+m is in x23 here: `m ≪ 32` and `m ≫ 32` are the two shifts, `m − (m ≪ 32)` is the low half of m·p₃ (p₃ = 2⁶⁴ − 2³² + 1),
+`umulh` by p₃ its high half, and the round ends with `cinc`, no higher word touched. The next round's shifts of x11 are
 already interleaved into this one.
 
 <!-- web -->The figure runs the product on two field elements you type, stepping through the rows, the four rounds, and the final
@@ -3695,11 +3717,11 @@ subtraction, and checks the result against a·b·R⁻¹ mod p computed with `Big
 <!-- viz: co-p256-field -->
 The P-256 Montgomery product (`P256Field.*`), for a and b below p in Montgomery form:
 
-1. z₀…z₈ = 0. For i = 0…3 (a row): the four products a₀bᵢ…a₃bᵢ (`mul` and `umulh` each); their high halves added to the
+1. z₀…z₇ = 0. For i = 0…3 (a row): the four products a₀bᵢ…a₃bᵢ (`mul` and `umulh` each); their high halves added to the
    next product's low half in one 3-link carry chain; the row added to zᵢ…zᵢ₊₄ in a second, 5-link chain. Now z = a·b.
-2. For i = 0…3 (a round): m = zᵢ. Add m ≪ 32 to zᵢ₊₁, m ≫ 32 to zᵢ₊₂, the low and high halves of m·p₃ to zᵢ₊₃ and
-   zᵢ₊₄, in one chain; carry on through z₈. zᵢ is now 0 (z + m·p ≡ z mod p).
-3. t = z₄…z₈ is below 2p. Compute t − p with borrows; if it borrowed, keep t (a mask, no branch).
+2. The window is w₀…w₃ = z₀…z₃. For i = 0…3 (a round): m = wᵢ. Add m ≪ 32 to wᵢ₊₁, m ≫ 32 to wᵢ₊₂, and the low half of m·p₃
+   to wᵢ₊₃, in one chain; wᵢ₊₄ is the high half of m·p₃ plus the chain's carry. wᵢ is now 0 (z + m·p ≡ z mod p).
+3. t = z₄…z₇ + w₄…w₇, in one chain with its carry, is below 2p. Compute t − p with borrows; if it borrowed, keep t (a mask, no branch).
 4. The result is a·b·2⁻²⁵⁶ mod p. Check: `G.x` and `G.y` in Montgomery form (the code's constants) give the same value
    as `BigInt`'s a·b·R⁻¹ mod p.
 <!-- /viz -->
@@ -3813,21 +3835,21 @@ That is 44 mixed additions (`addingAffine`, 8M + 3S), the last subtraction inclu
 for pass in (0..<shape.spacing).reversed() {
     if pass != shape.spacing &- 1 { accumulator = accumulator.doubled }
     for index in (0..<shape.blocks).reversed() {
-        let (digit, turned) = shape.entry(of: digits, block: index, pass: pass)
-        let (x, y) = unsafe combSelect(table + index &* block, count: shape.entries(ofBlock: index), digit: digit)
-        let signedY = C.Field.select(y, y.negated, mask: turned)
+        let entry = unsafe combEntry(table, digits, block: index, pass: pass)
         if pass == shape.spacing &- 1, index == shape.blocks &- 1 {
-            accumulator = Self(x: x, y: signedY, z: .one)
+            accumulator = Self(entry)
         } else {
-            let (sum, met) = accumulator.addingAffine(x: x, y: signedY)
+            let (sum, met) = accumulator.addingAffine(x: entry.x, y: entry.y)
             accumulator = sum
             equal |= met
         }
     }
 }
 ```
-<!-- src: Bytes/Sources/BytesCrypto/ECCurve.swift, `signedCombMultiply`, `signedCombDigits`, `SignedCombShape` -->
+<!-- src: Bytes/Sources/BytesCrypto/ECCurve.swift, `signedCombMultiply`, `combEntry`, `signedCombDigits`, `SignedCombShape` -->
 
+`combEntry` finds the entry's number and sign, reads it (`combSelect`, below), and applies the sign. A pass' digits in a block are
+every fourth bit of a word, and `SignedCombShape.entry` moves them together in pairs, with three shifts, instead of one at a time.
 The `if` tests public counters. The addition formula is wrong for equal points and useless for the identity, but no scalar
 reaches either here. The argument is in [CRYPTO-FOUNDATIONS §6.3](CRYPTO-FOUNDATIONS.md#63-coordinates-affine-projective-jacobian),
 and the tests check `equal`, which would show it.
@@ -3922,7 +3944,7 @@ ECDH multiplies the peer's point, which no table can anticipate. `JacobianPoint.
 doublings, 7 additions) and makes them affine with one inversion for all (Montgomery's trick), so that every addition that
 follows is a mixed one. The point is the peer's and public, so that inversion may take variable time. It then walks the scalar in 52 signed 5-bit windows (Booth recoding, BoringSSL's
 `booth_recode_w5`: digits −16…16): 255 doublings (every window but the top one starts with five) and 52 additions,
-whatever the digits. The entry is read by visiting all 16 entries under masks and negated under a mask. The addition's
+whatever the digits. The entry is read by visiting all 16 entries under masks, by the comb's own `combSelect`, and negated under a mask. The addition's
 special cases are selected by masks: an accumulator still at the identity, a zero digit, and the last window's equal
 points, a doubling that is provably unreachable for both curves' orders but still computes and
 selects, so the ladder stays right for any order. Unsigned 4-bit windows take 64 additions, 12 more, about 5% of an
@@ -3931,13 +3953,13 @@ ECDH's products.
 
 ```swift
 // JacobianPoint.multiply, one window
-var x = C.Field.zero, y = C.Field.zero
-for index in 0..<16 {
-    let mask = zeroMask(UInt64(index &+ 1) ^ digit)
-    x = .select(x, table[index].x, mask: mask)
-    y = .select(y, table[index].y, mask: mask)
+let (x, y) = table.span.withUnsafeBytes { bytes in
+    unsafe combSelect(bytes.baseAddress!.assumingMemoryBound(to: UInt64.self), count: 16, digit: digit)
 }
 let entry = Self(x: x, y: C.Field.select(y, y.negated, mask: 0 &- (sign & 1)), z: .one)
+if window != windows &- 1 {
+    accumulator = accumulator.doubled(times: 5)
+}
 let (sum, doubling) = accumulator.addingAffine(x: x, y: entry.y)
 var result = sum
 if window == 0 {
@@ -3947,7 +3969,36 @@ result = select(result, entry, mask: accumulator.z.zeroMask)
 accumulator = select(result, accumulator, mask: zeroMask(digit))
 ```
 
-The `if window == 0` tests the public loop counter. Jacobian coordinates with masked special cases beat complete
+Both `if`s test the public loop counter. The entry is read before the doublings, which don't need it, so that the addition finds it
+ready. (When the scan was tried in NEON after the doublings, on 2026-12-23, it made no difference to a scan limb by limb.)
+
+**Five doublings in a row.** `doubled(times:)` uses Cohen, Miyaji, and Ono's modified Jacobian coordinates, which carry W = −3Z⁴ along
+with X, Y, and Z:
+
+```swift
+// JacobianPoint.doubled(times:), one doubling
+let twoY = y.doubled
+let xx = x.squared
+let fourGamma = twoY.squared
+let alpha = xx.doubled + (xx + w)
+let fourBeta = x * fourGamma
+let alphaSquared = alpha.squared
+let sixteenY4 = fourGamma.squared
+z = twoY * z
+x = alphaSquared - fourBeta.doubled
+let alphaTerm = alpha * (fourBeta - x)
+if index != count &- 1 { w = w * sixteenY4 }
+y = alphaTerm - sixteenY4.halved
+```
+
+A doubling is still 4M + 4S. What changes is how many of them wait for each other: 3X² + W is ready after one squaring, where
+3(X − Z²)(X + Z²) takes a squaring and then a multiplication, and the new W waits for nothing but Y⁴. So a doubling is three products
+deep and not four. A run pays two squarings for its first W and saves the last one's product, so five doublings are 41 products against 40.
+Five in a row took 1,325 cycles one by one and 1,245 this way (M3 Ultra, before the reduction's window above, which made it 1,168).
+P-384's ladder uses the same code. Single doublings, in the comb and in verification, keep `doubled`.
+<!-- src: Bytes/Sources/BytesCrypto/ECCurve.swift, `doubled(times:)`, `multiply`; Bytes/Benchmarks/RESULTS-ecc.md "2026-12-31: every curve's inversion, P-256's reduction, and a comb for Ed25519"; Bytes/codegen-gates.tsv, the two `doubled(times:)` rows -->
+
+Jacobian coordinates with masked special cases beat complete
 formulas, which need no masks: in our measurements an ECDH takes 28% fewer instructions (820 K against 1,138 K, M3
 Ultra, the two versions differing in other ways too). A Jacobian doubling is 4M + 4S against the complete formulas'
 8M + 3S.
@@ -4011,11 +4062,11 @@ Each row compares a variant with the form it was measured against; the baselines
 | Variant | Result |
 |---|---|
 | A dedicated square with `UInt128` carries | 787 K instructions an ECDH against 776 K, 239 K cycles against 223 K |
-| A rolling-window reduction with m·p₃ by a borrow chain | ECDH 505.1 K → 510.0 K instructions, cycles unchanged |
+| m·p₃ by a borrow chain in a rolling-window reduction, BoringSSL's shape (the window itself, with `umulh`, is what the code does now) | against the old reduction, ECDH 505.1 K → 510.0 K instructions, cycles unchanged; against the window with `umulh`, five doublings 1,168 → 1,230 cycles (M3 Ultra) |
 | `P256Scalar` as the 512-bit product, then four reduction rounds | 0.8% fewer instructions a signature, 1.8% more cycles |
 | A 6-limb square for P-384 with two-chain rows | ECDH +31% instructions, +15% cycles |
 | A dedicated square in C, doubling by shifts | 520 K instructions an ECDH against 537 K, but 170 K cycles against 164 K |
-| The reduction's carries folded into one chain | −10% instructions (the flags' saves gone), +3.5% cycles |
+| Each round's carry folded into the next round's chain, in the old reduction | −10% instructions (the flags' saves gone), +3.5% cycles |
 | m·p₃ by shifts (m·2⁶⁴ − m·2³² + m) | 203 K cycles an ECDH against 186 K: its borrow chain brings the flags' saves back |
 | CIOS in C (each row's reduction right after it) | 721 K instructions and 215 K cycles an ECDH, against 537 K and 164 K |
 | A C row helper with loops over computed bounds, the reduction taking limbs by pointer | twice the instructions; +8% cycles |
@@ -4081,9 +4132,11 @@ let y3 = alphaTerm - sixteenY4.halved
 ```
 <!-- src: Bytes/Sources/BytesCrypto/ECCurve.swift, `JacobianPoint.doubled` and its doc comment (dbl-2001-b 390 against 367 cycles); add-2007-bl notes on `addingDistinct` and `addingAffine` -->
 
-Tried and rejected then: lazy reduction (four limbs leave no headroom), inlining five doublings, computing δ = Z² earlier,
+A run of doublings has formulas of its own since: `doubled(times:)`, with the ladder above.
+
+Tried and rejected then: lazy reduction (four limbs leave no headroom), inlining five doublings of this form, computing δ = Z² earlier,
 moving the pairs out of line, an affine table for ECDH (taken since, for P-384's sake; P-256's ECDH gained 0.7% of its instructions in that round), a wider window for G (width 8 costs 4 to 6 KB for 1.1%), a width
-of 5 for Q in verification, and a NEON scan of ECDH's table.
+of 5 for Q in verification, and a NEON scan of ECDH's table (taken since, before the doublings and not after them).
 <!-- src: CryptoComparison/RESULTS.md "2026-12-24: every other method", bullet "Curves", "Rejected" -->
 
 The step from the generic code to the comb, the windows, and the dedicated product is larger than the step after it.
@@ -4098,33 +4151,46 @@ On an M1 Max, measured before the dedicated square and the order type (both of w
 | Verify a digest | 69 | 50 | 41 | 112 |
 <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 3, the curves (baseline cmp-phase3-curves)" (M1 Max) -->
 
-In the latest run (M1 Max, no other builds) key generation and public keys take 9.4 µs, 0.85 and 0.86 of the best other
+In the latest run on the M1 Max (2026-12-28, no other builds) key generation and public keys take 9.4 µs, 0.85 and 0.86 of the best other
 library's time, and signing 12 µs, 0.75. ECDH and verification tie it (1.00 and 1.02).<!-- src: CryptoComparison/RESULTS.md "2026-12-28: P-384 ahead again, P-521 and P-256 with the same comb" -->
+
+The window reduction, the runs of doublings, and the faster inversion came after that. In cycles of one core of an M3 Ultra, against AWS-LC,
+whose assembly includes s2n-bignum's, and BoringSSL:
+
+| P-256, cycles (M3 Ultra, others building) | Before | Now | AWS-LC | BoringSSL |
+|---|---:|---:|---:|---:|
+| Public key from private | 25.9 K | 23.1 K | 22.8 K | 29.0 K |
+| Sign a digest | 34.8 K | 30.6 K | 53.1 K | 44.9 K |
+| ECDH | 106.1 K | 94.2 K | 96.1 K | 107.0 K |
+| Verify a digest | 115.0 K | 109.5 K | 114.5 K | 112.5 K |
+<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "2026-12-31: every curve's inversion, P-256's reduction, and a comb for Ed25519" -->
 
 Counted per operation, the same work looks like this; the figure lets you switch operations:
 
 <!-- viz: co-ec-windows -->
 P-256 per operation: field products from the formulas (doubling 4M + 4S = 8, addition 12M + 4S = 16, mixed addition
-8M + 3S = 11; inversion is safegcd and one product), and instructions per operation with the generic code and with the
-code as it is, both on an M1 Max in runs of their own. Verification's second figure is from the first round of changes.
+8M + 3S = 11; five doublings in a row 41; inversion is safegcd and one product), and instructions per operation with the generic code (M1 Max)
+and with the code as it is (cycles on an M3 Ultra).
 
 | Operation | Scalar multiplication | Field products | Instructions, generic | Instructions, specialized (cycles) |
 |---|---|---:|---:|---:|
-| Public key | comb: 43 mixed additions and 3 doublings, then G subtracted (1 more, always computed); affine (safegcd + 1 + 4) | 513 | 817 K | 112 K (29.3 K) |
-| Signing | comb as above, x only (safegcd + 1 + 2), k⁻¹ mod n by safegcd (+ 1), s (2M) | 514 | 890 K | 132 K (34.9 K) |
-| ECDH | table 8 doublings + 7 mixed additions, made affine (103, and an inversion); 255 doublings, 52 mixed additions, 1 doubling computed and selected in the last window; x only (safegcd + 1 + 2) | 2,868 | 816 K (237 K cycles) | 450 K (125 K) |
-| Verification | Shamir on NAFs: about 256 doublings, about 29 mixed additions of G (width 7), about 43 of Q (width 4), Q's affine table with one inversion; s⁻¹ by variable-time safegcd | about 3,000 | 828 K | 572 K (169 K) |
+| Public key | comb: 43 mixed additions and 3 doublings, then G subtracted (1 more, always computed); affine (safegcd + 1 + 4) | 513 | 817 K | 97 K (23.3 K) |
+| Signing | comb as above, x only (safegcd + 1 + 2), k⁻¹ mod n by safegcd (+ 1), s (2M) | 514 | 890 K | 108 K (27.0 K) |
+| ECDH | table 8 doublings + 7 mixed additions, made affine (103, and an inversion); 255 doublings in 51 runs of five, 52 mixed additions, 1 doubling computed and selected in the last window; x only (safegcd + 1 + 2) | 2,919 | 816 K (237 K cycles) | 408 K (94.2 K) |
+| Verification | Shamir on NAFs: about 256 doublings, about 29 mixed additions of G (width 7), about 43 of Q (width 4), Q's affine table with one inversion; s⁻¹ by variable-time safegcd | about 3,000 | 828 K | 468 K (109.5 K) |
 
 Verification's
 additions depend on the scalars <!-- web -->(the figure counts them for random ones)<!-- /web --><!-- book: (these counts are for random ones) -->. Signing's count leaves out RFC 6979's HMAC
 nonce and the scalar conversions.
 <!-- /viz -->
-<!-- src: instructions and cycles, specialized, but verification's: Bytes/Benchmarks/RESULTS-ecc.md "P-384's own field, and a signed comb for every NIST curve (2026-12-28)" -->
+<!-- src: instructions and cycles, specialized: Bytes/Benchmarks/RESULTS-ecc.md "2026-12-31: every curve's inversion, P-256's reduction, and a comb for Ed25519" (the public key and signing by CryptoTiming, ECDH and verification by the comparison's rows); ECDH's products: 244 for the table, 51 × 41, 52 × 11, 8, and 4 -->
 <!-- src: field-product counts computed by the figure co-ec-windows from the formulas in ECCurve.swift and the loops of `multiply`, `affineMultiples`, `signedCombMultiply`, `ECVerification.linearCombination`, P256Field.inverted, and P256Scalar.inverted (probes/co-c/check-math.mjs: NAF densities over 500 random scalars); instructions and cycles from CryptoComparison/RESULTS.md "2026-11-28: phase 3, the curves" (idle M1 Max); −9.8% signing: "2026-12-21: P-256 order and field products" (M3 Ultra) -->
 
 | Technique | Problem it solves | Measured effect |
 |---|---|---|
-| `P256Field`: the product for p's shape (−p⁻¹ = 1) | a generic CIOS product, about 200 instructions | about 120 |
+| `P256Field`: the product for p's shape (−p⁻¹ = 1) | a generic CIOS product, about 200 instructions | about 120, then 115 |
+| The reduction in a window of four words | each round's carry run on through the words above it | −7 instructions a product; −6% cycles in doublings and additions (M3 Ultra) |
+| Runs of doublings in modified Jacobian coordinates | products that wait for each other, four deep | three deep: five doublings −6% cycles (M3 Ultra) |
 | Carries as overflow intrinsics | flags saved between interleaved carry chains | −12% cycles an ECDH (M1 Max) |
 | Borrows by the overflow intrinsic | five instructions a limb through `UInt128`'s bit 127 | −13% of an ECDH's instructions (M1 Max) |
 | A dedicated square | sixteen products where ten do | ECDH −3.8% instructions, −2.0% cycles (M3 Ultra) |
@@ -4138,9 +4204,8 @@ nonce and the scalar conversions.
 <!-- src: the sources cited in each part of this section above -->
 
 **When not to.** The portable builds compile the same Swift, so there is no second field to maintain. The comb pays
-where the base point is fixed and known when the code is compiled, and where it saves enough additions: Ed25519's and X25519's
-public keys keep their own table (§3.15), since 51 or 52 additions instead of 64 would save about 85 products, and reading 320 to 900 more
-entries costs as much. Signed windows pay where the
+where the base point is fixed and known when the code is compiled. Ed25519 and X25519's public keys have one too
+([§3.15](#315-x25519-and-ed25519)). Signed windows pay where the
 table read costs less than the additions saved; that was measured on P-256 only.
 
 ### 3.9 P-384 in Swift
@@ -4913,37 +4978,55 @@ return ((point.z + point.y) * (point.z - point.y).inverted).canonicalWords
 ```
 <!-- src: X25519.swift, multiplyBase(by:) -->
 
-The scalar is first reduced mod L, the base point's order, because the clamped 255-bit value is too large for the
-windows' digits. The public key went from 18.9 µs to 7.0 µs.
+The scalar is first reduced mod L, the base point's order, because the clamped 255-bit value may have more bits than the table below
+has digits for. The public key went from 18.9 µs to 7.0 µs, with the table that the next part's comb replaced.
 <!-- src: X25519.swift, multiplyBase doc comment; CryptoComparison/RESULTS.md "2026-12-24: every other method", bullet "X25519's public key comes from Ed25519's table" (M1 Max, under load) -->
 
-#### Signed digits and masked windows
+#### The signed comb, read ahead
 
-[k]B for a secret k is 64 signed radix-16 digits, each from −8 to 8. A table holds, for each of 32 positions, the
-multiples 1 to 8 of 256ⁱB, each entry three field elements. The sum of the odd digits' entries is doubled four times, and
-the even digits' entries are added to it: 64 additions and 4 doublings. The entries are affine, which saves a product per
-addition.
-<!-- src: Ed25519.swift, multiplyBase(by:windows:) and its doc comment; AffineCachedPoint; Ed25519Tables.windows -->
+[k]B for a secret k is P-256's signed comb ([§3.8](#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows)) in another
+shape: 256 binary digits, all +1 or −1, dealt to 13 blocks of five teeth (the top one has four), each tooth four digits wide. Four passes over
+the blocks take 51 additions and 3 doublings, the first entry being the sum's start. A block has 16 entries, the top one 8: 200 in all, 19 KB. An
+entry is three field elements, y + x, y − x, and 2dxy of an affine point, which saves a product per addition.
 
-Which entry a digit names is secret, so all eight are read and seven are masked to zero, two limbs a vector:
+Two things are simpler than on P-256. Only an odd number has such digits, so an even k becomes k + L, under a mask: [L]B is the
+identity, and nothing has to be subtracted at the end. And the addition formula has no special cases to argue about.
+<!-- src: Ed25519.swift, multiplyBase(by:comb:) and combShape with their doc comments; AffineCachedPoint; Ed25519Tables.comb -->
+
+Before 2026-12-31 it was 64 signed radix-16 digits over 32 windows of 8 entries: 64 additions, 4 doublings, 24 KB. A comb had been turned
+down on paper, because it saves about 85 products and reads more entries. What the count missed is that the reading needn't take time of its own.
+
+**Read an entry before it's needed.** Which entry a digit names is secret, so a block's 16 entries are all read, and all but one masked
+away (`maskedEntry`, P-256's scan). That takes some fifty cycles from the digit to the limbs, on vector units that the field arithmetic doesn't use.
+But an addition is about 725 instructions, more than the core holds in flight (344 integer additions on an M3 Ultra), so it couldn't start the next entry's scan
+until the addition was nearly done, and then waited for it.<!-- src: Tools/probes/results/M3-Ultra-2026-12-30/core-window.tsv --> The loop now reads the next entry first and then adds the current one:
 
 ```swift
-// Ed25519.select(_:digit:)
-for entry in 0..<8 {
-    index &+= one
-    let mask = SIMD2<UInt64>.zero.replacing(with: allOnes, where: index .== target)
-    let base = entry &* 96
-    v0 |= unsafe raw.loadUnaligned(fromByteOffset: base, as: SIMD2<UInt64>.self) & mask
-    v1 |= unsafe raw.loadUnaligned(fromByteOffset: base &+ 16, as: SIMD2<UInt64>.self) & mask
-    …
+// Ed25519.multiplyBase(by:comb:), a pass
+while block != 0 {
+    block &-= 1
+    let next = unsafe combEntry(comb, block: block, row: row)
+    sum = sum.adding(entry).extended
+    entry = next
 }
 ```
-<!-- src: Ed25519.swift, select(_:digit:) -->
 
-A negative digit is applied by masks too: the entry's two sums trade places and its third part is negated. The build
-checks that the compiled loop loads every entry and masks it with a vector compare, without calls, and that the function
-branches only on the public window counters and the stack guard.
-<!-- src: Ed25519.swift, select; Bytes/codegen-gates.tsv, the two Ed25519.multiplyBase rows -->
+With the old windows, reading ahead (and a cheaper scan and sign) took [k]B from 14.4 K to 12.7 K cycles; the comb took it to 11.2 K (M3 Ultra).
+Six teeth, a table of 31 KB, would save another 3%. In P-256's and P-384's combs the same order made no difference, and they don't have it.
+<!-- src: Ed25519.swift, multiplyBase(by:comb:); Bytes/Benchmarks/RESULTS-ecc.md "2026-12-31: every curve's inversion, P-256's reduction, and a comb for Ed25519" -->
+
+**The sign, without a borrow.** Where the top tooth's digit is −1, the entry is negated by masks, still in vectors: the two sums trade places, and
+2dxy becomes its negative. Flipping every bit of t gives 2²⁵⁶ − 1 − t, and as 2²⁵⁶ ≡ 38, −t is that less 37. Only the lowest limb takes the 37,
+with no borrow into the next one: no entry of the table has a lowest limb above 2⁶⁴ − 38, and a test checks them all.
+
+```swift
+// Ed25519.combEntry
+let t0 = (v[4] ^ turned) &- (turned & SIMD2(37, 0)), t1 = v[5] ^ turned
+```
+
+The build checks that the compiled loop loads every entry and keeps it or not by the mask of a vector compare, without calls, and that the function
+branches only on the public pass, block, and entry counters and the stack guard.
+<!-- src: Ed25519.swift, combEntry; ECCurve.swift, maskedEntry; Ed25519Tests.swift, tables(); Bytes/codegen-gates.tsv, the two Ed25519.multiplyBase rows -->
 
 The points are in extended coordinates, whose addition formula is complete on this curve: the identity, equal points, and
 opposite points need no special case, so there is nothing to test and select.
@@ -4967,45 +5050,58 @@ to the full numbers. Ten rounds, 590 divsteps, are enough for any input below 2�
 a mask.
 <!-- src: SafeGCD.swift header and SafeGCD.invert; Curve25519Field.invertedByFermat doc comment -->
 
+**Twenty steps on packed words.** A step does the same to f and g as to their rows of the matrix: add, negate, halve. A step written
+plainly therefore does everything three times. But twenty steps need only the lowest 20 bits of f and g, and leave matrix entries of 21 bits, so f and
+its row fit in one word: 21 bits for f, 21 for u, and 22 for v. One addition then serves all three. The 59 steps of a round are three batches, of 20, 20, and
+19. Between two batches, the batch's matrix is applied to f's and g's low words, and at the end the three matrices are multiplied together.
+
 ```swift
-// SafeGCD.divsteps59, one divstep
+// Divsteps.Batch.step, one divstep
 // All ones where zeta < 0 (delta > 0), and where g is odd.
-let negative = UInt64(bitPattern: z &>> 63)
+let negative = zeta &>> 63
 let odd = 0 &- (g & 1)
-// g += ±f (−f where delta > 0), where g is odd; the same for its coefficients.
-g &+= ((f ^ negative) &- negative) & odd
-q &+= ((u ^ negative) &- negative) & odd
-r &+= ((v ^ negative) &- negative) & odd
-// Where both: zeta becomes −zeta − 2, and f takes g's old value (f + (g − f)); else zeta − 1.
+// Where both: zeta becomes −zeta − 2, and f takes g's old value; else zeta − 1.
 let swap = negative & odd
-z = (z ^ Int64(bitPattern: swap)) &- 1
-f &+= g & swap
-u &+= q & swap
-v &+= r & swap
-g &>>= 1
+let old = g
+// g += ±f (−f where delta > 0), where g is odd, halved.
+g = ((old &- swap) &+ ((f ^ negative) & odd)) &>> 1
+f = (old & swap) | (f & ~swap)
+zeta = (zeta ^ swap) &- 1
 ```
-<!-- src: SafeGCD.swift, divsteps59 -->
+<!-- src: SafeGCD.swift, Divsteps.Batch and halfDelta -->
+
+A step is thirteen instructions. They form a chain, so its length matters more than their number: −f is ~f + 1, and the 1 goes to g beside the choice of
+f's sign and not after it. The steps are written out and not a loop, so that a sum's next bit is tested while the sum is halved. That makes
+two steps in eight cycles on paper. A round, matrices included, takes 310 cycles and 793 instructions against 438 and 1,679, and an inversion 3,608 cycles against
+4,963 (M3 Ultra; s2n-bignum's assembly takes 3,312 for P-256). Every curve's inversion gains, P-384's and P-521's too. Each choice is a mask because
+Swift's `?:` became branches here: LLVM's choice, and a branch on the secret.
+<!-- src: SafeGCD.swift, doc comments of Divsteps.halfDelta, Batch, and step; Bytes/Benchmarks/RESULTS-ecc.md "2026-12-31: every curve's inversion, P-256's reduction, and a comb for Ed25519" -->
 
 The modulus is a type with constant limbs, so its zero limbs fold away in the specialized code; 2²⁵⁵ − 19 has three.
 The build checks that the compiled inversion has no calls and branches only on its loop counters. The older chain is kept
-so that tests can compare the two. P-384 and P-521 run the same divsteps over more limbs
+so that tests can compare the two, and another test compares every round's matrix with steps done one by one. P-384 and P-521 run the same divsteps over more limbs
 ([§3.9](#39-p-384-in-swift)).
 <!-- src: SafeGCD.swift (SafeGCDModulus, Curve25519FieldInversion, updateDE comment); Bytes/codegen-gates.tsv, the two safegcd rows; Curve25519Field.invertedByFermat doc comment -->
 
-**Measured.** One run on an M1 Max under load, the least median of the rounds:
+**Measured.** Cycles of one core of an M3 Ultra, other builds running, before and after the comb and the packed divsteps:
 
-| Row (M1 Max, under load) | Bytes | Best other | Bytes ÷ best other |
-|---|---:|---:|---:|
-| X25519 public key | 7.02 µs | 11.6 µs | 0.60 |
-| X25519 shared secret | 21.8 µs | 31.5 µs | 0.69 |
-| Ed25519 sign, 64 B | 7.27 µs | 12.2 µs | 0.59 |
-| Ed25519 verify, 64 B | 23.0 µs | 37.2 µs | 0.62 |
-<!-- src: CryptoComparison/RESULTS.md "2026-12-24: every other method" -->
+| Row (M3 Ultra) | Before | Now | AWS-LC | BoringSSL | Now ÷ best other |
+|---|---:|---:|---:|---:|---:|
+| X25519 public key | 20.5 K | 15.7 K | 16.8 K | 31.6 K | 0.94 |
+| X25519 shared secret | 64.1 K | 62.7 K | 57.1 K | 88.7 K | 1.10 |
+| Ed25519 sign, 64 B | 22.0 K | 17.1 K | 18.5 K | 33.5 K | 0.93 |
+| Ed25519 verify, 64 B | 65.4 K | 64.0 K | 83.9 K | 106.8 K | 0.76 |
+<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "2026-12-31: every curve's inversion, P-256's reduction, and a comb for Ed25519"; CryptoComparison/RESULTS.md "2026-12-31: the curves against AWS-LC" -->
+
+The shared secret is behind AWS-LC, which runs s2n-bignum's assembly. The gap is the ladder: about 226 cycles a step here and about 211
+there (its total less its inversion), although a step here has fewer instructions. Its way of folding a product, adding two of the high halves in the last carry
+chain, made our ladder slower (57.8 K → 58.6 K cycles), and none of LLVM's scheduling options helped.
+<!-- src: Bytes/Benchmarks/RESULTS-ecc.md, the same section, "Tried and rejected" -->
 
 **When not to.** `combination` and the decoding of a public key branch on their values and are for public data only. The
-table costs memory that a ladder does not: 32 windows of 8 entries of 96 bytes for signing, and 64 entries for
+tables cost memory that a ladder does not: 200 entries of 96 bytes for signing, and 64 entries for
 verification.
-<!-- src: Ed25519.swift (combination, init?(encoding:) "Variable-time"); Ed25519Tables.swift sizes (32 * 8 * 12 and 64 * 12 words) -->
+<!-- src: Ed25519.swift (combination, init?(encoding:) "Variable-time"); Ed25519Tables.swift sizes (200 * 12 and 64 * 12 words) -->
 
 ### 3.16 P-521: nine limbs of 58 bits
 
@@ -5525,7 +5621,7 @@ the checks described here.
 
 | Rule | Where it applies |
 |---|---|
-| No table indexed by a secret | AES by `aese` or bitslicing (`AESBitsliced`); the comb and the ladder scan every entry (`combSelect`, `JacobianPoint.multiply`); Ed25519's `select` reads all 8 entries of a window, P-521's `tableSelect` all 16 or 32, RSA's `privatePower` all 32; ML-KEM's noise looks its values up in a table held in a register |
+| No table indexed by a secret | AES by `aese` or bitslicing (`AESBitsliced`); the comb and the ladder scan every entry (`combSelect`, `JacobianPoint.multiply`); Ed25519's `combEntry` reads all 8 or 16 entries of a block, P-521's `tableSelect` all 16 or 32, RSA's `privatePower` all 32; ML-KEM's noise looks its values up in a table held in a register |
 | Masks instead of branches | `zeroMask` and the `select` functions of `Residue`, `P256Field`, `P256Scalar`, and `JacobianPoint`; the X25519 ladder's choice of the doubled point; safegcd's divsteps; `RSAModulus.finishConstantTime`; ML-KEM's choice between the two secrets |
 | A fixed sequence of operations per scalar | the ladder: five doublings in every window but the top one, one addition in every window; the comb: one mixed addition for every block in every pass, as its digits are never 0; X25519's 255 steps; 590, 885, or 1,239 divsteps in a safegcd inversion, by the modulus' size; P-521's 105 windows; RSA's windows over every bit the prime's limbs hold |
 | Special cases computed and selected | point doubling and addition return a doubling mask, and the caller selects among sum, doubling, entry, and accumulator |
@@ -7044,9 +7140,11 @@ None of the rows of the last whole M1 Max run ([§8.7](#87-every-other-method-m1
 <!-- src: CryptoComparison/RESULTS.md "the final run" and "2026-11-29: round 2" (earlier); "2026-12-24: every other method" (latest) and "2026-12-24: RSA signing and short SHA-512"; Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h bytes_sha256h_into; ChaCha20Pairs.swift; AES.swift -->
 
 P-256 ECDH and signing were also behind (1.23 and 1.18, M3 Ultra). In the latest M1 Max run ECDH is a tie and signing is
-0.75, so HPKE, which is mostly P-256, moved with them (seal 0.88, open 0.89). Those are different machines, and there is
-no newer M3 Ultra run. Inside P-256, Bytes' field product is ahead of BoringSSL's and its point formulas are behind
-([§3.8](#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows)).
+0.75, so HPKE, which is mostly P-256, moved with them (seal 0.88, open 0.89). On the M3 Ultra, by cycles, the newest code is at 0.88
+and 0.68 of BoringSSL. Against AWS-LC, ECDH is at 0.98 and a public key at 1.01
+([§3.8](#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows)). X25519's shared secret is the curve row furthest behind it: 1.10
+([§3.15](#315-x25519-and-ed25519)).
+<!-- src: CryptoComparison/RESULTS.md "2026-12-31: the curves against AWS-LC" -->
 <!-- src: CryptoComparison/RESULTS.md "2026-12-21: P-256 order and field products" (quiet table); "2026-12-24: every other method", table and "Curves" bullet -->
 
 Four things still cost Swift code something, whether or not a row shows it.
@@ -7106,7 +7204,7 @@ Each was measured and lost, or was not pursued for a stated reason.
 |---|---|---|
 | NEON Poly1305 | not pursued: it would compete with eight-block ChaCha20 for the vector pipes in the stitched loop | (not measured) |
 | ChaCha20's `xar` without its first operand tied to the result, or the end's test inside the rounds loop | rejected (with the test inside, LLVM entered the loop in its middle and moved most of the state every time around) | M1 Max |
-| P-256: lazy reduction; five doublings inlined; δ = Z² computed earlier; the product pairs out of line; an affine table for ECDH; Q at width 5; a NEON scan of ECDH's table | rejected (four limbs leave no headroom for lazy reduction) | M1 Max |
+| P-256: lazy reduction; five doublings inlined; δ = Z² computed earlier; the product pairs out of line; an affine table for ECDH and a NEON scan of it (both taken since); Q at width 5 | rejected (four limbs leave no headroom for lazy reduction) | M1 Max |
 | P-256: a width-8 window for G | 4–6 KB more for 1.1% | M1 Max |
 | P-256 doubling by dbl-2001-b (3M + 5S) | 16 additions and subtractions; 390 against 367 cycles, 6% slower | not stated |
 | P-256 full addition by add-2007-bl (11M + 5S) | 13 additions and subtractions; 8% slower | not stated |
@@ -7131,7 +7229,12 @@ Each was measured and lost, or was not pursued for a stated reason.
 | Schoolbook's fourth `pmull`, with unfused sums | lost the same way; with each product fused to its XOR it wins, and replaced Karatsuba ([§3.2.2](#322-ghash-by-pmull-four-products-eight-blocks-one-reduction)) | M1 Max |
 | GHASH blocks added in order 0…7, in the Karatsuba loops | sealing 697.6 K cycles a megabyte against 453.8 K: the running hash sat on the whole chain of sums | M3 Ultra |
 | Hashing the group just written, when sealing | 2–3 cycles a group more than hashing the one before it | M1 Max |
-| P-256 reduction: m·p₃ by a borrow chain with a rolling low half | ECDH 505.1 K → 510.0 K instructions, cycles unchanged | M3 Ultra |
+| P-256 reduction: m·p₃ by a borrow chain with a rolling low half (the rolling half alone, with `umulh`, was taken on 2026-12-31) | ECDH 505.1 K → 510.0 K instructions, cycles unchanged; 5% more cycles in five doublings than with `umulh` | M3 Ultra |
+| P-256: two sums side by side in the comb; the comb's scan spread through the addition | a pair of additions 549 cycles against 2 × 325 in a probe, not built: it needs a full addition and a special case at the end; a public key 24.7 K → 26.1 K cycles | M3 Ultra |
+| P-256's and P-384's comb: each entry read before the addition of the one before it, as Ed25519's | no difference | M3 Ultra |
+| Curve25519: the fold's high halves added in the last chain, as s2n-bignum does; 38 times the low halves by shifts and additions | the ladder 57.8 K → 58.6 K cycles; → 66.2 K | M3 Ultra |
+| Divsteps with the next steps' values computed ahead; with f and g in words apart from the matrix's | 320 to 372 cycles a round against 310; 306, for 38% more instructions | M3 Ultra |
+| Divsteps written with `?:` | branches on the secret: LLVM's choice, seen in the disassembly | M3 Ultra |
 | P-384's six-limb square with two-chain rows | ECDH +31% instructions, +15% cycles | M3 Ultra |
 | P-256's special reduction inside the generic field | +5% instructions a verification, +7% an ECDH | M3 Ultra |
 | Rows as LLVM wide integers (`Builtin.Int384`) | a standalone multiply 284 → 185 instructions, +10–16% once inlined | M3 Ultra |
@@ -7238,7 +7341,7 @@ GHASH, the comb, product scanning), it says what BytesCrypto does with it.
   must not, or no conditional branch of given kinds
   ([§4.5](#45-reviewing-branches-and-table-loads-in-the-disassembly)).
 - **Comb (`signedCombMultiply`)**: k·G from a literal table of G's multiples. The scalar's digits are all +1 or −1 and are
-  dealt to blocks of teeth, so that a few passes over one small table do: for P-256 four passes over 11 blocks, 21 KB. P-384 and P-521 have one
+  dealt to blocks of teeth, so that a few passes over one small table do: for P-256 four passes over 11 blocks, 21 KB. P-384, P-521, and Ed25519 have one
   each ([§3.8](#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows)).
 - **Combination by powers**: joining the lanes' chunk MACs in order, each computed from zero: y ← y·Hᴸ ⊕ g for GHASH, h
   ← h·rᴸ + g mod 2¹³⁰ − 5 for Poly1305, L the chunk's block count, Hᴸ and rᴸ by square-and-multiply on the public L

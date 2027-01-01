@@ -9,7 +9,8 @@
 # - `Crypto` links BoringSSL, its wrapper, and XKCP on every platform (they were for non-Darwin platforms only);
 # - `CCryptoBoringSSL` is a product (BoringSSL's C API, for rows that call it directly), its umbrella header with HPKE's;
 # - a `NoAsm` trait defines `OPENSSL_NO_ASM` for BoringSSL: its portable C, the competitor for Bytes' portable builds;
-# - BoringSSL and XKCP are compiled with -O3 and without assertions, as their own release builds are;
+# - BoringSSL and XKCP are compiled with -O3 and without assertions, as their own release builds are, and for this
+#   Mac's CPU (every library in the comparisons is);
 # - a macOS 26 (and siblings) minimum, for the `InlineArray` and span APIs the BoringSSL paths use.
 #
 # Needs `Tools/test-data fetch swift-crypto` first. It writes only inside the repository's TestData/.
@@ -40,7 +41,7 @@ perl -0pi -e '
     need(s/(    \],\n)(    dependencies: \[\n)/$1    traits: [\n        .trait(name: "NoAsm", description: "BoringSSL'"'"'s portable C (OPENSSL_NO_ASM)."),\n        .default(enabledTraits: []),\n    ],\n$2/, "the dependencies list");
     need(s/\.define\("OPENSSL_NO_ASM", \.when\(platforms: \[Platform\.wasi\]\)\)/.define("OPENSSL_NO_ASM", .when(traits: ["NoAsm"]))/, "the OPENSSL_NO_ASM define");
     # As their own release builds are compiled: SwiftPM has -Os, and assertions on.
-    my $optimized = "                .unsafeFlags([\"-O3\", \"-DNDEBUG\"], .when(configuration: .release)),\n";
+    my $optimized = "                .unsafeFlags([\"-O3\", \"-DNDEBUG\", \"-mcpu=native\"], .when(configuration: .release)),\n";
     need(s/(            cSettings: \[\n)(                \/\/ These defines come from BoringSSL)/$1$optimized$2/, "the settings of BoringSSL");
     need(s/(            cSettings: \[\n)(                \.define\("XKCP_has_KeccakP1600"\))/$1$optimized$2/, "the settings of XKCP");
     my $links = s/, condition: \.when\(platforms: nonDarwinPlatforms\)\)/)/g;
@@ -66,4 +67,7 @@ while IFS= read -r -d '' file; do
 done < <(find "$out/Sources" -name '*.swift' -print0)
 # 5.4.0 has 180, as 5.2.0 did: 177 of CryptoKit's (in Crypto and CryptoExtras), 3 of CommonCrypto's (CryptoExtras' PBKDF2).
 (( gates == 180 )) || { echo "make-swift-crypto-boring: $gates gates rewritten, 180 expected (a new swift-crypto?)" >&2; exit 1; }
+# What it was made from and by: CryptoComparison/bench refuses to run on anything but the pinned swift-crypto and this script's.
+in_testdata "$out/.made-from"
+{ sed -n '1s/^sums //p' "$source_dir/.unpacked"; shasum -a 256 < "$here/$(basename "$0")" | cut -d' ' -f1; } > "$out/.made-from"
 echo "swift-crypto-boring: $gates gates forced to BoringSSL"

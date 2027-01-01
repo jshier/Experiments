@@ -5,7 +5,7 @@ import Testing
 struct LayoutTests {
     @Test func strides() {
         #expect(MemoryLayout<SentPacket>.stride == 32)
-        #expect(MemoryLayout<QUICStream>.stride == 288)
+        #expect(MemoryLayout<QUICStream>.stride == 280)
         #expect(MemoryLayout<PeerConnectionID>.stride == 64)
         #if HardwareCrypto && !Portable
         // (The portable ciphers' keys are larger.)

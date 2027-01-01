@@ -42,8 +42,7 @@ public extension QUICClientConnection {
     mutating func write(_ bytes: RawSpan, to id: QUICStreamID) -> Int {
         guard isLive, let index = streamIndex(id.rawValue), streams[index].sendState == .open else { return 0 }
         let allowed = min(bytes.byteCount, connectionRoom(index))
-        makeSendingRoom(index, for: allowed)
-        let count = streams[index].send.append(bytes.extracting(first: allowed))
+        let count = streams[index].send.append(bytes.extracting(first: allowed), from: &rings.blocks)
         written &+= count
         if count > 0 { queueData(index) }
         if count < bytes.byteCount {
@@ -59,8 +58,8 @@ public extension QUICClientConnection {
     /// - Parameters:
     ///   - byteCount: The most to write.
     ///   - id: The stream.
-    ///   - body: Appends to the span it's given: room for `byteCount` bytes or fewer (the buffer is a ring, which may end
-    ///     before that: call again for the rest).
+    ///   - body: Appends to the span it's given: room for `byteCount` bytes or fewer (the buffer is in blocks, and one may end
+    ///     before that: call again for the rest). On a stream that keeps nothing there's room for 1,024 bytes, if as many are asked for.
     /// - Returns: The bytes appended; 0, without calling `body`, if there's no room or the stream can't be written.
     /// - Throws: What `body` throws: nothing is written then.
     mutating func write<E: Error>(upTo byteCount: Int, to id: QUICStreamID, _ body: (inout OutputRawSpan) throws(E) -> Void) throws(E) -> Int {
@@ -71,8 +70,7 @@ public extension QUICClientConnection {
             if allowed == 0 { queueStarved(index) }
             return 0
         }
-        makeSendingRoom(index, for: allowed)
-        let count = try streams[index].send.append(upTo: allowed, body)
+        let count = try streams[index].send.append(upTo: allowed, from: &rings.blocks, body)
         written &+= count
         if count > 0 { queueData(index) }
         return count
@@ -326,14 +324,7 @@ extension QUICClientConnection {
         places.insert(id, at: lastStreamIndex)
     }
 
-    /// Has room for `count` more bytes, or as many as the limit allows, in a ring another stream left, if there's one.
-    @inline(__always)
-    private mutating func makeSendingRoom(_ index: Int, for count: Int) {
-        let needed = streams[index].send.missingCapacity(for: count)
-        if needed > 0 { rings.keep(streams[index].send.move(to: rings.take(needed))) }
-    }
-
-    /// The same for bytes received up to `end`.
+    /// Has room for bytes received up to `end`, in a ring another stream left, if there's one.
     @inline(__always)
     private mutating func makeReceivingRoom(_ index: Int, upTo end: UInt64) {
         let needed = streams[index].receive.missingCapacity(upTo: end)
@@ -412,7 +403,7 @@ extension QUICClientConnection {
     /// Gives a stream's sending memory away.
     private mutating func releaseSending(_ index: Int) {
         let count = streams[index].send.byteCount
-        rings.keep(streams[index].send.release())
+        streams[index].send.release(givingBackTo: &rings.blocks)
         didRelease(count)
     }
 
@@ -439,7 +430,6 @@ extension QUICClientConnection {
         for _ in 0..<starvedQueue.count {
             guard let place = starvedQueue.popFirst() else { return }
             let index = Int(place), isWaiting = streams[index].wantsRoom && streams[index].sendState == .open
-            if isWaiting, let ring = streams[index].send.shrink() { rings.keep(ring) }
             if isWaiting, connectionRoom(index) < QUICConfiguration.leastStreamSendBuffer / 2 {
                 starvedQueue.append(place)
                 continue
@@ -692,7 +682,7 @@ extension QUICClientConnection {
             releaseSending(index)
         } else {
             let count = streams[index].send.byteCount
-            streams[index].send.cut(at: size)
+            streams[index].send.cut(at: size, givingBackTo: &rings.blocks)
             didRelease(count &- streams[index].send.byteCount)
             queueData(index)
         }
@@ -725,7 +715,7 @@ extension QUICClientConnection {
     @inline(__always)
     private mutating func acknowledge(_ index: Int, _ range: Range<UInt64>) {
         let count = streams[index].send.byteCount
-        streams[index].send.acknowledge(range)
+        streams[index].send.acknowledge(range, givingBackTo: &rings.blocks)
         didRelease(count &- streams[index].send.byteCount)
     }
 

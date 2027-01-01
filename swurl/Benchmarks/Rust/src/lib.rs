@@ -49,6 +49,8 @@ impl Exchange {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap()
             .with_root_certificates(roots).with_no_client_auth();
+        // Each new connection is a full handshake, for every client compared. (The servers have no tickets for it either.)
+        if self.is_fresh { config.resumption = rustls::client::Resumption::disabled(); }
         config.alpn_protocols = protocols.iter().map(|name| name.to_vec()).collect();
         config
     }

@@ -5,7 +5,7 @@ import Testing
 @Suite struct MLKEMTests {
     @Test func secretsAgree() {
         let contest = MLKEMContest()
-        for implementation in contest.implementations {
+        for implementation in MLKEMContest.implementations {
             contest.poison()
             _ = contest.run(implementation, .decapsulate)
             #expect(contest.lastSecret == contest.expectedSecret, "\(implementation.rawValue)")

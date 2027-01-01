@@ -1,4 +1,5 @@
 internal import BytesCrypto
+internal import CAWSLC
 internal import CCryptoBoringSSL
 internal import Crypto
 internal import CryptoKit
@@ -52,7 +53,7 @@ public final class Ed25519Contest: @unchecked Sendable {
         seed.withUnsafeBufferPointer { ED25519_keypair_from_seed(boringPublic.typed, boringPrivate.typed, $0.baseAddress) }
     }
 
-    public var implementations: [Implementation] { [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] }
+    public static let implementations: [Implementation] = [.bytes, .cryptoKit, .boringSSL, .awsLC, .swiftCrypto]
 
     /// The fixture's signature (ours), for the tests.
     public var expectedSignature: [UInt8] { signature }
@@ -92,6 +93,12 @@ public final class Ed25519Contest: @unchecked Sendable {
             return output.first
         case (.boringSSL, .verify):
             return UInt8(ED25519_verify(messageBuffer.typed, 64, signatureBuffer.typed, boringPublic.typed))
+        // (BoringSSL's form of the private key is AWS-LC's too: seed ‖ public key.)
+        case (.awsLC, .sign):
+            precondition(awslc_ed25519_sign(output.typed, messageBuffer.typed, 64, boringPrivate.typed) == 1)
+            return output.first
+        case (.awsLC, .verify):
+            return UInt8(awslc_ed25519_verify(signatureBuffer.typed, messageBuffer.typed, 64, boringPublic.typed))
         default:
             preconditionFailure("no Ed25519 in \(implementation.rawValue)")
         }

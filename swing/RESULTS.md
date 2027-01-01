@@ -2,6 +2,21 @@
 
 `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2026-12-31: against `/sbin/ping` on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2 to 3)
+
+`Tools/compare-runs`, interleaved, the fewest of 15 rounds (one packet) and of 7 (1,001), two passes; what the kernel does for the process is included.
+
+| | ping | swing |
+|---|--:|--:|
+| `-c 1 127.0.0.1`: wall time | **0.006 s** | 0.008 s |
+| … instructions, cycles | **23.7 M, 8.5 M** | 42.2 M, 14.5 M |
+| … peak memory | **1.6 MiB** | 2.0 MiB |
+| `-q -c 1001 -i 0.002`: CPU time | 0.07, 0.06 s | 0.05, 0.07 s |
+| … instructions, cycles | **106 M**, 138 and 128 M | 128 M, 124 and 145 M |
+| the same over IPv6 (`ping6`): instructions, cycles | **108 M**, 138 and 126 M | 127 M, 136 and 134 M |
+
+A launch costs swing 19 M instructions and 2 ms more (the Swift runtime and the argument parser), and that's nearly the whole difference with a thousand packets too: in cycles neither is ahead in both passes.
+
 ## 2026-12-25: against `/sbin/ping`
 
 **Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4. Instructions as `time -l` counts them (the kernel's for the process included), medians of nine runs, with other work on the machine: counts, not times.

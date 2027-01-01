@@ -45,7 +45,7 @@ extension QUICClientConnection {
         openLimit = [0, 0]
         for index in 0..<streams.count {
             let count = streams[index].send.byteCount
-            streams[index].rewind()
+            streams[index].rewind(givingBackTo: &rings.blocks)
             released &+= count &- streams[index].send.byteCount
         }
         // (`settleEarlyData()` queues them all.)
@@ -85,7 +85,7 @@ extension QUICClientConnection {
 
 extension QUICStream {
     /// None of what was sent arrived, and it's all to be sent as if it were new.
-    mutating func rewind() {
+    mutating func rewind(givingBackTo pool: inout BlockPool) {
         blockedLimit = .max
         switch sendState {
         case .open, .finished:
@@ -94,7 +94,7 @@ extension QUICStream {
         case .reset:
             if reliableSize > 0 {
                 send.rewind()
-                send.cut(at: reliableSize)
+                send.cut(at: reliableSize, givingBackTo: &pool)
             }
             resetSize = reliableSize
             isResetPending = true

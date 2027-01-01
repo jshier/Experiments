@@ -1,11 +1,13 @@
 // uWebSockets:
 //   ws-uws echo PORT [COUNTER [CERT KEY]]    its echo server, which counts messages in a file others can read
+//                                            (with TLS it takes TLS_AES_128_GCM_SHA256 and X25519 only, which every client has, and says what the first connection got)
 //   ws-uws memory                            its parser and its formatter, driven alone
 #include "App.h"
 
 #include <chrono>
 #include <fcntl.h>
 #include <libproc.h>
+#include <openssl/ssl.h>
 #include <string>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -15,11 +17,26 @@ struct PerSocket {};
 static volatile uint64_t none, *counter = &none;
 
 template <bool SSL> static void echo(int port, uWS::SocketContextOptions options) {
-    uWS::TemplatedApp<SSL>(options).template ws<PerSocket>("/*", {
+    uWS::TemplatedApp<SSL> app(options);
+    if constexpr (SSL) {
+        // One cipher and one key exchange for all: else rustls and OpenSSL ask for AES-256-GCM, others for AES-128-GCM.
+        auto *context = (SSL_CTX *)app.getNativeHandle();
+        if (!context || !SSL_CTX_set_ciphersuites(context, "TLS_AES_128_GCM_SHA256") || !SSL_CTX_set1_groups_list(context, "X25519")) exit(1);
+        SSL_CTX_set_num_tickets(context, 0);
+    }
+    app.template ws<PerSocket>("/*", {
         .compression = uWS::DISABLED,
         .maxPayloadLength = 64 << 20,
         .idleTimeout = 0,
         .maxBackpressure = 0,
+        .open = [](auto *ws) {
+            static bool isTold = !SSL;
+            if (isTold) return;
+            isTold = true;
+            auto *ssl = (struct ssl_st *)ws->getNativeHandle();
+            printf("%s %s %s\n", SSL_get_version(ssl), SSL_get_cipher_name(ssl), SSL_get0_group_name(ssl));
+            fflush(stdout);
+        },
         .message = [](auto *ws, std::string_view message, uWS::OpCode code) { ws->send(message, code, false); *counter = *counter + 1; },
     }).listen("127.0.0.1", port, [](auto *listener) {
         if (!listener) exit(1);

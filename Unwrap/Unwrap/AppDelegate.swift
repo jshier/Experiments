@@ -63,6 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launchWindow: HostedWindow?
     /// One window per inspector in the store, by its id.
     private var inspectorWindows: [UUID: HostedWindow] = [:]
+    /// The inspector the menu bar's commands act on.
+    let mainInspector = MainInspector()
     private var observations: [Task<Void, Never>] = []
     private var terminationSource: any DispatchSourceSignal?
     /// Whether archives were opened at launch: then the app quits when they're done, as Archive Utility does.
@@ -211,9 +213,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let window = HostedWindow(
                 title: child.name, content: content, size: CGSize(width: 1_100, height: 720),
                 minimumSize: CGSize(width: 720, height: 460), autosaveName: lastTab == nil ? "Inspector" : nil,
-                tabbingIdentifier: Self.inspectorTabbing, hasSidebar: true, previews: child,
+                tabbingIdentifier: Self.inspectorTabbing, hasSidebar: true, previews: child, toolbar: InspectorToolbar(store: child),
                 // Reading waits for this: of archives opened together, the tab in front reads first, the rest when shown.
-                becameVisible: { [child] in child.send(.windowBecameVisible) }
+                becameVisible: { [child] in child.send(.windowBecameVisible) },
+                mainChanged: { [child, mainInspector] in mainInspector.windowChanged(isMain: $0, id: id, store: child) }
             ) { [child] in child.send(.closeButtonTapped) }
             // AppKit looks at the file as it takes this: not before reading it was answered, off the main actor.
             window.represent(child.archive) { [model = document.model] in model.hasAnswered }

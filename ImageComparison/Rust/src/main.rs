@@ -78,7 +78,8 @@ fn main() {
             let sum = crc32fast::hash(if is_in_room { &job.room[..count] } else { unsafe { std::slice::from_raw_parts(job.made.0 as *const u8, count) } });
             let (mut best, mut rounds, mut spent) = (u128::MAX, 0, 0);
             let before = counts();
-            while spent < budget || rounds == 0 {
+            let least_rounds = if budget == 0 { 1 } else { 5 };
+            while spent < budget || rounds < least_rounds {
                 let start = Instant::now();
                 decode(&mut job);
                 let time = start.elapsed().as_nanos();

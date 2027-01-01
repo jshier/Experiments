@@ -114,6 +114,44 @@ func decodingError(_ text: [UInt8], alphabet: Base64.Alphabet = .standard, paddi
         #expect(error(String(repeating: "QUJD", count: 255) + "QQ==\n") == nil)
     }
 
+    /// Lines are taken to be as long as the first: whatever isn't so (a space or a line break inside one of the right length, other line breaks, a bad
+    /// character, misplaced padding) decodes, or fails at the same place, as the text without its whitespace does.
+    @Test(arguments: [15, 16, 17, 60, 64, 76, 255, 256, 257])
+    func linesUnlikeTheFirst(lineLength: Int) throws {
+        var random = SplitMix64(seed: UInt64(lineLength))
+        for round in 0..<300 {
+            let bytes = SampleBytes.random(Int.random(in: 1...3_000, using: &random), seed: UInt64(round))
+            var characters = Array(Base64.encodedString(bytes.span.bytes).utf8)
+            // A bad character in every third text, and in every sixth padding where there's more after it.
+            if round % 3 == 1 { characters[Int.random(in: 0..<characters.count, using: &random)] = round % 2 == 0 ? UInt8(ascii: "*") : UInt8(ascii: "=") }
+            let lineBreak = Array([" ", "\n", "\r\n", "\t \n"][round % 4].utf8)
+            var text: [UInt8] = [], places: [Int] = []
+            for (index, character) in characters.enumerated() {
+                if index > 0, index % lineLength == 0 { text += lineBreak }
+                // (A round without any, one with a few, one with many.)
+                if index > lineLength, round % 5 > 0, UInt64.random(in: 0..<(round % 5 == 1 ? 1_000 : 40), using: &random) == 0 {
+                    text += [[0x20], [0x0A], [0x0D, 0x0A]][index % 3]
+                }
+                places.append(text.count)
+                text.append(character)
+            }
+            if round % 2 == 0 { text += lineBreak }
+            let expected: Result<[UInt8], LocatedBytesError>
+            do throws(LocatedBytesError) {
+                expected = try .success(Base64.decodedBytes(characters.span.bytes))
+            } catch {
+                expected = .failure(LocatedBytesError(error.error, byteOffset: places[error.byteOffset]))
+            }
+            let decoded: Result<[UInt8], LocatedBytesError>
+            do throws(LocatedBytesError) {
+                decoded = try .success(Base64.decodedBytes(ignoringWhitespaceIn: text.span.bytes))
+            } catch {
+                decoded = .failure(error)
+            }
+            #expect(decoded == expected, "round \(round)")
+        }
+    }
+
     /// Out of room in the second buffer: the error is at the start, and the writer keeps nothing.
     @Test func whitespaceCapacity() throws {
         let text = Array(Array(repeating: String(repeating: "QUJD", count: 16), count: 20).joined(separator: "\n").utf8)

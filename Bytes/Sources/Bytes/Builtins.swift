@@ -156,3 +156,9 @@ public extension Array {
         self = array
     }
 }
+
+/// Asks for the cache line at `address`, to read and write it (`prfm pstl1keep`). Accesses nothing.
+@_alwaysEmitIntoClient @inline(__always)
+func _prefetchForWriting(_ address: UnsafeRawPointer) {
+    Builtin.int_prefetch_RawPointer(address._rawValue, Int32(1)._value, Int32(3)._value, Int32(1)._value)
+}

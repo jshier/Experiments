@@ -44,14 +44,32 @@ struct InspectorWindow {
     var outline: XCUIElement { root.element(AccessibilityID.Inspector.outline) }
     var extractButton: XCUIElement { root.element(AccessibilityID.Inspector.extract) }
 
-    /// Whether the Extract button reads `title` ("Extract All" with nothing selected, "Extract Item" with one item),
-    /// waiting for it to.
+    /// Whether File › Extract reads `title` ("Extract All" with nothing selected, "Extract Item" with one item), waiting for it to. (The toolbar's
+    /// button reads "Extract" whatever is selected.)
     func waitForExtractTitle(_ title: String) -> Bool {
-        let button = extractButton
-        return button.label == title || button.wait(for: \.label, toEqual: title, timeout: UnwrapApp.timeout)
+        root.menuBars.menuItems[title].appears()
     }
 
-    var searchField: XCUIElement { root.searchFields.firstMatch }
+    /// Takes the item at `frame` (on the screen) out of the toolbar, while the customization sheet is open: dropped on the sheet.
+    func dragOutOfToolbar(itemAt frame: CGRect) {
+        let window = root.windows.firstMatch, origin = window.frame.origin
+        let place = window.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX - origin.x, dy: frame.midY - origin.y))
+        place.click(forDuration: 0.3, thenDragTo: customizationSheet.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)), withVelocity: 600, thenHoldForDuration: 0.3)
+    }
+
+    var outlineToggle: XCUIElement { root.element(AccessibilityID.Inspector.outlineToggle) }
+    var toolbar: XCUIElement { root.windows.firstMatch.toolbars.firstMatch }
+    /// The sheet that View › Customize Toolbar… opens.
+    var customizationSheet: XCUIElement { root.sheets.firstMatch }
+
+    /// Chooses `item` in the menu bar's `menu`.
+    func choose(_ item: String, in menu: String) {
+        root.menuBars.menuBarItems[menu].click()
+        root.menuBars.menuItems[item].click()
+    }
+
+    /// (The Help menu has a search field too.)
+    var searchField: XCUIElement { root.windows.firstMatch.searchFields.firstMatch }
     var status: XCUIElement { root.element(AccessibilityID.Inspector.status) }
     var enclosingFolderButton: XCUIElement { root.element(AccessibilityID.Inspector.enclosingFolder) }
 

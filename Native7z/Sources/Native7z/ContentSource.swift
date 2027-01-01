@@ -148,6 +148,9 @@ struct SevenZipContentSource: ContentSource {
     ) async throws(EntryError<SevenZipError>) {
         let start = table.fileStarts[substream], end = table.fileStarts[substream + 1]
         guard end > start else { return try Self.check(entry, crc: 0) }
+        if end - start >= state.leastUnorderedFile, table.hasLongRun(file: substream), output.takesAnyOrder() {
+            return try await writeInAnyOrder(entry, table: table, substream: substream, to: &output)
+        }
         var index = table.chunk(containing: start)
         var position = start
         var crc: UInt32 = 0
@@ -166,6 +169,38 @@ struct SevenZipContentSource: ContentSource {
                 position = to
                 index += 1
             }
+        }
+        try Self.check(entry, crc: crc)
+    }
+
+    /// A large file of a segmented folder: each chunk where it belongs, as soon as it's decoded, its checksum put together at the end.
+    private nonisolated(nonsending) func writeInAnyOrder(
+        _ entry: SevenZipEntry, table: FolderTable, substream: Int, to output: inout FileOutput
+    ) async throws(EntryError<SevenZipError>) {
+        let start = table.fileStarts[substream], end = table.fileStarts[substream + 1]
+        let chunks = table.beginAnyOrder(file: substream)
+        /// What's the file's of a chunk, in the folder.
+        func part(_ index: Int) -> Range<Int> { max(start, table.chunkStarts[index])..<min(end, table.chunkStarts[index + 1]) }
+        var checksums = [UInt32](repeating: 0, count: chunks.count)
+        for _ in chunks {
+            let (index, chunk) = await table.takeAny(file: substream)
+            switch chunk {
+            case let .failed(error): throw .source(error)
+            case let .buffer(buffer):
+                let part = part(index), chunkStart = table.chunkStarts[index]
+                let bytes = table.pool.storage(buffer).bytes((part.lowerBound - chunkStart)..<(part.upperBound - chunkStart))
+                checksums[index - chunks.lowerBound] = CRC32.checksum(bytes)
+                do throws(DiskError) {
+                    try await output.write(bytes, at: part.lowerBound - start)
+                } catch {
+                    throw .disk(error)
+                }
+                table.giveBack(index, file: substream)
+            }
+        }
+        var crc: UInt32 = 0
+        for index in chunks {
+            crc = CRC32.combine(crc, checksums[index - chunks.lowerBound], secondLength: part(index).count)
         }
         try Self.check(entry, crc: crc)
     }
@@ -218,6 +253,8 @@ final class SourceState: Sendable {
     let writersBudget: AsyncByteBudget
     /// ``SevenZipExtractionOptions/keptMemory``.
     let keptMemory: Int
+    /// ``SevenZipExtractionOptions/leastUnorderedFile``.
+    let leastUnorderedFile: Int
     /// ``SevenZipExtractionOptions/beforeWrite``.
     let beforeWrite: (@Sendable (Int) async -> Void)?
 
@@ -227,6 +264,7 @@ final class SourceState: Sendable {
         self.readsWhole = readsWhole
         kits = WriterLocal(writers: writers) { WriterKit(archive: archive, readsWhole: readsWhole) }
         writersBudget = AsyncByteBudget(capacity: options.decoderMemory)
+        leastUnorderedFile = options.leastUnorderedFile
         keptMemory = options.keptMemory
         beforeWrite = options.beforeWrite
     }

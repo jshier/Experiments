@@ -26,8 +26,8 @@ public struct AEAReadOptions: Sendable {
     /// (``decoders(for:into:)``).
     public var decodeThreads: Int?
     /// The decoded segments a reader that writes nothing holds beyond one per decoder, for each decoder, when
-    /// ``extraBuffers`` is `nil` (``resolvedExtraBuffers(held:decoders:)``).
-    public var extraBuffersPerDecoder = 2
+    /// ``extraBuffers`` is `nil`; `nil` chooses that too (``resolvedExtraBuffers(held:decoders:ofSegments:)``).
+    public var extraBuffersPerDecoder: Int?
 
     /// ``decodeThreads``, or as many as keep busy decoding `format` (`nil`: stored) into `output` on ``resources``: all
     /// the cores with nothing written; as many as the writes take in otherwise (LZFSE 11 and LZMA every one of an M3
@@ -59,10 +59,17 @@ public struct AEAReadOptions: Sendable {
     /// 694 MB), 7.06 with 16, and its `.xip` 5.98 and 5.95 s. (In order it took three times, and four before that: NativeAEA/RESULTS.md,
     /// 2026-12-05, 2026-12-19.) An extraction is bound by the file system: there the deeper window changed nothing but the
     /// memory.
-    package func resolvedExtraBuffers(held: Int, decoders: Int) -> Int {
+    ///
+    /// An `.aea`'s segments take three times where more than 16 decode: on an M3 Ultra's 32 cores the slowest segments held up the others with twice, and
+    /// two Xcodes' took 5 to 7% longer to verify (1.93 against 1.79 s, 1.96 against 1.87; four times gained no more). Their `.xip`s didn't (1.55 and 1.54 s).
+    ///
+    /// - Parameter ofSegments: Whether what's decoded are an `.aea`'s segments.
+    package func resolvedExtraBuffers(held: Int, decoders: Int, ofSegments: Bool = false) -> Int {
+        if let extraBuffers { return extraBuffers }
+        if held > 0 { return 8 }
         // Clamped: `decodeThreads` is the caller's, and twice `Int.max` traps (a window past 8,192 segments is no
         // deeper in practice: the budget bounds it).
-        extraBuffers ?? (held > 0 ? 8 : extraBuffersPerDecoder * min(max(1, decoders), 1 << 12))
+        return (extraBuffersPerDecoder ?? (ofSegments && decoders > 16 ? 3 : 2)) * min(max(1, decoders), 1 << 12)
     }
 
     /// Bytes of buffers decoding may take at once, or `nil` to have the reader choose (``resolvedBufferBudget(held:)``):
@@ -93,7 +100,7 @@ public struct AEAReadOptions: Sendable {
     /// less). With 16 MiB blocks (Xcode's) the default
     /// counts take 594 MiB extracting on 10 cores (8 performance), 851 MiB on 16 (12), 1,557 MiB on 32 (24): about 48
     /// MiB a core, which this keeps (1 GiB on 10 cores, 2 GiB on 32).
-    public var defaultBufferBudget: Int { resources.memoryBudget(max(1 << 30, resources.cores &* (64 << 20)), share: 8, floor: 512 << 20) }
+    public var defaultBufferBudget: Int { resources.wholeUnitMemory }
 
     /// A budget for a reader that writes nothing (verifying, listing, decrypting to a file): room for its deeper window,
     /// 100 MiB per core (with 16 MiB blocks, a decoder's buffer and read buffer and four decoded blocks), at

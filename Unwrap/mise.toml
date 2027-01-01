@@ -728,6 +728,8 @@ run_ui() {
   args+=(-parallel-testing-enabled NO)
   TEST_RUNNER_UNWRAP_UI_WORK=$work run_set UnwrapUITests Release test-ui
   rc=$?
+  # The toolbar the tests customize (-InspectorToolbar UITests): AppKit saves it with the app's settings.
+  defaults delete com.jonshier.Unwrap "NSToolbar Configuration UITests" > /dev/null 2>&1
   # The coverage tree's expansion holds user-immutable files and read-only folders (its flags and modes cases).
   case "$work" in */UnwrapUITests.??????) chflags -R nouchg "$work" && chmod -R u+w "$work" && rm -r "$work" ;; esac
   return $rc

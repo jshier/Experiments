@@ -1006,9 +1006,9 @@ checksum = "9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "fastrand",
  "futures-core",
  "futures-sink",
- "getrandom 0.4.4",
  "http",
  "httparse",
  "sha1_smol",

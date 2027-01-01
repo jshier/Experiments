@@ -4,6 +4,10 @@ import PackageDescription
 
 // BytesCompression's benchmarks, a package of their own so that BytesCompression builds, tests, and resolves without package-benchmark. Run through
 // `../bench`, which knows the three builds.
+
+/// Where Homebrew has zlib-ng.
+let zlibNG = "\(Context.environment["HOMEBREW_PREFIX"] ?? "/opt/homebrew")/opt/zlib-ng"
+
 let package = Package(
     name: "CompressionBenchmarks",
     platforms: [.macOS(.v27)],
@@ -39,6 +43,10 @@ let package = Package(
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
+        // Rivals that only these rows need (BytesCompression's own tests use the others). Without one nothing builds: its shim.h says what to install.
+        .systemLibrary(name: "CLZ4", path: "CLZ4", pkgConfig: "liblz4", providers: [.brew(["lz4"])]),
+        // (Not by pkg-config: zlib-ng's file has a flag that SwiftPM warns about.)
+        .systemLibrary(name: "CZlibNG", path: "CZlibNG", providers: [.brew(["zlib-ng"])]),
         // Named as when it was in Bytes, so its thresholds and baselines still match. (BytesCrypto's own rows moved to
         // Bytes' CryptoBenchmarks on 2026-12-21; the pipelines of codecs and TLS records stay here.)
         .executableTarget(
@@ -47,6 +55,8 @@ let package = Package(
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "BytesCompressionAsync", package: "BytesCompression"),
                 // The reference libraries.
+                "CLZ4",
+                "CZlibNG",
                 .product(name: "CLibDeflate", package: "BytesCompression"),
                 .product(name: "CBrotli", package: "BytesCompression"),
                 .product(name: "CZstd", package: "BytesCompression"),
@@ -76,7 +86,9 @@ let package = Package(
                 .enableUpcomingFeature("InferIsolatedConformances"),
                 .enableUpcomingFeature("ImmutableWeakCaptures"),
                 .unsafeFlags(["-Xcc", "-DBYTES_PORTABLE"], .when(traits: ["Portable"])),
+                .unsafeFlags(["-Xcc", "-I\(zlibNG)/include"]),
             ],
+            linkerSettings: [.unsafeFlags(["-L\(zlibNG)/lib"])],
             plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]

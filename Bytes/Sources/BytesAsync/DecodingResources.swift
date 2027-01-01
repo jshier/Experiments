@@ -95,6 +95,12 @@ public extension SystemResources {
         memoryBudget(max(1 << 30, cores &* (32 << 20)), share: 16, floor: 256 << 20)
     }
 
+    /// Bytes decoders may take together where each needs a whole unit of its stream at once, as large blocks handed on in order do: 64 MiB a core, at least 1 GiB, and at
+    /// most an eighth of the memory (512 MiB where that's less).
+    var wholeUnitMemory: Int {
+        memoryBudget(max(1 << 30, cores &* (64 << 20)), share: 8, floor: 512 << 20)
+    }
+
     /// `wanted` bytes, or a `share`th of the memory where that's less, but at least `floor` (or `wanted`, if less still).
     func memoryBudget(_ wanted: Int, share: Int, floor: Int) -> Int {
         min(wanted, max(floor, memory / share))

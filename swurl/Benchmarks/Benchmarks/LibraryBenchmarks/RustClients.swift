@@ -15,7 +15,7 @@ class RustClient: Batch, BlockingClient {
 
     /// Whether the client can do the exchange.
     static func canDo(_ exchange: Exchange) -> Bool {
-        isThere && !(exchange.decodes && name != "reqwest" && name != "ureq") && !(name == "h3" && exchange.transport != .http3)
+        !(exchange.decodes && name != "reqwest" && name != "ureq") && !(name == "h3" && exchange.transport != .http3)
             && !(name == "hyper" && exchange.transport == .http3) && !(name == "ureq" && (exchange.transport == .http2 || exchange.transport == .http3))
     }
 
@@ -23,7 +23,6 @@ class RustClient: Batch, BlockingClient {
         let body = exchange.bytes
         self.body = body
         count = exchange.width
-        let isFresh = exchange.isFresh || exchange.name.contains("new connections")
         // The body stays where it is for as long as `body` does.
         let bytes = body.map { $0.withUnsafeBytes { $0.bindMemory(to: UInt8.self).baseAddress! } }
         let made = exchange.url.withCString { url in
@@ -31,7 +30,7 @@ class RustClient: Batch, BlockingClient {
                 var options = rust_client_options(
                     url: url, roots: roots, body: bytes, body_count: body?.count ?? 0,
                     version: exchange.transport == .http3 ? 3 : exchange.transport == .http2 ? 2 : 1,
-                    decodes: exchange.decodes, is_fresh: isFresh, width: exchange.width, has_threads: Self.hasThreads
+                    decodes: exchange.decodes, is_fresh: exchange.isNew, width: exchange.width, has_threads: Self.hasThreads
                 )
                 return rust_client_make(Self.name, &options)
             }

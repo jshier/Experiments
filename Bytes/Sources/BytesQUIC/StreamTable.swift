@@ -89,24 +89,48 @@ package struct StreamIndex: ~Copyable, Sendable {
     }
 }
 
-/// The memory of streams that are over, for the next ones: a request on a kept connection, or a stream for a message, allocates nothing for its data.
-package struct RingPool: ~Copyable, Sendable {
+/// The memory that streams don't need any more, for the next ones: a request on a kept connection, or a stream for a message, allocates nothing for its data.
+///
+/// Rings for what they receive, and ``blocks`` for what they send, within one limit.
+@safe
+package struct RingPool: ~Copyable {
+    /// The blocks' pool, on the heap: a connection's size counts. (Not in a `HeapBlock`, whose `value` is a call, and generic: Swift 6.4 doesn't inline it here.)
+    private let blockPool: UnsafeMutablePointer<BlockPool>
     /// Rings by the binary logarithm of their capacity, from ``StreamRing/smallest`` on.
     /// (Not arrays of arrays: each ring taken or kept would check twice whether they're shared.)
-    private var rings: UniqueArray<UniqueArray<StreamRing>>
-    package private(set) var byteCount = 0
+    /// None until one is kept.
+    private var rings = UniqueArray<UniqueArray<StreamRing>>()
+    /// The bytes of the rings: ``blocks`` counts its own, and these against its limit.
+    package private(set) var byteCount: Int {
+        get { blocks.reservedByteCount }
+        set { blocks.reservedByteCount = newValue }
+    }
 
     /// Enough for a hundred small requests at a time and their responses, or a thousand messages of up to 4 KB.
     package static var maximumByteCount: Int { 4 << 20 }
+    /// The rings leave an eighth to the blocks, which make room for them down to that: enough for 500 small messages.
+    private static var maximumRingByteCount: Int { maximumByteCount / 8 * 7 }
     /// Larger ones aren't kept: 256 KB.
     private static var maximumCapacity: Int { 1 << 18 }
     private static var classCount: Int { maximumCapacity.trailingZeroBitCount &- StreamRing.smallest.trailingZeroBitCount &+ 1 }
 
     package init() {
-        rings = UniqueArray(capacity: Self.classCount)
-        for _ in 0..<Self.classCount {
-            rings.append(UniqueArray())
-        }
+        // Unsafe: memory by its address. Safe: it's this pool's alone, initialized here, and freed once, in `deinit`.
+        let memory = UnsafeMutablePointer<BlockPool>.allocate(capacity: 1)
+        unsafe memory.initialize(to: BlockPool(limit: Self.maximumByteCount))
+        unsafe blockPool = memory
+    }
+
+    deinit {
+        unsafe blockPool.deinitialize(count: 1)
+        unsafe blockPool.deallocate()
+    }
+
+    /// What streams send is in these.
+    package var blocks: BlockPool {
+        // Unsafe: the memory's address. Safe: it's there as long as this pool, and the access to it is one to this pool.
+        @inline(__always) unsafeAddress { unsafe UnsafePointer(blockPool) }
+        @inline(__always) unsafeMutableAddress { unsafe blockPool }
     }
 
     private static func classIndex(_ capacity: Int) -> Int { capacity.trailingZeroBitCount &- StreamRing.smallest.trailingZeroBitCount }
@@ -120,9 +144,18 @@ package struct RingPool: ~Copyable, Sendable {
 
     private mutating func add(_ ring: consuming StreamRing) {
         let capacity = ring.capacity
-        guard capacity <= Self.maximumCapacity, byteCount &+ capacity <= Self.maximumByteCount else { return }
+        guard capacity <= Self.maximumCapacity, byteCount &+ capacity <= Self.maximumRingByteCount, blocks.makeRoom(for: capacity) else { return }
+        if rings.isEmpty { makeClasses() }
         byteCount &+= capacity
         rings[Self.classIndex(capacity)].append(ring)
+    }
+
+    @inline(never)
+    private mutating func makeClasses() {
+        rings = UniqueArray(capacity: Self.classCount)
+        for _ in 0..<Self.classCount {
+            rings.append(UniqueArray())
+        }
     }
 
     /// An empty ring with room for `needed` bytes: a kept one of the size a new one would have, or of up to 16 times that; else a new one.
@@ -141,3 +174,6 @@ package struct RingPool: ~Copyable, Sendable {
         return ring
     }
 }
+
+// @unchecked: the blocks' pool is this one's own, changed only through `mutating` access.
+extension RingPool: @unchecked Sendable {}

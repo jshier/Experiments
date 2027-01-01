@@ -76,6 +76,14 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
         }
     }
 
+    /// Asks for the cache line of entry `index & (count − 1)`, which will be read and written soon (`prfm pstl1keep`): for tables larger than the first cache,
+    /// where the index is known some work ahead.
+    @export(implementation) @inline(__always)
+    public func prefetch(_ index: Int) {
+        // Unsafe: an address computed, not accessed. (It's within the allocation, and a prefetch never faults.)
+        unsafe _prefetchForWriting(UnsafeRawPointer(base + (index & mask)))
+    }
+
     /// The entries, for work on the whole table (a rebase, a scan).
     @export(implementation)
     package var span: Span<Element> {

@@ -10,7 +10,8 @@ fastwebsockets = { version = "=0.10.0", features = ["simd", "upgrade", "unstable
 sockudo-ws = "=3.2.0"
 tungstenite = "=0.30.0"
 tokio-tungstenite = { version = "=0.30.0", features = ["rustls-tls-native-roots"] }
-tokio-websockets = { version = "=0.13.4", features = ["client", "server", "getrandom", "sha1_smol"] }
+# (Its fastest source of masking keys, which isn't a secure one; `getrandom` is a system call for each message a client sends.)
+tokio-websockets = { version = "=0.13.4", features = ["client", "server", "fastrand", "sha1_smol"] }
 bytes = "1"
 futures-util = "0.3"
 base64 = "0.22"

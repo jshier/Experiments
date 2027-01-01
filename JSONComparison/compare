@@ -1,9 +1,10 @@
 #!/bin/bash
 # Usage: JSONComparison/compare [ARGS…]
 #
-# Builds the references and `json-compare` in release and runs it with ARGS (`--help` lists them).
+# Builds the references and `json-compare` in release and runs it with ARGS (`--help` lists them). Every rival has to be there: what's missing stops it.
 set -euo pipefail
 cd "$(dirname "$0")"
-RUSTFLAGS="-C target-cpu=native" cargo build --quiet --release --target-dir .build-rust --manifest-path Rust/Cargo.toml
-swift build -c release --quiet --product json-compare
+./references
+if [[ .build-rust/release/libjson_references.a -nt .build/release/json-compare ]]; then rm -f .build/release/json-compare; fi
+swift build -c release -j 8 --quiet --product json-compare
 exec .build/release/json-compare "$@"

@@ -17,6 +17,9 @@ func counts() -> (instructions: UInt64, cycles: UInt64) {
     return (info.ri_instructions, info.ri_cycles)
 }
 
+/// How often an image is timed at least, whatever the budget: once without one (`C/measure.h`).
+func leastRounds(_ budget: UInt64) -> UInt64 { budget == 0 ? 1 : 5 }
+
 func contents(_ path: String) -> [UInt8]? {
     guard let file = fopen(path, "rb") else { return nil }
     defer { fclose(file) }
@@ -75,7 +78,7 @@ enum Ours {
                     best = min(best, time)
                     spent += time
                     rounds += 1
-                } while spent < budget * 1_000_000
+                } while spent < budget * 1_000_000 || rounds < leastRounds(budget)
                 let after = counts()
                 let sum = String(CRC32.checksum(pixels.span.bytes), radix: 16)
                 print(

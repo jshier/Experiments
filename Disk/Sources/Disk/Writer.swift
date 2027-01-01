@@ -296,6 +296,44 @@ public struct FileOutput: ~Copyable {
         bytesWritten += count
     }
 
+    /// Whether the file's bytes can be written in any order (``write(_:at:)``): so a source whose parts are done in no order needn't keep those that came early.
+    ///
+    /// Not for a file whose size isn't known, that's gathered first (up to ``ExtractionSettings/stagingCapacity``), that may be stored compressed, or that has a resource
+    /// fork; and only on file systems that leave gaps empty until they're written (APFS and HFS+, Linux's own): exFAT and FAT fill all before a write with zeros first.
+    /// Ask before anything is written.
+    ///
+    /// - Returns: Whether it's for ``write(_:at:)`` from now on, and only that; if not, it's for ``write(_:)``. The file isn't made before the first write, so that what's
+    ///   there already, and to be replaced, stays until there's something to replace it with.
+    public mutating func takesAnyOrder() -> Bool {
+        guard mode == .initial, !created, forkSize == 0, let expectedSize, expectedSize > stagingCapacity else { return false }
+        if case let .compressed(policy) = storage, policy.allowsFork, Decmpfs.forkFits(size: expectedSize, layout: policy.codec.forkLayout) { return false }
+        guard Sys.leavesGaps(core.destination.root) else { return false }
+        mode = .streaming
+        return true
+    }
+
+    /// Writes a part of a file that ``takesAnyOrder()``. Every byte is to be written once: only their number is checked, when the file is finished.
+    ///
+    /// - Parameters:
+    ///   - bytes: The part.
+    ///   - offset: Where it goes in the file.
+    /// - Throws: ``DiskError/invalidMetadata(_:)`` past the file's size; what writing throws.
+    public mutating func write(_ bytes: RawSpan, at offset: Int) async throws(DiskError) {
+        precondition(mode == .streaming && policy == nil, "A part of a file that's written in order")
+        let count = bytes.byteCount, size = expectedSize ?? 0
+        guard offset >= 0, count <= size - offset, bytesWritten + count <= size else {
+            throw .invalidMetadata("more contents than the file's size (\(size) bytes), \(core.pathRef.string)")
+        }
+        try await createFile()
+        // Unsafe (both lines): the span's memory as a pointer to `writePlain`, across its wait. Safe: the span is borrowed
+        // for this call, so its `count` bytes stay put until `writePlain` returns.
+        try await unsafe bytes.withLentBytesAsync { lent throws(DiskError) in
+            try await unsafe writePlain(lent.buffer.baseAddress, count: count, at: offset)
+        }
+        progress?.add(entries: 0, bytes: count)
+        bytesWritten += count
+    }
+
     /// Writes the next bytes of the file's resource fork (`com.apple.ResourceFork`), of the size the planner gave
     /// (``Planner/file(_:size:contents:metadata:storage:attachments:extendedAttributes:hardLinked:resourceForkSize:tag:)``).
     ///
@@ -600,23 +638,28 @@ public struct FileOutput: ~Copyable {
         }
     }
 
+    /// Writes `count` bytes at `offset` of the open file as they are, on a lane.
+    private mutating func writePlain(_ data: UnsafeRawPointer?, count: Int, at offset: Int) async throws(DiskError) {
+        // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
+        guard result != .skipped, let data = unsafe data, count > 0 else { return }
+        // Unsafe: `data` lent to the lane's job. Safe: the caller's `count` bytes, valid until this returns, which
+        // it does only after the job.
+        let lent = unsafe Lent(data)
+        // Unsafe (both): the lent pointer in the job's values. Safe: as above.
+        try await unsafe onLane((scratch, descriptor, offset, lent, count, lanes.slots)) { values, _ throws(DiskError) in
+            let (scratch, descriptor, offset, lent, count, slots) = unsafe values
+            // Unsafe: `data` to `writeMeasured`. Safe: lent above; read during the call.
+            try unsafe FileIO.writeMeasured(descriptor, lent.value, count: count, at: offset, path: scratch.core.pathRef, slots: slots)
+        }
+    }
+
     private mutating func stream(_ data: UnsafeRawPointer?, count: Int) async throws(DiskError) {
         // The caller's contract: `data` is `count` bytes (the source's span) that stay valid until this returns, across
         // its waits.
         // Unsafe: reads the optional pointer. Safe: only its value, tested for `nil`.
         guard result != .skipped, let data = unsafe data, count > 0 else { return }
-        guard let policy else {
-            // Unsafe: `data` lent to the lane's job. Safe: the caller's `count` bytes, valid until this returns, which
-            // it does only after the job.
-            let lent = unsafe Lent(data)
-            // Unsafe (both): the lent pointer in the job's values. Safe: as above.
-            try await unsafe onLane((scratch, descriptor, bytesWritten, lent, count, lanes.slots)) { values, _ throws(DiskError) in
-                let (scratch, descriptor, offset, lent, count, slots) = unsafe values
-                // Unsafe: `data` to `writeMeasured`. Safe: lent above; read during the call.
-                try unsafe FileIO.writeMeasured(descriptor, lent.value, count: count, at: offset, path: scratch.core.pathRef, slots: slots)
-            }
-            return
-        }
+        // Unsafe: `data` to `writePlain`. Safe: the caller's, as here.
+        guard let policy else { return try await unsafe writePlain(data, count: count, at: bytesWritten) }
         let size = expectedSize! // Compressed streams have a size (`openStream`).
         var offset = 0
         while offset < count {

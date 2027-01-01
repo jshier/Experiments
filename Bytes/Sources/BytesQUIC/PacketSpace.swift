@@ -211,7 +211,7 @@ package struct PacketSpace: ~Copyable {
         // (It clears the keys.)
         contents.release()
         (hasSendKeys, hasReceiveKeys) = (false, false)
-        _ = cryptoOut.release()
+        cryptoOut.release()
         packets = Ring(filler: SentPacket.none)
         frames = Ring(filler: SentFrame(.blocked))
         received = NumberRanges()

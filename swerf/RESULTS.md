@@ -2,6 +2,36 @@
 
 `./compare` makes the first table (`mise run compare`), `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2026-12-31: against iperf3 3.22.2 on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3 to 4)
+
+`./compare`, two passes of five rounds of a second each, over loopback, both ends the same program; medians. CPU time is what the system counts for each process, for each GB received, the mean of both passes. iperf3 before the arrow, swerf after it.
+
+| Case | Gbit/s, first pass | second | Client, ms/GB | Server, ms/GB | Both, ms/GB | Lost |
+|---|--:|--:|--:|--:|--:|--:|
+| TCP | 61.23 → 62.64 | 60.49 → 61.18 | 90 → 40 | 50 → 37 | 140 → 77 |  |
+| `-R` | 58.44 → 62.16 | 56.44 → 60.36 | 57 → 37 | 93 → 38 | 150 → 74 |  |
+| `-P 4` | 31.87 → 67.68 | 31.18 → 65.09 | 220 → 120 | 234 → 35 | 454 → 155 |  |
+| `-P 8` | 31.64 → 64.83 | 30.85 → 63.05 | 218 → 124 | 228 → 43 | 446 → 167 |  |
+| `--bidir`, both ways together | 38.53 → 60.03 | 36.54 → 59.43 | 185 → 42 | 180 → 42 | 365 → 84 |  |
+| `-Z` | 53.17 → 66.27 | 53.00 → 63.39 | 149 → 109 | 75 → 37 | 224 → 146 |  |
+| `-l 1K` | 9.75 → 10.35 | 9.50 → 10.26 | 829 → 767 | 582 → 101 | 1,411 → 868 |  |
+| `-b 1G` | 1.00 → 1.00 | 1.00 → 1.00 | 556 → 479 | 358 → 200 | 914 → 679 |  |
+| UDP, `-b 0` | 13.80 → 32.27 | 13.57 → 31.95 | 584 → 248 | 213 → 42 | 796 → 290 | 49% → 0% |
+| UDP, `-l 1400 -b 0` | 2.62 → 3.30 | 2.59 → 3.29 | 3,060 → 2,429 | 1,147 → 170 | 4,207 → 2,599 |  |
+| UDP, `-l 1400 -b 0 -P 4` | 3.45 → 3.23 | 3.28 → 3.25 | 9,344 → 2,464 | 2,262 → 209 | 11,590 → 2,671 | 51% → 0% |
+| UDP, `-l 1400 -b 1G` | 1.00 → 1.00 | 1.00 → 1.00 | 4,907 → 2,798 | 1,716 → 240 | 6,623 → 3,038 |  |
+
+- **swerf is faster or level in every case, for less CPU time in all.** With four streams of small datagrams the rates are a tie (3.45 and 3.28 against 3.23 and 3.25 Gbit/s), but iperf3's server lost half of them, and it used four times the CPU.
+- `-b 1G` moves so little in a second that `time`'s hundredths decide: swerf's two passes gave 559 and 799 ms/GB, iperf3's 1,030 and 797.
+- Against the M1 Max (below): UDP is slower for both (a datagram costs more to send here), and TCP by 5 to 10% for swerf.
+- The mixed pairs say which end a difference comes from; they're in the runs' output. iperf3's client is the slow one with several streams (`-P 8` to swerf's server: 220 ms/GB, swerf's client 122).
+- **`compare` took any port at random, others' too**: with another program at 127.0.0.1 and the same port, a client gets that one, and says "received an unknown control message (ensure other side is iperf3 and not iperf)", whichever server it was meant for. It takes a port that nobody listens on now.
+
+## 2026-12-30: UDP batches on the M3 Ultra (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
+
+A datagram costs more to send here than on the M1 Max (4,553 ns against 3,616; `Tools/probes/results/M3-Ultra-2026-12-30`), so the batch was measured again: 64, 256, and 1,024 KB, and 16, 64, and 128 datagrams, three runs each over loopback. Of 1,400
+bytes all give 3.0 to 3.3 Gbit/s. Of 16,332 bytes the default (256 KB, 64 datagrams) gives 32.5 to 33.0 and is the only one that does every time; the others go from 19.6 to 34.2. It stays.
+
 ## 2026-12-25: after the review
 
 **Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, load 40–110 from other builds: counts, not times. Loopback; "before" is `786f71f`.

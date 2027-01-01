@@ -63,6 +63,12 @@ impl tokio::io::AsyncRead for Memory {
 }
 impl tokio::io::AsyncWrite for Memory {
     fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<std::io::Result<usize>> { black_box(bytes); Poll::Ready(Ok(bytes.len())) }
+    // As a socket: whoever sends a header and a payload in one call needn't copy the payload.
+    fn poll_write_vectored(self: Pin<&mut Self>, _: &mut Context<'_>, slices: &[std::io::IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+        black_box(slices);
+        Poll::Ready(Ok(slices.iter().map(|slice| slice.len()).sum()))
+    }
+    fn is_write_vectored(&self) -> bool { true }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
 }
@@ -128,7 +134,7 @@ pub fn run(runtime: &tokio::runtime::Runtime, only: Option<String>) {
                         assert_eq!(total, expected);
                     });
                     let mut ws = WebSocket::after_handshake(Memory::empty(), role());
-                    ws.set_writev(false);
+                    ws.set_writev(true);
                     measure(&name("fastwebsockets", "send"), messages, || (), |_| runtime.block_on(async {
                         for _ in 0..messages { ws.write_frame(Frame::new(true, if kind == "binary" { OpCode::Binary } else { OpCode::Text }, None, Payload::Borrowed(&p))).await.unwrap() }
                     }));

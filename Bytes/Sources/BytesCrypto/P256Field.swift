@@ -3,7 +3,7 @@ internal import Bytes
 // P-256's field in its own type: four limbs as stored properties, and the Montgomery product written for the prime's
 // shape, p = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 1 (limbs FFFFFFFFFFFFFFFF, 00000000FFFFFFFF, 0, FFFFFFFF00000001; −p⁻¹ mod 2⁶⁴
 // = 1). The generic `Residue<4, …>` spent about 200 instructions on a product (RESULTS-ecc.md's attempts at P-256's
-// special reduction inside it were slower); this one about 120 (a square, `square`'s ten products, 102 in the
+// special reduction inside it were slower); this one a little over half of that (a square, `square`'s ten products, 96 in the
 // inversion's loop): the 512-bit product first, its rows' carries in `adcs` chains, then four reduction rounds each
 // adding m·2³² (two shifts: m ≪ 32 and m ≫ 32 into the next two limbs) and m·p₃ (one full-width multiplication by p's
 // top limb) in one carry chain (CryptoComparison/RESULTS.md, phase 3).
@@ -129,36 +129,25 @@ package struct P256Field: ModularArithmetic {
     static func reduce(
         _ z0: UInt64, _ z1: UInt64, _ z2: UInt64, _ z3: UInt64, _ z4: UInt64, _ z5: UInt64, _ z6: UInt64, _ z7: UInt64
     ) -> Self {
-        var z1 = z1, z2 = z2, z3 = z3, z4 = z4, z5 = z5, z6 = z6, z7 = z7, z8: UInt64 = 0
-        var c: UInt64
-        // Reduction: each round's carry runs on through the words above it, to z₈, in the round's own chain. (Folding
-        // it into the next round's chain saved 10% of the instructions, the flags' saves and restores between the
-        // interleaved chains, but cost 3.5% of ECDH's cycles: the rounds then wait on each other. Deferring all four
-        // carries to one chain at the end was slower in both. BoringSSL's shape, m·p₃ by a borrow chain and the low half
-        // reduced in a rolling four-word window with the upper half added once, had 16 `umulh` against 20 and was 3%
-        // faster a square in a probe, but here took 1.0% more instructions an ECDH for the same cycles: 2026-12-21.)
-        c = reductionRound(z0, &z1, &z2, &z3, &z4)
-        z5 = adc(z5, 0, &c)
-        z6 = adc(z6, 0, &c)
-        z7 = adc(z7, 0, &c)
-        z8 = adc(z8, 0, &c)
-        c = reductionRound(z1, &z2, &z3, &z4, &z5)
-        z6 = adc(z6, 0, &c)
-        z7 = adc(z7, 0, &c)
-        z8 = adc(z8, 0, &c)
-        c = reductionRound(z2, &z3, &z4, &z5, &z6)
-        z7 = adc(z7, 0, &c)
-        z8 = adc(z8, 0, &c)
-        c = reductionRound(z3, &z4, &z5, &z6, &z7)
-        z8 = adc(z8, 0, &c)
-        // z₄…z₇ with z₈ is below 2p.
-        return reduceOnce(z4, z5, z6, z7, top: z8)
+        // Each round clears the lowest of four words and gives the next one above them; the upper half of z is added once, at the end. (Until 2026-12-31
+        // each round's carry ran on through the words above it, to z₈: 7 instructions a product more, and 6% more cycles in a doubling and in an addition.
+        // Folding a round's carry into the next one's chain there made the rounds wait on each other: 3.5% more cycles an ECDH. m·p₃ by a borrow chain
+        // in place of `umulh`, BoringSSL's, breaks up the carry chains: 5% more cycles in these rounds, and no gain in the old ones, 2026-12-21.)
+        var w1 = z1, w2 = z2, w3 = z3
+        var w4 = reductionRound(z0, &w1, &w2, &w3)
+        var w5 = reductionRound(w1, &w2, &w3, &w4)
+        var w6 = reductionRound(w2, &w3, &w4, &w5)
+        let w7 = reductionRound(w3, &w4, &w5, &w6)
+        var carry: UInt64 = 0
+        let r0 = adc(z4, w4, &carry), r1 = adc(z5, w5, &carry), r2 = adc(z6, w6, &carry), r3 = adc(z7, w7, &carry)
+        // With the carry, below 2p.
+        return reduceOnce(r0, r1, r2, r3, top: carry)
     }
 
-    /// One reduction round for the limb m (cleared): s₁ += m·2³² (two words, into s₁ and s₂), s₃…s₄ += m·p₃; the
-    /// carry out of s₄.
+    /// One reduction round for the limb m (cleared): s₁ += m·2³² (two words, into s₁ and s₂), s₃ += the low half of m·p₃; the word above s₃, m·p₃'s high half
+    /// with the carry (at most 2⁶⁴ − 2³² + 1: it fits).
     @inline(__always)
-    static func reductionRound(_ m: UInt64, _ s1: inout UInt64, _ s2: inout UInt64, _ s3: inout UInt64, _ s4: inout UInt64) -> UInt64 {
+    static func reductionRound(_ m: UInt64, _ s1: inout UInt64, _ s2: inout UInt64, _ s3: inout UInt64) -> UInt64 {
         // (m·p₃ by shifts, m·2⁶⁴ − m·2³² + m, was slower: 203 K cycles an ECDH against 186 K. Its borrow chain
         // interleaved with the round's and brought back the flags' saves.)
         let (high, low) = m.multipliedFullWidth(by: p3)
@@ -166,8 +155,7 @@ package struct P256Field: ModularArithmetic {
         s1 = adc(s1, m &<< 32, &c)
         s2 = adc(s2, m &>> 32, &c)
         s3 = adc(s3, low, &c)
-        s4 = adc(s4, high, &c)
-        return c
+        return high &+ c
     }
 
     /// self·self, by the dedicated square: 2026-12-21, against `self * self`, ECDH −3.8% instructions and −2.0% cycles,

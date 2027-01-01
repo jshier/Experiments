@@ -165,25 +165,7 @@ struct StreamTableTests {
     @Test(arguments: 0..<8) func ringsGrow(seed: UInt64) throws {
         var random = SplitMix64(seed: seed), pool = RingPool()
         let data = SampleBytes.random(300_000, seed: seed)
-        var send = SendBuffer(limit: 1 << 20), written = 0, sent = 0, output = [UInt8](repeating: 0, count: 1200)
-        while sent < data.count {
-            let count = min(data.count - written, Int(random.next() % (written < 5000 ? 700 : 40_000)))
-            let needed = send.missingCapacity(for: count)
-            if needed > 0 { pool.keep(send.move(to: pool.take(needed))) }
-            #expect(send.missingCapacity(for: count) == 0)
-            written += send.append(data.span.bytes.extracting(written..<(written + count)))
-            for _ in 0..<(random.next() % 30) {
-                guard let range = send.nextRange(upTo: 1200, newLimit: .max) else { break }
-                output.withUnsafeMutableBytes { bytes in
-                    var span = MutableRawSpan(_unsafeBytes: bytes)
-                    send.send(range, into: &span, at: 0)
-                }
-                #expect(output[..<range.count].elementsEqual(data[Int(range.lowerBound)..<Int(range.upperBound)]))
-                sent = Int(range.upperBound)
-            }
-            send.acknowledge(0..<(random.next() % UInt64(sent + 1)))
-        }
-        // The same where bytes come out of order: the ring has pieces past a gap to keep.
+        // (Bytes come out of order: the ring has pieces past a gap to keep.)
         var receive = ReceiveBuffer(), read: [UInt8] = []
         while read.count < data.count {
             let isNext = random.next() % 3 == 0

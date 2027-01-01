@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesCrypto
+internal import CAWSLC
 internal import CCryptoBoringSSL
 internal import Crypto
 internal import CryptoExtras
@@ -14,7 +15,7 @@ public enum RSASignOperation: String, CaseIterable, Sendable {
     case pss = "sign PSS SHA-256"
 }
 
-/// RSA signing rows: one key (Security makes it), its PKCS #1 DER handed to each library.
+/// RSA signing rows: one key (`RSAKeys`), its PKCS #1 DER handed to each library.
 public final class RSASignContest: @unchecked Sendable {
     public let bits: Int
     let digest: Buffer
@@ -23,6 +24,7 @@ public final class RSASignContest: @unchecked Sendable {
     let ours: BytesCrypto.RSA.PrivateKey
     let security: SecKey
     let boring: OpaquePointer
+    let aws: UnsafeMutableRawPointer
     let swift: _RSA.Signing.PrivateKey
     let swiftDigest: Crypto.SHA256Digest
 
@@ -34,15 +36,20 @@ public final class RSASignContest: @unchecked Sendable {
         digest = Buffer(bytes)
         digestData = Data(bytes)
         output = Buffer(count: bits / 8)
-        let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: bits] as CFDictionary
-        security = SecKeyCreateRandomKey(attributes, nil)!
-        let der = [UInt8](SecKeyCopyExternalRepresentation(security, nil)! as Data)
+        security = RSAKeys.security(bits: bits)
+        let der = RSAKeys.der(bits: bits)
         ours = try! BytesCrypto.RSA.PrivateKey(derRepresentation: der.span.bytes)
         boring = der.withUnsafeBufferPointer { RSA_private_key_from_bytes($0.baseAddress, $0.count)! }
+        aws = awslc_rsa_private_new(der, der.count)!
         swift = try! _RSA.Signing.PrivateKey(derRepresentation: Data(der))
     }
 
-    deinit { RSA_free(boring) }
+    deinit {
+        RSA_free(boring)
+        awslc_rsa_free(aws)
+    }
+
+    public static let implementations: [Implementation] = [.bytes, .security, .boringSSL, .awsLC, .swiftCrypto]
 
     /// Whether `signature` verifies with our public key over the digest (the tests' check of each library's row).
     public func ourVerification(of signature: [UInt8], _ operation: RSASignOperation) -> Bool {
@@ -72,6 +79,7 @@ public final class RSASignContest: @unchecked Sendable {
         case (.boringSSL, .pss):
             var length = 0
             precondition(RSA_sign_pss_mgf1(boring, &length, output.typed, n, digest.typed, 32, EVP_sha256(), nil, 32) == 1)
+        case (.awsLC, _): precondition(awslc_rsa_sign(aws, operation == .pss ? 1 : 0, digest.typed, output.typed, n) == 1)
         case (.swiftCrypto, .pkcs1):
             store(try! swift.signature(for: swiftDigest, padding: .insecurePKCS1v1_5).rawRepresentation)
         case (.swiftCrypto, .pss): store(try! swift.signature(for: swiftDigest, padding: .PSS).rawRepresentation)

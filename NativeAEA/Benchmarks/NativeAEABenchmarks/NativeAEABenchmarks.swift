@@ -484,7 +484,7 @@ let benchmarks: @Sendable () -> Void = {
                     maxIterations: cores.iterations(10),
                     // Counts vary by one or two between processes (the cooperative pool's threads): a growth per
                     // piece (8 or 32 of them) is past this. (bzip2 has a task for each core, the others as many as the stream has work for.)
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(4, perCore: format == .bz2 ? 5 : 1)])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(4, perCore: format == .bz2 ? 4 : 0)])],
                     setup: {
                         _ = try CompressedFixtures.file(format, mebibytes: mebibytes)
                         Fixtures.removeOutput()
@@ -519,7 +519,7 @@ let benchmarks: @Sendable () -> Void = {
                     maxDuration: .seconds(3),
                     maxIterations: cores.iterations(10),
                     // A malloc per entry (1,000 or 4,000 of them) is far past this; the counts vary by a few.
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(6, perCore: 11)])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(6, perCore: 6)])],
                     setup: {
                         _ = try StreamFixtures.file(format, files: files)
                         Fixtures.removeOutput()
@@ -619,7 +619,7 @@ let benchmarks: @Sendable () -> Void = {
                     maxDuration: .seconds(3),
                     maxIterations: cores.iterations(10),
                     // A malloc per entry (1,000 or 4,000 of them) is far past this; the counts vary by a few.
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(6, perCore: 17)])],
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(6, perCore: 9)])],
                     setup: {
                         _ = try StreamFixtures.file(.xar, files: files)
                         Fixtures.removeOutput()
@@ -722,7 +722,7 @@ let benchmarks: @Sendable () -> Void = {
                 maxDuration: .seconds(cores == .one ? 1 : 3),
                 maxIterations: 3,
                 // One more per entry (6,649) is far past this.
-                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: 13)])],
+                thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: cores.tolerance(8, perCore: row == "cpgz" ? 8 : 5)])],
                 setup: {
                     _ = try TestData.file(set: SDKFixtures.set, name: name) // Says which fetch to run.
                     Fixtures.removeOutput()

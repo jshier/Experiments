@@ -7,6 +7,9 @@ before working in it.
 
 Where to look:
 
+- SwiftUI's customizable toolbar in an AppKit window, settings that a launch argument writes: "A toolbar the person can change (2026-12-31)".
+- Settings that follow the machine, what holds from 10 cores to 32 and what doesn't, efficiency cores: "Sizes chosen on 10 cores, measured on 32 (2026-12-30)".
+- Inlining lost to one more field, shuffles that LLVM takes apart, chains of dependent scans, comparing builds by their symbols, optimizing for one kind of data, choosing by a count, output handed over in order, fragmentation, ports that are taken: "Where ours lost on the M3 Ultra, and why (2026-12-31)".
 - What libzstd, unrar, and Apple's decoders let pass that ours don't, planted bugs that the compiler removes, sandboxes and `/var`, telling findings apart: "Fuzzing our own decoders (2026-12-30)".
 - Compression that never happened, constants hidden from LLVM, a chain through a comparison, floats without conversions: "A PNG encoder (2026-12-30)".
 - ACLs that deny a rename, names that differ in case, moves that never replace: "Handing extracted items to another program (2026-12-30)"; references that are wrong, scales that round trips can't show: "Colors in images (2026-12-30)".
@@ -5402,5 +5405,64 @@ Numbers: `Unwrap/RESULTS.md`; how it's kept so: `NativeArchives/ARCHITECTURE.md`
 - **Two versions of one thing: keep one whole, and run the other's tests on it.** They found what its own had missed: a command without the macro refused a group with it that has a plain `var`.
 - **A copy of a program under another name is another program to a firewall** (Little Snitch), and so is each new build: its connections hang until somebody allows them. Compare builds in folders of their own under the tool's own name, with commands that need no network. `swing`'s
   tests of `fe80::1%lo0` failed that way while `ping6` answered: link-local isn't loopback to it.
-- **Open: `sevenZipCollisions` (d) fails here** (`docs/` where the test's model has `Docs/`), with and without this day's changes. `7zz` makes its archives, and brew's is 26.07, of the day before: probably
-  another order or another case of its folders, which wasn't looked into.
+- **`sevenZipCollisions` (d) failed since brew's 7-Zip became 26.07**: its `rn` puts renamed folders in another order, and the test's model had the old one. A model of an archive that another program makes reads from it what that program chooses.
+
+## Sizes chosen on 10 cores, measured on 32 (2026-12-30; Apple M3 Ultra)
+
+- **Most rules that name the machine's parts held** (32 MiB of decoded chunks a performance core, 5 file system lanes, 5 tasks for a DEFLATE stream): what follows a cause carries over. What didn't was chosen as a number on one Mac: 2 waiting segments
+  a decoder (an `.aea` wants 3 past 16 decoders), 8 lanes for a PNG (12), and all cores for JSON (its 8 efficiency cores made it 30% slower for 1.7 times the CPU time).
+- **A simulated wide machine doesn't show it**: describing 32 cores to 10 gives the tasks, not what they wait for.
+- **Sweep with one build whose settings come from the environment**, in a copy of the packages: 30 settings took the time of one build.
+- **Efficiency cores help where work is arithmetic and hurt where it makes memory**: check both ends (`cores`, `performanceCores`) before taking either.
+
+## Where ours lost on the M3 Ultra, and why (2026-12-31; Apple M3 Ultra)
+
+The plan and every loss: `Writeups/Comparisons-Plan-2026-12-30.md`. Fast paths first, numbers in the projects' `RESULTS.md`.
+
+- **A field kept up to date can cost far more than its instructions.** Four instructions in `ByteBuffer.compact()` (the highest place ever filled) cost an HTTP/2 frame 100: `compact()` is inlined into `fill(_:)`, which grew past
+  what the inliner takes, so every small write became two calls. Making the bookkeeping cheaper changed nothing; putting the rare part out of line and the wrapper `@inline(__always)` did, and made HTTP/3 13% faster than it had
+  ever been. Compare the symbols of the two builds (`nm`, sizes by name): a function that's there in only one of them is the answer.
+- **LLVM takes a shuffle apart when it's XORed with something**: `ext` by 12 with zeros and `eor` became 40 moves and XORs of single bytes through general registers. Hiding the zeros made it worse; hiding the shuffle's *result*
+  (an empty `asm`, `bytes_in_register`) leaves it whole. An AES-256 key schedule: 930 cycles a word at a time, 366 taken apart, 98 whole.
+- **Many cycles for few instructions is a chain, not work.** Looking for the next line break from where the last one was found is 25 cycles that nothing can overlap. Taking the next line to be as long as the last, and letting the
+  decoder's own check catch it when it isn't, turns the chain into a branch that's predicted (Base64 in lines, 2.4 times as fast). What the guess can't answer right, errors above all, is done again without it.
+- **A script that fails half way leaves the last build in place, and it measures well**: three variants gave exactly the numbers of a fourth. `set -e`, and equal sizes and counts of different code are a sign.
+- **An occasional slow run isn't a stall of ours until the other version has had as many runs**: one of 0.4 s in 28 runs of 1.6.0 and none in 1.5.0 looked like a lost wakeup; in 60 pairs both had them, up to 8 s, waiting for the disk.
+- **`bsdtar` compresses files again that a tar says were compressed** (their file flag; macOS' own and Homebrew's): 33 MiB on the disk for everybody else's 99. `--nopreserveHFSCompression` turns it off, for a comparison of the same work.
+- **When a row that was level falls behind, look at the rival's release notes first**: libdeflate 1.27 had changed its hash chains, ours hadn't changed. The profile said the same (our chain loads were 2 bytes, theirs 8), three experiments later.
+- **A chain of loads is broken by carrying the next steps along**: four 16-bit positions in one link, copied from the next link when it's made, and one load in four waits. Works where nodes are only ever put at the front.
+- **One compare of two conditions waits for the slower one**: `next > cutoff && left > 0` became a `ccmp`, and the end that the counter knew at once waited for the load. Two branches, the cheap one first.
+- **More in registers isn't always faster**: the same change (state out of an `inout` struct into locals) took 3 to 7% off one parser and added 1 to 3% to a larger one, which spilled.
+- **An optimization measured on text is an optimization of text.** Four hops a link made every text file faster and flat images up to 53% slower; only the PNG encoder's instruction limits, in another package, said so. Before a codec's change is done: text, records, photos, screenshots with flat areas, and noise, and the thresholds of every client.
+- **Where neither way is best, count and choose**: the exact count of what the choice depends on, kept by the loop itself, was cheaper and right where a sample wasn't. When the output is the same either way, the choice can't be wrong, only slow.
+- **A generic parameter can cost the inlining**: a hot loop over `Walk: ChainWalk` lost its `@inline(__always)` callee and began to copy an `InlineArray` argument at every use. `Tools/calls --sum` on the parser before believing any variant's numbers.
+- **A test waiting for a connection that a firewall holds back waits for ever**: a check stood still for six hours. What a script starts gets a time limit (`Tools/check`: ten minutes for a package's own tests), and a long run is looked at when it should be over.
+- **A comparison that has every coder can still lack the ordinary case.** One large file at a tool's default settings was in none of 62 archives, and there `unwrap` took six times as long as 7-Zip, in released versions too. Vary the *shape* (one file larger than several blocks, many small ones, both) before the options,
+  and run every mode the script has: `Native7z/compare --mode extract` existed and wasn't in the driver.
+- **Decoders that hand their output over in order need room for a whole unit, or they run one after another.** Bounded per decoder, a unit that doesn't fit stands still until the consumer reaches it: time over memory is then a cliff, not a slope, and a cliff in a sweep is a bug to look for. Let the consumer take what's there
+  (write at offsets, join the checksums): then two buffers a decoder do.
+- **Reordering the steps of replacing a file is a change to what a failure costs.** Asking "may I write in any order?" made the file, and so deleted the old one before the first byte was decoded. No test had a failure over a file that was there; a reviewer who was asked for "partial files, changed errors" did. A question must not act.
+- **What's kept for later out of a bounded pool can be what the next one waits for.** Two chunks at a file's edges, left for the end because it was simpler, stopped a pool of two. The smallest pool belongs in the tests: large ones never showed it.
+- **A condition that's asked twice mustn't take what it finds** (`wait(in:until:park:)`'s recheck): one lost item in some ten runs, none in the eight right after. Tests of a wait need thousands of them in a run.
+- **Footprint far above what's allocated is fragmentation**: `vmmap -summary PID` in the middle of a run says so (68% here), `heap` what's live. Buffers that double, freed and made again by a hundred streams, cost 23 to 45 MB where 7 were in use. Blocks of one size from one pool, without a header that pushes them into malloc's
+  next size, brought it to 8 to 12 at the same instructions. Smaller limits would have hidden it, and slowed fast paths.
+- **A new way for the case that stood still is a cost for the cases that didn't.** Writing chunks in any order made a file in long runs six times as fast, and one in short runs 20% slower with single runs of 5 s, which a median of
+  five hadn't shown. Take the new way where the old one's trouble can happen (a run that doesn't fit), not wherever it's possible. A row's spread growing is a finding too: 0.74 to 1.21 s where the last version had 0.74 to 0.81.
+- **Three rounds don't tell a loss of 5% from a tie.** Of eleven rows that two passes of three rounds each called lost, nine to twenty rounds in turn left four. Whatever is about to be worked on is measured again first, alone.
+- **A random port may be somebody's.** A server that listens at all addresses starts beside another program's listener at 127.0.0.1, and clients then reach that one: "received an unknown control message". Ask `netstat` first, and stay below 49152.
+
+## A toolbar the person can change (2026-12-31; macOS 27.3.1)
+
+Unwrap's inspector window is an `NSWindow` with an `NSHostingView` (`Unwrap/DESIGN.md`, "The toolbar").
+
+- **SwiftUI's `toolbar(id:)` forgets the arrangement beside a `NavigationSplitView`, or with `searchable(placement: .toolbar)`.**
+  Either alone does it, in an `NSHostingView` (a scene's window wasn't measured). The customization sheet works, the change is
+  saved, and the next launch shows every item again and overwrites what was saved; only the display mode stays. Without both it's
+  kept. Seven variants of one small program, each with its own defaults, run twice, showed it in 20 seconds. AppKit's `NSToolbar` with
+  `hosting.sceneBridgingOptions = []` keeps it.
+- **Customize, quit, and launch again before believing a toolbar is customizable**: `allowsUserCustomization` and
+  `autosavesConfiguration` were true all along.
+- **A toolbar button's keyboard shortcut goes with the button.** The shortcuts belong to the menu bar's commands.
+- **AppKit saves a toolbar arrangement that came from the launch arguments** (`-NSToolbar Configuration NAME`) with the app's settings. Tests that
+  need one give the toolbar another identifier.
+- A scene's commands don't see AppKit's windows as focused values: the window's delegate says which is the main one.

@@ -161,3 +161,30 @@ What the fast coder's steps came to, over 26 images of ImageComparison's suite, 
 - Interlaced files, animations, gamma without a profile, density, orientation, and other metadata aren't written; palettes come from reductions, not from the caller.
 - A premultiplied image of 16 bits, or of gray and alpha, is divided a sample at a time: about 120 instructions a pixel of 16-bit RGBA.
 - Looking for palettes looks at one pixel after another until there are more than 256 colors.
+
+## Threads on 32 cores (2026-12-30; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
+
+Decoding, medians of files of each kind added up, in ms by `lanes`:
+
+| QOI's suite | 1 | 4 | 8 | 10 | **12** | 16 |
+|---|---:|---:|---:|---:|---:|---:|
+| `photo_tecnick`, 10 files | 50.6 | 18.9 | 12.5 | 11.7 | **11.1** | 10.7 |
+| `photo_wikipedia`, 10 | 41.4 | 18.1 | 14.0 | 13.8 | **13.7** | 13.7 |
+| `textures_photo`, 7 | 26.4 | 10.9 | 8.3 | 8.2 | **8.2** | 8.2 |
+| `screenshot_web`, 6 | 57.4 | 25.7 | 21.8 | 21.7 | **22.1** | 22.3 |
+| `pngimg`, 10 | 51.2 | 24.2 | 22.5 | 22.3 | **22.5** | 22.7 |
+| `screenshot_game`, 10 | 20.6 | 10.3 | 9.2 | 9.3 | **9.2** | 9.1 |
+
+`PNGDecoder(resources:)` takes up to 12 lanes now, 8 before: 11% less time for one kind of photo, within 3% for the rest, for 2 to 12% more CPU time.
+
+Encoding goes on getting faster to 24 lanes, every performance core, in ms:
+
+| Lanes | 1200×1200, level 1 | level 6 | 1313×6097, level 1 | level 6 |
+|---:|---:|---:|---:|---:|
+| 8 | 2.98 | 10.63 | 8.28 | 21.32 |
+| 12 | 2.18 | 7.55 | 5.77 | 14.73 |
+| 16 | 1.87 | 6.74 | 4.57 | 11.79 |
+| 24 | **1.44** | **4.08** | **3.33** | **8.59** |
+| 24, bands of 128 KB | 1.20 | 3.90 | 3.33 | 8.04 |
+
+The bands stay at 256 KB: a file differs by them, so they can't follow the machine, and smaller ones cost up to 20% more CPU time at the fastest setting.

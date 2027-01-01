@@ -114,6 +114,10 @@ public struct SevenZipExtractionOptions: Sendable {
         minimumSegment ?? min(16 << 20, max(1 << 20, resources.decodingUnit(of: size, decoders: maxDecoders ?? resources.archiveDecoders(into: output))))
     }
 
+    /// The least file whose decoded chunks are written in the order they come, not the file's, if its runs of blocks are long (``FolderTable/hasLongRun(file:)``).
+    /// (For tests: small ones.)
+    package var leastUnorderedFile = 32 << 20
+
     /// The largest model (``FolderDecoder/Memory/model``) a decoder keeps across folders; the writers and verification
     /// budget only models larger than this. (For tests: 0 budgets every folder.)
     package var keptMemory = FolderDecoder.keptMemory

@@ -7,6 +7,21 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-30, evening: segments waiting, by the width (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
+
+`unwrap test` of Xcode 27.3 RC, best of the rounds, by the buffers beside the decoders' own (32 decoders):
+
+| Extra buffers | `.aea` | `.xip` |
+|---:|---:|---:|
+| 32 | 1.876 s | 1.636 s |
+| 64 (2 a decoder) | 1.90–1.93 | 1.546 |
+| 96 (3) | **1.76–1.79** | 1.535 |
+| 128 (4) | 1.85 | 1.547 |
+| Unwrap 1.5.0 | 1.89 | 1.603 |
+
+The second `.aea` (beta 2) agrees: 1.96 s with 64, 1.87 with 96. So 2 a decoder, which this morning's section chose with 10 cores, costs an `.aea` 7% on 32, and an `.xip` nothing. **Segments of an `.aea` get 3 a decoder
+where there are more than 16; everything else keeps 2** (`resolvedExtraBuffers(held:decoders:ofSegments:)`). Now: `.aea` 1.760 s with a peak of 2,075 MiB (1.5.0: 1.892 s), `.xip` 1.533 s with 1,567 MiB (1.5.0: 2,234 MiB).
+
 ## 2026-12-30: fewer segments waiting (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, quiet)
 
 `unwrap test` of Xcode 27.3 beta 2, medians of two series of 5 or 7 runs in turn (both where there are two numbers), by the segments that may be decoded ahead of the one the reader waits for. The largest of the next ones are claimed first since 2026-12-29. Memory is the footprint: the mapped archive doesn't count.

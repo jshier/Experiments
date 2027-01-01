@@ -76,9 +76,21 @@ struct LZ4FrameDecoder: ~Copyable {
     private var historyFull = false
     /// The last call left its next block for an emptier buffer (``BlockPlacement/later``): this one places it.
     private var deferred = false
+    /// Contents are hashed by the caller (``LZ4FrameStream``): their checksums are read, not compared, and a call returns at
+    /// every frame's end.
+    private let leavesContentChecksums: Bool
 
     /// Creates a decoder. Its memory is made as streams need it, and kept.
-    init() {}
+    init(leavingContentChecksums: Bool = false) {
+        leavesContentChecksums = leavingContentChecksums
+    }
+
+    /// Leaving content checksums: whether the frame that the last call decoded in has one, so its bytes are to be hashed.
+    var hashesContent: Bool { contentChecksums }
+    /// Leaving content checksums: whether the last call returned at a frame's end, and the checksum read there, if the frame
+    /// has one.
+    private(set) var endedFrame = false
+    private(set) var contentChecksum: UInt32?
 
     /// Starts a new stream, keeping the memory.
     mutating func reset() {
@@ -193,6 +205,8 @@ struct LZ4FrameDecoder: ~Copyable {
         // within the room given to them (the buffer's, or a window made for the block's largest size).
         var position = 0
         var end = start
+        endedFrame = false
+        contentChecksum = nil
         while true {
             if window.pending > 0 {
                 // Hashed as it's copied out (once through the block, not twice), before anything after it.
@@ -218,6 +232,10 @@ struct LZ4FrameDecoder: ~Copyable {
                     stage = .blockHeader
                 } else if magic == Self.legacyMagic {
                     carry.consume(position: &position)
+                    // A legacy frame states no size and has no checksum, whatever the frame before it had.
+                    contentSize = nil
+                    contentChecksums = false
+                    decodedInFrame = 0
                     frames &+= 1
                     stage = .legacyBlock
                 } else if magic & 0xFFFF_FFF0 == Self.skippableMagic {
@@ -250,6 +268,7 @@ struct LZ4FrameDecoder: ~Copyable {
                         stage = .contentChecksum
                     } else {
                         try endFrame()
+                        if endedFrame { return TransformProgress(consumed: position, produced: end &- start, status: .finished) }
                     }
                     continue
                 }
@@ -282,7 +301,7 @@ struct LZ4FrameDecoder: ~Copyable {
             case let .stored(remaining):
                 let copied = min(remaining, min(capacity &- end, count &- position))
                 unsafe LZCopy.exact(buffer + end, input + position, copied)
-                if contentChecksums { unsafe contentHash.update(input + position, count: copied) }
+                if contentChecksums, !leavesContentChecksums { unsafe contentHash.update(input + position, count: copied) }
                 if blockChecksums { unsafe blockHash.update(input + position, count: copied) }
                 position &+= copied
                 end &+= copied
@@ -304,9 +323,17 @@ struct LZ4FrameDecoder: ~Copyable {
                 guard let (unit, _) = unsafe carry.unit(4, input: input, count: count, position: &position) else {
                     return TransformProgress(consumed: position, produced: end &- start, status: .needsInput)
                 }
-                guard UInt32(littleEndian: unsafe unit.loadUnaligned(as: UInt32.self)) == contentHash.digest else { throw .checksumMismatch }
+                // The size first, as lz4 has it, and as a caller that compares the checksum itself needs it: then both name the same error.
+                try checkWholeContentSize()
+                let stored = UInt32(littleEndian: unsafe unit.loadUnaligned(as: UInt32.self))
+                if leavesContentChecksums {
+                    contentChecksum = stored
+                } else {
+                    guard stored == contentHash.digest else { throw .checksumMismatch }
+                }
                 carry.consume(position: &position)
                 try endFrame()
+                if endedFrame { return TransformProgress(consumed: position, produced: end &- start, status: .finished) }
             case .legacyBlock:
                 if position == count, carry.isEmpty {
                     // Any block's end may be the frame's.
@@ -319,6 +346,10 @@ struct LZ4FrameDecoder: ~Copyable {
                 if size > Self.legacyBlockBound {
                     // Too large for a block: the next frame's magic, read again there (from the input or the carry).
                     stage = .frameStart
+                    if leavesContentChecksums {
+                        endedFrame = true
+                        return TransformProgress(consumed: position, produced: end &- start, status: .finished)
+                    }
                     continue
                 }
                 guard size > 0 else { throw .invalidValue }
@@ -415,11 +446,11 @@ struct LZ4FrameDecoder: ~Copyable {
         decodedInFrame &+= produced
         try checkContentSize()
         if case .direct = placement {
-            if contentChecksums { unsafe contentHash.update(target, count: produced) }
+            if contentChecksums, !leavesContentChecksums { unsafe contentHash.update(target, count: produced) }
             end &+= produced
         } else {
             window.decoded(produced)
-            windowHashed = contentChecksums
+            windowHashed = contentChecksums && !leavesContentChecksums
         }
         return true
     }
@@ -430,10 +461,15 @@ struct LZ4FrameDecoder: ~Copyable {
     }
 
     /// A frame's end: its content is its stated size.
-    private mutating func endFrame() throws(BytesError) {
+    private func checkWholeContentSize() throws(BytesError) {
         if let contentSize, decodedInFrame != contentSize { throw .mismatch }
+    }
+
+    private mutating func endFrame() throws(BytesError) {
+        try checkWholeContentSize()
         frames &+= 1
         stage = .frameStart
+        endedFrame = leavesContentChecksums
     }
 }
 

@@ -1,18 +1,19 @@
 #!/bin/bash
 # Usage: WebSocketComparison/compare [--rounds N] [--milliseconds N] [--no-build] [memory|servers|clients|tls|idle]…
 #
-# Builds everybody in release and runs the jobs named (all, if none is), everyone in turn, N rounds: the best of each is told, as tables. README.md says what's measured.
+# Builds everybody in release and runs the jobs named (all, if none is), everyone in turn, N rounds, each starting with another program: of each program the round with
+# the most messages a second is told, its other columns with it, as tables. README.md says what's measured.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-rounds=2 milliseconds=300 builds=1 jobs=()
+rounds=2 milliseconds=300 builds=1 jobs=() failed=''
 while [[ $# -gt 0 ]]; do
     case $1 in
         --rounds) rounds=$2; shift 2 ;;
         --milliseconds) milliseconds=$2; shift 2 ;;
         --no-build) builds=0; shift ;;
         memory | servers | clients | tls | idle) jobs+=("$1"); shift ;;
-        --help | -h) sed -n '2,4s/^# //p' "$0"; exit 0 ;;
+        --help | -h) sed -n '2,5s/^# //p' "$0"; exit 0 ;;
         *) echo "unknown: $1 (--help)" >&2; exit 2 ;;
     esac
 done
@@ -90,6 +91,16 @@ start() {
 }
 stop() { { kill "$1" && wait "$1"; } 2> /dev/null || true; }
 
+# Whether any messages came: a rate of 0 is a failure, not a result.
+came() { awk -F'\t' '$1 + 0 <= 0 { print "no messages came" > "/dev/stderr"; exit 1 }' <<< "$1" 2> "$work/none" || { cat "$work/none" >> "$work/errors"; cat "$work/none" >> "$work/sampled"; return 1; }; }
+
+# `turned ROUND ENTRIES…`: them in the order of that round, by line.
+turned() {
+    local round=$1 i
+    shift
+    for ((i = 0; i < $#; i++)); do local at=$(((i + round) % $# + 1)); echo "${!at}"; done
+}
+
 # `results NAME`: the best of each program's lines, `job, program, messages/s, CPU ns, instructions, calls, peak KB`, as a table for each job.
 results() {
     awk -F'\t' '
@@ -99,15 +110,15 @@ results() {
             if (!($1 in jobs)) { jobs[$1] = 1; job[++jobCount] = $1 }
             if (!(($1, $2) in seen)) { seen[$1, $2] = 1; count[$1]++; name[$1, count[$1]] = $2 }
             k = $1 SUBSEP $2
-            if ($3 > rate[k]) rate[k] = $3
-            for (i = 4; i <= 7; i++) if (!((k, i) in least) || $i < least[k, i]) least[k, i] = $i
+            # (The least of each column would be of several rounds: nobody had it.)
+            if ($3 + 0 > rate[k] + 0) { rate[k] = $3; for (i = 4; i <= 7; i++) best[k, i] = $i }
         }
         END {
             for (j = 1; j <= jobCount; j++) {
                 printf "\n| %s | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |\n|---|--:|--:|--:|--:|--:|\n", job[j]
                 for (n = 1; n <= count[job[j]]; n++) {
                     k = job[j] SUBSEP name[job[j], n]
-                    printf "| %s | %s | %s | %s | %s | %.1f |\n", name[job[j], n], grouped(rate[k]), grouped(least[k, 4]), grouped(least[k, 5]), shown(least[k, 6]), least[k, 7] / 1024
+                    printf "| %s | %s | %s | %s | %s | %.1f |\n", name[job[j], n], grouped(rate[k]), grouped(best[k, 4]), grouped(best[k, 5]), shown(best[k, 6]), best[k, 7] / 1024
                 }
             }
         }' "$work/$1.tsv"
@@ -116,13 +127,13 @@ results() {
 memory() {
     : > "$work/memory.tsv"
     for ((round = 0; round < rounds + 1; round++)); do
-        for program in ".build/release/ws-ours" "$bin/ws-uws" "$rust" "node Node/rivals.js"; do $program memory >> "$work/memory.tsv"; done
+        while IFS= read -r program; do $program memory >> "$work/memory.tsv" < /dev/null; done < <(turned "$round" ".build/release/ws-ours" "$bin/ws-uws" "$rust" "node Node/rivals.js")
     done
     echo
-    echo "In memory: ns and (instructions) a message."
+    echo "In memory: ns and (instructions) a message. Of a server's sends, HTTPBytes in place, fastwebsockets, and tokio-websockets leave the payload where it is (a header and a reference); the others copy it."
     awk -F'\t' '
         function shown(x) { return x >= 10000 ? sprintf("%.1f K", x / 1000) : x >= 100 ? sprintf("%.0f", x) : sprintf("%.1f", x) }
-        BEGIN { count = split("HTTPBytes,uWebSockets,sockudo-ws,fastwebsockets,tungstenite,tokio-websockets,ws (Node)", names, ",") }
+        BEGIN { count = split("HTTPBytes|HTTPBytes, in place|uWebSockets|sockudo-ws|fastwebsockets|tungstenite|tokio-websockets|ws (Node)", names, "|") }
         NF == 7 {
             k = $2 SUBSEP $3 SUBSEP $4 SUBSEP $5
             if (!(k in seen)) { seen[k] = 1 }
@@ -138,6 +149,7 @@ memory() {
                 least = 1e99; for (n = 1; n <= count; n++) if ((k, names[n]) in ns && ns[k, names[n]] < least) least = ns[k, names[n]]
                 printf "| %s %ss, %s | %s |", roles[r], jobs[j], kinds[t], shownSizes[s]
                 for (n = 1; n <= count; n++) {
+                    if (!((k, names[n]) in ns)) { printf " |"; continue }
                     v = ns[k, names[n]]; mark = v == least ? "**" : ""
                     printf " %s%s%s%s |", mark, shown(v), mark, (ins[k, names[n]] == "-" ? "" : " (" shown(ins[k, names[n]]) ")")
                 }
@@ -150,16 +162,17 @@ servers() {
     : > "$work/servers.tsv"
     for scenario in "${scenarios[@]}"; do
         for ((round = 0; round < rounds; round++)); do
-            for entry in "${servers[@]}"; do
+            while IFS= read -r entry; do
                 start "${entry#*|}"
                 # shellcheck disable=SC2086
-                if line=$(gtimeout 20 "$bin/ws-load" load "$port" "$server" ${scenario%%|*} "$milliseconds" 2> "$work/errors"); then
+                if line=$(gtimeout 20 "$bin/ws-load" load "$port" "$server" ${scenario%%|*} "$milliseconds" 2> "$work/errors") && came "$line"; then
                     printf '%s\t%s\t%s\n' "${scenario#*|}" "${entry%%|*}" "$line" >> "$work/servers.tsv"
                 else
                     echo "${entry%%|*}, ${scenario#*|}: $(head -1 "$work/errors")" >&2
+                    failed=1
                 fi
                 stop "$server"
-            done
+            done < <(turned "$round" "${servers[@]}")
             # What this generator can do at most.
             if [[ ${scenario%% *} == 16 ]]; then
                 start "$bin/ws-load ceiling" 16
@@ -185,7 +198,7 @@ against() {
     shift
     for scenario in "${scenarios[@]}"; do
         for ((round = 0; round < rounds; round++)); do
-            for entry in "$@"; do
+            while IFS= read -r entry; do
                 IFS='|' read -r name program one <<< "$entry"
                 if [[ -n $one && ${scenario%%|*} == *" 1000" ]]; then continue; fi
                 port=$((port + 1))
@@ -198,14 +211,20 @@ against() {
                 $program "$port" ${scenario%%|*} ${extra:+.build-cxx/tls/ca.pem} > "$work/errors" 2>&1 &
                 local client=$! warm=200
                 if [[ ${scenario%%|*} == *" 1000" ]]; then warm=700; fi
-                if line=$(gtimeout 20 "$bin/ws-load" sample "$client" "$counter" "$warm" "$milliseconds" 2> "$work/sampled"); then
+                if line=$(gtimeout 20 "$bin/ws-load" sample "$client" "$counter" "$warm" "$milliseconds" 2> "$work/sampled") && came "$line"; then
                     printf '%s\t%s\t%s\n' "${scenario#*|}" "$name" "$line" >> "$work/$file.tsv"
                 else
                     echo "$name, ${scenario#*|}: $(head -1 "$work/sampled")" >&2
+                    failed=1
                 fi
                 stop "$client"
                 stop "$uws"
-            done
+                # (`ready`, then what the first connection's handshake settled on.)
+                if [[ -n $extra && $(sed -n 2p "$work/ready") != "TLSv1.3 TLS_AES_128_GCM_SHA256 x25519" ]]; then
+                    echo "$name: another suite: $(sed -n 2p "$work/ready")" >&2
+                    exit 1
+                fi
+            done < <(turned "$round" "$@")
         done
     done
     results "$file"
@@ -219,7 +238,7 @@ clients() {
 
 tls() {
     echo
-    echo "Clients over TLS 1.3, against uWebSockets on OpenSSL."
+    echo "Clients over TLS 1.3 (AES-128-GCM, X25519, for everybody), against uWebSockets on OpenSSL."
     against tls ".build-cxx/tls/server.pem .build-cxx/tls/server.key" "${scenarios[0]}" "${scenarios[1]}" "${scenarios[3]}" -- "${secure[@]}"
 }
 
@@ -234,6 +253,8 @@ idle() {
 }
 
 ../Tools/machine --line
-echo "uWebSockets 20.81.0; fastwebsockets 0.10.0, tokio-websockets 0.13.4, tungstenite and tokio-tungstenite 0.30.0, sockudo-ws 3.2.0; swift-nio 2.106.1; ws 8.23.4," \
+echo "uWebSockets 20.81.0; fastwebsockets 0.10.0, tokio-websockets 0.13.4 (masking keys by fastrand), tungstenite and tokio-tungstenite 0.30.0, sockudo-ws 3.2.0; swift-nio 2.106.1; ws 8.23.4," \
     "Node $(node --version); libcurl $("$(brew --prefix curl)/bin/curl" --version | awk 'NR == 1 { print $2 }')."
 for job in "${jobs[@]}"; do "$job"; done
+# (A program that failed has no row.)
+[[ -z $failed ]]

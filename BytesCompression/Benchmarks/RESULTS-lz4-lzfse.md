@@ -174,8 +174,11 @@ Instruction counts from the benchmark (2 significant digits) unless marked preci
 | Chaining LZ4 shortcut sequences without the end-of-input check at the loop's top (precise) | dickens +3.3%, mozilla +2.4%: LLVM laid the loop out worse. Reverted |
 | `NDEBUG` for the reference (fairness, not ours) | lzfse's LZFSE decoding 174 → 148 M instructions on dickens |
 
-Not tried, for later: an LZ4 path for literal runs of 15 or more followed by a short match (x-ray's shape, where
-Compression runs 17% fewer instructions); per-entry `63 - k` shift amounts in the FSE tables (saves a `mvn` per
+(2026-12-31: LZ4's loop takes every length now, literal runs of 15 or more followed by a short match among them, in steps of 64
+bytes, for 5 to 25% fewer cycles and up to 13% more instructions: `../RESULTS.md`. The 32-byte steps above were judged by
+instructions.)
+
+Not tried, for later: per-entry `63 - k` shift amounts in the FSE tables (saves a `mvn` per
 symbol at most); stitching LZFSE's literal decoding into its match loop.
 
 ## Tests

@@ -1,0 +1,5 @@
+module CSIMDUTF [system] {
+    header "shim.h"
+    link "simdutf"
+    export *
+}

@@ -1,0 +1,18 @@
+#!/bin/bash
+# Usage: JSONComparison/references
+#
+# For `compare` and `Typed/compare`: checks that every rival and text is there, and builds the Rust ones. (The package manager doesn't look at the library that it links: a program older than
+# it has to be linked again.)
+set -euo pipefail
+cd "$(dirname "$0")"
+missing=()
+command -v cargo > /dev/null || missing+=("cargo (brew install rust)")
+for set in json-corpus json-varied simdjson yyjson glaze sonic-rs; do
+    [[ -d ../TestData/$set ]] || missing+=("TestData/$set (Tools/test-data fetch $set)")
+done
+if [[ ${#missing[@]} -gt 0 ]]; then
+    printf 'JSONComparison: nothing is compared without every rival. Missing:\n' >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    exit 2
+fi
+RUSTFLAGS="-C target-cpu=native" cargo build -j 8 --quiet --release --target-dir .build-rust --manifest-path Rust/Cargo.toml

@@ -12,17 +12,20 @@ public struct Contestant {
     public let answer: () -> UInt64
     /// Why this one can't do the row, for one that's known to refuse it: then it isn't timed, and it's an error if it doesn't refuse.
     public let refusal: String?
+    /// Whether it does the row's work as the others do. One that starts from something prepared is shown but not ranked: never in bold, nor among those that are ahead or behind.
+    public let isRanked: Bool
     /// Said after the row, such as how large its output is.
     public let remark: () -> String?
 
     public init(
         _ name: String,
         refusal: String? = nil,
+        isRanked: Bool = true,
         run: @escaping () -> UInt64,
         answer: (() -> UInt64)? = nil,
         remark: @escaping () -> String? = { nil }
     ) {
-        (self.name, self.refusal, self.run, self.answer, self.remark) = (name, refusal, run, answer ?? run, remark)
+        (self.name, self.refusal, self.isRanked, self.run, self.answer, self.remark) = (name, refusal, isRanked, run, answer ?? run, remark)
     }
 }
 
@@ -46,7 +49,7 @@ struct Figures {
 
 struct Result {
     let row: Row
-    var figures: [(name: String, figures: Figures?)] = []
+    var figures: [(name: String, figures: Figures?, isRanked: Bool)] = []
 }
 
 /// What `run` returned last, where the optimizer can't see that nobody reads it.
@@ -111,7 +114,7 @@ private func measure(_ row: Row, rounds: Int, seconds: Double) -> Result {
         if let refusal = contestant.refusal { fputs("\(row.name): \(contestant.name) not timed: \(refusal)\n", stderr) }
         if let remark = contestant.remark() { fputs("\(row.name): \(contestant.name) \(remark)\n", stderr) }
     }
-    return Result(row: row, figures: contestants.indices.map { (contestants[$0].name, contestants[$0].refusal == nil ? figures[$0] : nil) })
+    return Result(row: row, figures: contestants.indices.map { (contestants[$0].name, contestants[$0].refusal == nil ? figures[$0] : nil, contestants[$0].isRanked) })
 }
 
 private func format(_ value: Double) -> String {
@@ -134,17 +137,17 @@ private func format(_ value: Double) -> String {
 /// A Markdown table, its columns aligned: a contestant each, a cell `ns / instructions / cycles`, the least of each in bold.
 private func table(_ results: [Result]) -> String {
     var names: [String] = []
-    for result in results { for (name, _) in result.figures where !names.contains(name) { names.append(name) } }
+    for result in results { for (name, _, _) in result.figures where !names.contains(name) { names.append(name) } }
     var cells = [["\(results[0].row.group): ns / instructions / cycles", "per"] + names]
     for result in results {
         var line = [result.row.name, result.row.unit]
-        let all = result.figures.compactMap(\.figures)
+        let all = result.figures.filter(\.isRanked).compactMap(\.figures)
         for name in names {
             guard let entry = result.figures.first(where: { $0.name == name }) else { line.append(""); continue }
             guard let figures = entry.figures else { line.append("refused"); continue }
             let cell = [\Figures.time, \Figures.instructions, \Figures.cycles].map { key in
                 let text = format(figures[keyPath: key])
-                return figures[keyPath: key] == all.map { $0[keyPath: key] }.min() ? "**\(text)**" : text
+                return entry.isRanked && figures[keyPath: key] == all.map { $0[keyPath: key] }.min() ? "**\(text)**" : text
             }.joined(separator: " / ")
             line.append(figures.mallocs < 0.005 ? cell : cell + " (\(format(figures.mallocs)) mallocs)")
         }
@@ -201,7 +204,7 @@ public func compare(_ rows: [Row]) {
     let own = results[0].figures[0].name
     var behind: [String] = []
     for result in results {
-        let entries = result.figures.compactMap { entry in entry.figures.map { (name: entry.name, figures: $0) } }
+        let entries = result.figures.filter(\.isRanked).compactMap { entry in entry.figures.map { (name: entry.name, figures: $0) } }
         for ours in entries where ours.name.hasPrefix(own) {
             var losses: [String] = []
             for (label, key) in [("time", \Figures.time), ("cycles", \Figures.cycles), ("instructions", \Figures.instructions)] {

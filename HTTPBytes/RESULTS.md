@@ -6,6 +6,25 @@ M1 Max (8 performance and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3
 HTTP/3 traffic as HTTP/1 heads: 401 requests, 580 B average; 383 responses, 953 B average). References: picohttpparser
 (dd573d8) and llhttp (release 9.4.4), built -O3 with NDEBUG from `Tools/test-data fetch picohttpparser llhttp`.
 
+## 2026-12-31: a buffer's rare part out of line (HTTP/2 and HTTP/3 client; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`HTTPComparison/compare --filter 'HTTP/[23] client'`, instructions / cycles a unit, old and new in one session. Sending over HTTP/2 took 426 instructions a frame where 327 were recorded without `ByteBuffer._noteEnd()` (added 2026-12-28) and 334 before it.
+
+| | per | Before | Now | Best other |
+|---|---|---:|---:|---:|
+| HTTP/2, 1,000 exchanges | exchange | 4,758 / 715 | 4,625 / 692–707 | cursed-http 3,899 / 685–696 |
+| HTTP/2, 16 MB received | 16 KB frame | 157 / 20.0 or 25.7 | 156 / 19.9 or 24.8 | cursed-http 148 / 24.3–24.6 |
+| HTTP/2, 16 MB sent | 16 KB frame | 426 / 55.4 | **336 / 44.3** | nghttp2 620 / 93.0 |
+| HTTP/3, 1,000 exchanges | exchange | 5,588 / 840 | **5,345 / 797–828** | nghttp3 10,132 / 1,831 |
+| HTTP/3, 1,000 exchanges, table | exchange | 5,542 / 869 | **5,294 / 822** | nghttp3 8,784 / 1,608 |
+| HTTP/3, 16 MB sent | 16 KB frame | 538 / 77.1 | **454 / 68.0** | nghttp3 1,134 / 182 |
+
+- **Why**: `compact()` is inlined into `ByteBuffer.fill(_:)`, and the four instructions it gained made `withFreeCapacity` too large to be inlined into its callers: every nine-byte frame header became two calls. `compact()`'s work is
+  `_moveToFront()` now, out of line, and `withFreeCapacity` is `@inline(__always)`. `usedCapacity` stays right for every size of buffer.
+- **Tried**: the bookkeeping only for buffers over 256 KB (432 instructions), as a branch instead of a store (426): no gain, since it isn't what costs. `fill` `@inline(__always)` too: the same program.
+- `didSend` doesn't consume 0 bytes after each frame any more, nor write a finished frame's record back (350 to 336).
+- Receiving takes 20 or 25 cycles a frame from run to run at the same instructions, for cursed-http too: a tie.
+
 ## 2026-12-27: streams taking turns, reads of one message, and what a connection holds
 
 Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. Other work ran beside it, so instructions and allocations only, no times: package-benchmark's

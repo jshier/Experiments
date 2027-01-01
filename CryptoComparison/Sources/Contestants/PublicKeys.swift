@@ -1,6 +1,7 @@
 internal import Bytes
 internal import BytesCrypto
 internal import BytesTestSupport
+internal import CAWSLC
 internal import CCryptoBoringSSL
 internal import Crypto
 internal import CryptoExtras
@@ -19,7 +20,7 @@ public enum RSAOperation: String, CaseIterable, Sendable {
     case parseAndVerify = "parse and verify PKCS #1 v1.5 SHA-256"
 }
 
-/// An RSA key of `bits` (Security's), its PKCS #1 v1.5 and PSS signatures of a message, and every library's view of it.
+/// An RSA key of `bits` (`RSAKeys`), its PKCS #1 v1.5 and PSS signatures of a message, and every library's view of it.
 public final class RSAContest: @unchecked Sendable {
     public let bits: Int
     let message = seededBytes(64, seed: 71)
@@ -36,6 +37,7 @@ public final class RSAContest: @unchecked Sendable {
     let ours: BytesCrypto.RSA.PublicKey
     let securityKey: SecKey
     let boring: OpaquePointer
+    let aws: UnsafeMutableRawPointer
     let theirs: _RSA.Signing.PublicKey
     var theirPKCS1: _RSA.Signing.RSASignature
     var theirPSS: _RSA.Signing.RSASignature
@@ -47,8 +49,7 @@ public final class RSAContest: @unchecked Sendable {
         messageBuffer = Buffer(message)
         messageData = Data(message)
         messageCFData = Data(message) as CFData
-        let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: bits] as CFDictionary
-        let privateKey = SecKeyCreateRandomKey(attributes, nil)!
+        let privateKey = RSAKeys.security(bits: bits)
         securityKey = SecKeyCopyPublicKey(privateKey)!
         pkcs1DERData = SecKeyCopyExternalRepresentation(securityKey, nil)! as Data
         pkcs1DER = Array(pkcs1DERData)
@@ -62,14 +63,18 @@ public final class RSAContest: @unchecked Sendable {
         let der = pkcs1DER
         ours = try! BytesCrypto.RSA.PublicKey(derRepresentation: der.span.bytes)
         boring = der.withUnsafeBufferPointer { RSA_public_key_from_bytes($0.baseAddress, $0.count)! }
+        aws = awslc_rsa_public_new(der, der.count)!
         theirs = try! _RSA.Signing.PublicKey(derRepresentation: pkcs1DERData)
         theirPKCS1 = _RSA.Signing.RSASignature(rawRepresentation: pkcs1)
         theirPSS = _RSA.Signing.RSASignature(rawRepresentation: pss)
     }
 
-    deinit { RSA_free(boring) }
+    deinit {
+        RSA_free(boring)
+        awslc_rsa_free(aws)
+    }
 
-    public var implementations: [Implementation] { [.bytes, .security, .boringSSL, .swiftCrypto] }
+    public static let implementations: [Implementation] = [.bytes, .security, .boringSSL, .awsLC, .swiftCrypto]
     var signatureCount: Int { bits / 8 }
 
     /// Every implementation's answer; the tests also check them on a damaged signature (`damaged`).
@@ -121,6 +126,21 @@ public final class RSAContest: @unchecked Sendable {
         case (.swiftCrypto, .parseAndVerify):
             guard let key = try? _RSA.Signing.PublicKey(derRepresentation: pkcs1DERData) else { return 0 }
             return key.isValidSignature(theirPKCS1, for: messageData, padding: .insecurePKCS1v1_5) ? 1 : 0
+        case (.awsLC, .verifyPKCS1):
+            awslc_hash(32, messageBuffer.typed, 64, digest.typed)
+            return UInt8(awslc_rsa_verify(aws, 0, digest.typed, pkcs1Signature.typed, n))
+        case (.awsLC, .verifyPSS):
+            awslc_hash(32, messageBuffer.typed, 64, digest.typed)
+            return UInt8(awslc_rsa_verify(aws, 1, digest.typed, pssSignature.typed, n))
+        case (.awsLC, .parse):
+            guard let key = awslc_rsa_public_new(pkcs1DERBuffer.typed, pkcs1DER.count) else { return 0 }
+            awslc_rsa_free(key)
+            return 1
+        case (.awsLC, .parseAndVerify):
+            guard let key = awslc_rsa_public_new(pkcs1DERBuffer.typed, pkcs1DER.count) else { return 0 }
+            defer { awslc_rsa_free(key) }
+            awslc_hash(32, messageBuffer.typed, 64, digest.typed)
+            return UInt8(awslc_rsa_verify(key, 0, digest.typed, pkcs1Signature.typed, n))
         default:
             preconditionFailure("no RSA in \(implementation)")
         }
@@ -238,7 +258,7 @@ public final class HPKEContest: @unchecked Sendable {
             var length = 0
             precondition(EVP_HPKE_CTX_seal(context, output.typed, &length, 128, plaintextBuffer.typed, 32, aadBuffer.typed, aad.count) == 1)
             return output.first
-        case .security, .commonCrypto:
+        case .security, .commonCrypto, .awsLC:
             preconditionFailure("no HPKE")
         }
     }
@@ -271,7 +291,7 @@ public final class HPKEContest: @unchecked Sendable {
             ) == 1)
             var length = 0
             precondition(EVP_HPKE_CTX_open(context, output.typed, &length, 128, sealedBuffer.typed, sealed.count, aadBuffer.typed, aad.count) == 1)
-        case .security, .commonCrypto:
+        case .security, .commonCrypto, .awsLC:
             preconditionFailure("no HPKE")
         }
         return output.first

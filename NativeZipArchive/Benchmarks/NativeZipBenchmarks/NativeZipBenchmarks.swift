@@ -402,7 +402,7 @@ let benchmarks: @Sendable () -> Void = {
         try blackHole(ZipArchive(parts: parts, path: path))
     }
     for ((name, url), cores) in [("2000-files", Fixtures.smallFiles), ("one-file", Fixtures.largeText)].flatMap({ row in MeasuredCores.allCases.map { (row, $0) } }) {
-        gate("Extract-split-\(name)\(cores.suffix)", within: cores.tolerance(8, perCore: name == "one-file" ? 1 : 18)) { benchmark in
+        gate("Extract-split-\(name)\(cores.suffix)", within: cores.tolerance(8, perCore: name == "one-file" ? 0 : 9)) { benchmark in
             let (parts, path) = try Fixtures.parts(of: url)
             let archive = try ZipArchive(parts: parts, path: path)
             let destination = Fixtures.outputDirectory()
@@ -424,10 +424,10 @@ let benchmarks: @Sendable () -> Void = {
     }
     // (What each core more than the limit's costs: a writer and its decoder where there are many entries, nothing for one that's split as far as it's worth.)
     let extracted: [(String, URL, tolerance: Int, perCore: Int, (@Sendable () throws -> Void)?)] = [
-        ("one-file", Fixtures.largeText, 8, 1, nil),
-        ("2000-files", Fixtures.smallFiles, 8, 18, nil),
-        ("imploded", imploded, 8, 1, { _ = try TestData.file(set: "zip-legacy", name: "implode-8k-3-text-large.zip") }),
-        ("sdk-ditto", TestData.directory(set: "sdk-shaped").appending(path: "sdk-ditto.zip"), 16, 18, { _ = try TestData.file(set: "sdk-shaped", name: "sdk-ditto.zip") }),
+        ("one-file", Fixtures.largeText, 8, 0, nil),
+        ("2000-files", Fixtures.smallFiles, 8, 9, nil),
+        ("imploded", imploded, 8, 0, { _ = try TestData.file(set: "zip-legacy", name: "implode-8k-3-text-large.zip") }),
+        ("sdk-ditto", TestData.directory(set: "sdk-shaped").appending(path: "sdk-ditto.zip"), 16, 7, { _ = try TestData.file(set: "sdk-shaped", name: "sdk-ditto.zip") }),
     ]
     for ((name, url, tolerance, perCore, setup), cores) in extracted.flatMap({ row in MeasuredCores.allCases.map { (row, $0) } }) {
         gate("Extract-\(name)\(cores.suffix)", within: cores.tolerance(tolerance, perCore: perCore), setup: setup) { benchmark in

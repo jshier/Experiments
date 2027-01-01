@@ -57,10 +57,17 @@ struct Stages: Sendable {
             }
         }
         decoders = options.decoders(into: output, items: count, memory: memories.reduce(0) { $0 + $1.total })
-        // Whole runs, where there's memory for them: a run waits for the ones before it to be read once its share is full.
+        // Whole runs, though fewer are decoded at a time then: they're read in order, so one that doesn't fit in its share waits for all before it to be read, and the rest
+        // of it decodes alone. (Half of what there is at most: ``leastCapacity``.)
         let wanted = min(bytes, longest * (decoders + 1))
-        let capacity = max(Self.leastCapacity, min(wanted, max(options.decodingMemory, options.decoderMemory) / 2) / Self.chunkSize + decoders)
-        pool = AsyncSegmentBufferPool(segments: count, bufferSize: Self.chunkSize, capacity: capacity, maximumReservation: max(2, capacity / max(2, decoders)))
+        let resources = options.resources, given = max(options.decodingMemory, options.decoderMemory)
+        // (As much as the machine has for whole units, unless less than its own choice was asked for.)
+        let memory = given >= max(resources.decodedChunkMemory, resources.dictionaryMemory) ? max(given, resources.wholeUnitMemory) : given
+        let capacity = max(Self.leastCapacity, min(wanted, memory / 2) / Self.chunkSize + decoders)
+        pool = AsyncSegmentBufferPool(
+            segments: count, bufferSize: Self.chunkSize, capacity: capacity,
+            maximumReservation: max(2, capacity / max(2, decoders), min((longest + Self.chunkSize - 1) / Self.chunkSize, capacity / 2))
+        )
         budget = AsyncOrderedByteBudget(capacity: options.decoderMemory / 2)
         var segments: [Segment] = [], feeds: [StageFeed] = []
         segments.reserveCapacity(count)

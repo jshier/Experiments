@@ -224,6 +224,7 @@ One line each; the reference is `Tools/README.md`.
 | `compare-runs [--rounds N] NAME=COMMAND…` | Whole programs interleaved under `time -l`: wall, CPU, instructions, cycles, peak memory per process; a driver against reference tools (`7zz`, `unrar`) |
 | `syscalls [--summary] [--threads] [--callers N] [--call RE] -- PROGRAM` | System Trace (no sudo): every syscall by name with count, time, errors, per thread and by caller; the breakdown behind package-benchmark's `.syscalls` count; `--summary` reads xctrace's own summary (min/avg/max, faster on big recordings, no callers) |
 | `bench-spread PKG TARGET FILTER` | How far a row's metrics move when nothing changed, over processes of their own: a smaller difference says nothing |
+| `bench-rivals [--rounds N] [--raw DIR] PKG TARGET` | A package's rows beside their rivals': one process a row, rounds in rotated order, medians of cycles and time with the spread, and won, lost, or a tie |
 | `bench-table PKG BASELINE…` | Baselines side by side, units normalized, four significant digits, changes from the exact values |
 | `slim-baselines` | Shrinks saved baselines ~9x without changing what they report; run after every `baseline update` |
 | `release-cli swurl\|swing\|swerf build\|notarize\|cask\|publish [--dry-run]` | Releases a command-line tool (`mise run release COMMAND` in its package): the checked, stripped program with its dSYM and zip, signed and notarized, a GitHub release, its cask in jshier/homebrew-tap; notarizing uploads to Apple and publishing is public: both the user's call |

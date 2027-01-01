@@ -387,6 +387,17 @@ enum Sys {
         return isAPFS && size > 0 && size & (size - 1) == 0 ? size : 0
     }
 
+    /// Whether a write past a file's end on the volume holding `descriptor` leaves what's between to be read as zeros, and doesn't write them (as exFAT and FAT do, and
+    /// who knows what a server does).
+    static func leavesGaps(_ descriptor: Int32) -> Bool {
+        if enterSyscall(.other) { return false }
+        var info = statfs()
+        // Unsafe: a pointer to `info` to `fstatfs`. Safe: the call writes one `statfs` into the local.
+        guard unsafe Darwin.fstatfs(descriptor, &info) == 0 else { return false }
+        // Unsafe: the name's bytes, read inside the closure. Safe: the local's own.
+        return withUnsafeBytes(of: info.f_fstypename) { unsafe $0.starts(with: "apfs\0".utf8) || $0.starts(with: "hfs\0".utf8) }
+    }
+
     @inline(__always)
     static func fstat(_ descriptor: Int32, _ info: inout stat) -> Int32 {
         if enterSyscall(.fstat) { return -1 }

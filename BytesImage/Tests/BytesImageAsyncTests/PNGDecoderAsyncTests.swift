@@ -70,7 +70,7 @@ struct PNGDecoderAsyncTests {
     }
 
     /// Performance cores only, and no more than pay.
-    @Test(arguments: [(1, 1), (4, 4), (8, 8), (20, 8)]) func lanesOfAMachine(cores: Int, lanes: Int) {
+    @Test(arguments: [(1, 1), (4, 4), (8, 8), (12, 12), (20, 12)]) func lanesOfAMachine(cores: Int, lanes: Int) {
         let machine = SystemResources(coreLevels: [.init(.performance, count: cores), .init(.efficiency, count: 4)], memory: 8 << 30)
         #expect(PNGDecoder(resources: machine).lanes == lanes)
     }

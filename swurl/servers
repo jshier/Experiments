@@ -1,18 +1,26 @@
 #!/bin/bash
 # servers — the nginx (brew's) that `compare` and the library benchmarks measure against, on the loopback interface.
 #
-# usage: ./servers start [--log] | stop | log
+# usage: ./servers start [--log] [--workers N] | stop | log | workers
 #
 # start: makes what it serves in ~/Scratch/swurl.noindex/nginx (files, a root and a server certificate) and starts it, or
 #        gives a running one this configuration. Prints "started" when it wasn't running: whoever started it stops it.
-#        --log keeps a line for each request: port, protocol, status, bytes received (head and body), body bytes sent, path.
+#        --log keeps a line for each request: port, protocol, status, bytes received (head and body), body bytes sent, path, and TLS's version, suite, key exchange, and
+#        whether the session was resumed ("r"; "." if not), "-" without TLS.
+#        --workers: nginx's processes, 4 unless SWURL_SERVERS_WORKERS says otherwise. A connection is one worker's, so more help only many connections.
 # log:   prints those lines, and empties the log.
+# workers: prints the process IDs of nginx's workers, the sink, and the relay, by whose CPU time a client is seen to wait for them.
 #
 #   18081  HTTP/1.1, and HTTP/2 unasked     18483  TLS: HTTP/1.1, HTTP/2, HTTP/3 (UDP)
 #   18485  TLS, HTTP/1.1 only               18484  TLS 1.2, HTTP/1.1 only
 #   18082  HTTP/1.1, uploads only: reads a body whole and answers with its length (`Tests/Servers/Sink`)
 #   18489  as 18483, and takes early data                   18490  the same with nginx's own `http3_stream_buffer_size`, 64 KB
-#   18486  a connection for each request    18487  the same with TLS, a full handshake each time
+#   18486  a connection for each request    18487  the same with TLS   18488  the same with TLS, HTTP/2 or HTTP/3
+#   18491  as 18483, and 18492 as 18485, with nginx's own choices for TLS: a client's first suite and key exchange, tickets
+#   18493  18483 through Benchmarks/Sources/DelayRelay without a delay, which loses datagrams of more than 1,452 bytes: what a path over Ethernet carries
+#
+# All others with TLS 1.3 take one suite and one key exchange, which every client compared has, so that a row compares clients and not ciphers: left to themselves some ask for
+# AES-128-GCM first, others for AES-256-GCM. They resume no session, so each new connection is a full handshake: but 18489 and 18490, whose tickets early data needs.
 #
 # Paths: /small (13 bytes), /api (2 KB of JSON under a dozen fields), /1g, /100m.txt, /chunked/100m.txt, /gz/100m.txt
 # (compressed), /10k, /100k, /500k, /fields (13 bytes under thirty fields), /sink (an upload, passed on to 18082 as it comes), /keep (the same once nginx has it whole).
@@ -23,18 +31,29 @@ work="$HOME/Scratch/swurl.noindex/nginx"
 
 running() { [[ -f "$work/nginx.pid" ]] && kill -0 "$(cat "$work/nginx.pid")" 2> /dev/null; }
 sink_running() { [[ -f "$work/sink.pid" ]] && kill -0 "$(cat "$work/sink.pid")" 2> /dev/null; }
+relay_running() { [[ -f "$work/relay.pid" ]] && kill -0 "$(cat "$work/relay.pid")" 2> /dev/null; }
+stop_relay() { ! relay_running || kill "$(cat "$work/relay.pid")"; rm -f "$work/relay.pid" "$work/relay.in"; }
 stop_sink() { ! sink_running || kill "$(cat "$work/sink.pid")"; rm -f "$work/sink.pid"; }
 
 case "${1:-}" in
     start) ;;
-    stop) ! running || nginx -c "$work/nginx.conf" -s stop; stop_sink; exit 0 ;;
+    stop) ! running || nginx -c "$work/nginx.conf" -s stop; stop_sink; stop_relay; exit 0 ;;
+    workers) running || exit 1; pgrep -P "$(cat "$work/nginx.pid")"; ! sink_running || cat "$work/sink.pid"; ! relay_running || cat "$work/relay.pid"; exit 0 ;;
     log) sleep 0.05; cat "$work/logs/requests.log"; : > "$work/logs/requests.log"; exit 0 ;;
-    -h|--help) sed -n '2,20s/^# \{0,1\}//p' "${0##*/}"; exit 0 ;;
+    -h|--help) sed -n '2,30s/^# \{0,1\}//p' "${0##*/}"; exit 0 ;;
     *) sed -n '4s/^# //p' "${0##*/}" >&2; exit 2 ;;
 esac
 command -v nginx > /dev/null || { echo "servers: needs nginx: brew install nginx" >&2; exit 2; }
-log=off
-[[ "${2:-}" != --log ]] || log="$work/logs/requests.log line"
+log=off workers="${SWURL_SERVERS_WORKERS:-4}"
+shift
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --log) log="$work/logs/requests.log line"; shift ;;
+        --workers) workers="${2:-}"; shift; [[ $# -eq 0 ]] || shift ;;
+        *) echo "servers: unknown option $1" >&2; exit 2 ;;
+    esac
+done
+[[ "$workers" =~ ^[1-9][0-9]*$ ]] || { echo "servers: not a number of workers: '$workers'" >&2; exit 2; }
 
 mkdir -p "$work/www" "$work/logs" "$work/tmp"
 [[ -f "$work/www/small" ]] || printf 'hello, world\n' > "$work/www/small"
@@ -84,12 +103,14 @@ location = /api {
   add_header X-Content-Type-Options nosniff; add_header Access-Control-Allow-Origin "https://example.com";
 }
 CONF
+# (`ssl_ciphers` doesn't name TLS 1.3's suites.)
+one="ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256; ssl_ecdh_curve X25519;" full="ssl_session_tickets off; ssl_session_cache off;"
 certificate="ssl_certificate $work/ca/server.pem; ssl_certificate_key $work/ca/server.key;"
 cat > "$work/nginx.conf" <<CONF
-worker_processes 4; worker_rlimit_nofile 20000; worker_shutdown_timeout 2s; pid $work/nginx.pid; error_log $work/logs/error.log crit;
+worker_processes $workers; worker_rlimit_nofile 20000; worker_shutdown_timeout 2s; pid $work/nginx.pid; error_log $work/logs/error.log crit;
 events { worker_connections 16384; }
 http {
-  log_format line '\$server_port \$server_protocol \$status \$request_length \$body_bytes_sent \$request_uri';
+  log_format line '\$server_port \$server_protocol \$status \$request_length \$body_bytes_sent \$request_uri \$ssl_protocol \$ssl_cipher \$ssl_curve \$ssl_session_reused';
   access_log $log; sendfile on; tcp_nopush on; keepalive_requests 1000000; client_max_body_size 0;
   client_body_temp_path $work/tmp; proxy_temp_path $work/tmp; fastcgi_temp_path $work/tmp; uwsgi_temp_path $work/tmp; scgi_temp_path $work/tmp;
   # Connections to the sink are kept: one for each request would run the Mac out of ports.
@@ -97,24 +118,29 @@ http {
   server { listen 127.0.0.1:18081 backlog=1024; http2 on; include $work/paths.conf; }
   server {
     listen 127.0.0.1:18483 ssl; listen 127.0.0.1:18483 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m;
+    ssl_protocols TLSv1.2 TLSv1.3; $one $full $certificate include $work/paths.conf;
+  }
+  server {
+    listen 127.0.0.1:18491 ssl; listen 127.0.0.1:18491 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m;
     ssl_protocols TLSv1.2 TLSv1.3; $certificate include $work/paths.conf;
   }
   server {
     listen 127.0.0.1:18489 ssl; listen 127.0.0.1:18489 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m;
-    ssl_protocols TLSv1.2 TLSv1.3; ssl_early_data on; $certificate include $work/paths.conf;
+    ssl_protocols TLSv1.2 TLSv1.3; ssl_early_data on; $one $certificate include $work/paths.conf;
   }
   server {
     listen 127.0.0.1:18490 ssl; listen 127.0.0.1:18490 quic reuseport; http2 on; http3 on; quic_gso off;
-    ssl_protocols TLSv1.2 TLSv1.3; ssl_early_data on; $certificate include $work/paths.conf;
+    ssl_protocols TLSv1.2 TLSv1.3; ssl_early_data on; $one $certificate include $work/paths.conf;
   }
   server { listen 127.0.0.1:18484 ssl; ssl_protocols TLSv1.2; $certificate include $work/paths.conf; }
-  server { listen 127.0.0.1:18485 ssl; ssl_protocols TLSv1.3; $certificate include $work/paths.conf; }
+  server { listen 127.0.0.1:18485 ssl; ssl_protocols TLSv1.3; $one $full $certificate include $work/paths.conf; }
+  server { listen 127.0.0.1:18492 ssl; ssl_protocols TLSv1.3; $certificate include $work/paths.conf; }
   server { listen 127.0.0.1:18486 backlog=1024; keepalive_timeout 0; include $work/paths.conf; }
   server {
-    listen 127.0.0.1:18487 ssl backlog=1024; keepalive_timeout 0; ssl_protocols TLSv1.3; ssl_session_tickets off; ssl_session_cache off;
+    listen 127.0.0.1:18487 ssl backlog=1024; keepalive_timeout 0; ssl_protocols TLSv1.3; $one $full
     $certificate include $work/paths.conf;
   }
-  server { listen 127.0.0.1:18488 ssl backlog=1024; http2 on; keepalive_requests 1; ssl_protocols TLSv1.3; ssl_session_tickets off; ssl_session_cache off; $certificate include $work/paths.conf; }
+  server { listen 127.0.0.1:18488 ssl backlog=1024; listen 127.0.0.1:18488 quic reuseport; http2 on; http3 on; quic_gso off; keepalive_requests 1; ssl_protocols TLSv1.3; $one $full $certificate include $work/paths.conf; }
 }
 CONF
 # (The binary is made again when its source is newer.)
@@ -139,4 +165,17 @@ if ! sink_running; then
     "$work/sink" 18082 > /dev/null 2>&1 &
     echo $! > "$work/sink.pid"
     until nc -z 127.0.0.1 18082 2> /dev/null; do sink_running; done
+fi
+relay=Benchmarks/Sources/DelayRelay/main.c
+if [[ ! -x "$work/DelayRelay" || "$relay" -nt "$work/DelayRelay" ]]; then
+    stop_relay
+    clang -O2 -o "$work/DelayRelay" "$relay"
+fi
+if ! relay_running; then
+    # (It ends with its input: a pipe that it holds open itself.)
+    rm -f "$work/relay.in"
+    mkfifo "$work/relay.in"
+    DELAY_RELAY_MAXIMUM_DATAGRAM=1452 "$work/DelayRelay" 0 0 0 1 18493:18483 <> "$work/relay.in" > "$work/relay.out" 2>&1 &
+    echo $! > "$work/relay.pid"
+    until grep -q ready "$work/relay.out"; do relay_running; sleep 0.05; done
 fi

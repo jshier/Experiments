@@ -24,12 +24,12 @@ let package = Package(
             name: "CReferences",
             cSettings: found + [
                 .define("NDEBUG"),
-                .unsafeFlags(["-O3", "-mcpu=apple-m1", "-Wno-shorten-64-to-32"] + [
+                .unsafeFlags(["-O3", "-mcpu=native", "-Wno-shorten-64-to-32"] + [
                     "llhttp/include", "picohttpparser", "ls-hpack", "ls-hpack/deps/xxhash", "ls-qpack", "nghttp2/lib/includes", "nghttp3/lib/includes",
                 ].map { "-I\(testData)/\($0)" }),
             ]
         ),
-        .target(name: "CxxReferences", cxxSettings: [.define("NDEBUG"), .unsafeFlags(["-O3", "-mcpu=apple-m1", "-I\(testData)/ada/include"])]),
+        .target(name: "CxxReferences", cxxSettings: [.define("NDEBUG"), .unsafeFlags(["-O3", "-mcpu=native", "-I\(testData)/ada/include"])]),
         .target(
             name: "RustReferences",
             dependencies: ["CReferences"],

@@ -49,8 +49,11 @@ BytesCrypto	static WideSafeGCD\.invert\(words:\)	nobranch	b\.(lo|hs|hi|ls|lt|ge|
 BytesCrypto	signedCombDigits\b	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	The signed combs' recoding of a secret scalar: k or n − k, made odd, by masks
 BytesCrypto	X25519\.multiply\(	umulh,adcs	mrs,msr,bl	X25519's ladder step (885 instructions): straight-line carry chains, no calls, no saved flags; its five points don't fit in registers, so stack operands are allowed (2026-12-23)
 BytesCrypto	X25519\.multiply\(	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	X25519's ladder: its only conditional branches are the bit counter's and the stack guard's, both b.ne (2026-12-23)
-BytesCrypto	Ed25519\.multiplyBase\(by:windows:\)	nobranch	b\.(lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	Ed25519 key generation and signing ([k]B for the secret seed scalar and nonce): only the public window counters and the stack guard branch, b.ne, and the first loop's exit, a b.eq on its counter (cmp #63) (review 2026-12-24)
-BytesCrypto	Ed25519\.multiplyBase\(by:windows:\)	cmeq.2d,and.16b,orr.16b	bl,blr	Ed25519 base-point windows: every entry of a window loaded and ANDed with a cmeq mask, no calls
+BytesCrypto	Ed25519\.multiplyBase\(by:comb:\)	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|tbz|tbnz	Ed25519 key generation and signing ([k]B for the secret seed scalar and nonce): only the public pass, block, and entry counters (b.ne, cbz, cbnz) and the stack guard (b.ne) branch, each looked at (2026-12-31, the comb)
+BytesCrypto	Ed25519\.multiplyBase\(by:comb:\)	cmeq.2d,bit.16b	bl,blr,tbz,tbnz	Ed25519's comb: every entry of a block loaded and kept or not by a cmeq mask, no calls
+BytesCrypto	JacobianPoint\.doubled\(times:\)	nobranch	b\.(ne|lo|hs|hi|ls|lt|ge|gt|le)|cbnz|tbz	Runs of doublings in the ladder over a secret scalar: only the count branches (cbz and tbnz on it at the start, b.eq)
+BytesCrypto	JacobianPoint\.doubled\(times:\)	-	mrs,msr,bl	Runs of doublings: carry chains without saved flags or calls (2026-12-31)
+BytesCrypto	JacobianPoint\.(doubled\b|addingAffine\()	none	.	The point formulas call nothing: the field's products are inlined (no loops in them, so no row can look for saved flags; 2026-12-31)
 Bytes	RawSpan\.firstByteOffset\(of:from:\)	vector128	bl,blr	Substring search: first and last bytes filtered 16 at a time, candidates checked by byte(at:) inline
 Bytes	static _ASCIIDigits\.checkedValue\(of:\)	ldrb	bl,blr	Decimal fields: digits loaded by byte(at:) inline, no calls
 Bytes	static _ASCIIDigits\.octalField\(	ldrb	bl,blr	Octal fields (tar, ar): byte(at:) inline, no calls

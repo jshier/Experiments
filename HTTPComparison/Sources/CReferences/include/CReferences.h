@@ -41,6 +41,8 @@ uint64_t cursed_responses(const char *bytes, size_t count, const size_t *offsets
 uint64_t llhttp_chunked(const char *bytes, size_t count, uint64_t *slices);
 /// The same in place, in `copy`, which it fills first (it moves the data down over the chunks' sizes).
 uint64_t pico_chunked(const char *bytes, size_t count, char *copy);
+/// The same from `bytes` straight into `copy`: one pass, which is this decoder's faster way.
+uint64_t cursed_chunked(const char *bytes, size_t count, char *copy);
 
 // MARK: - HPACK and QPACK
 

@@ -23,4 +23,11 @@ package extension QUICClientConnection {
 
     /// What the connection keeps for its streams, and may.
     var sendBuffer: (kept: Int, limit: Int) { (written &- released, sendBufferLimit) }
+
+    /// The memory that streams have for what they send, and what of it waits for the next that needs some.
+    var sendingMemory: (kept: Int, spare: Int) {
+        var kept = 0
+        for index in 0..<streams.count { kept += streams[index].send.capacity }
+        return (kept, rings.blocks.byteCount)
+    }
 }

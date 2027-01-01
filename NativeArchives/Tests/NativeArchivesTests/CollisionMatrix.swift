@@ -553,6 +553,15 @@ enum CollisionMatrix {
     /// One row: the extraction, then what it left, its counts, its progress, and its failures.
     static func run(_ row: String, _ format: CollisionFormat, _ kase: CollisionCase, _ mode: CollisionMode, archive: FilePath, rules: VolumeRules) async throws {
         var entries = entries(kase, format, trailed: mode != .beside)
+        // Which of two directories comes first is up to `7zz rn` (since 26.07 `docs` before `Docs`, whatever they were before), so it's read from the archive.
+        if format == .sevenZip {
+            let opened = try Archive.open(archive)
+            defer { opened.close() }
+            let stored = try await opened.catalog().filter { $0.kind == .directory }.map { Array($0.path.description.utf8) }
+            let directories = entries.filter { $0.contents == nil }
+            let places = try directories.map { try #require(stored.firstIndex(of: $0.path), "\(row): \(render($0.path, nil)) isn't in the archive") }
+            entries = Swift.zip(places, directories).sorted { $0.0 < $1.0 }.map(\.1) + entries.filter { $0.contents != nil }
+        }
         // Archive Utility's names: a ZIP's written decomposed (`decomposesNames`).
         if mode == .beside, format == .zip {
             entries = entries.map { CollisionEntry(path: VolumeRules.decomposed($0.path), contents: $0.contents) }

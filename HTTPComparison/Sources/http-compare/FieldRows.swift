@@ -220,6 +220,9 @@ private func hpackReads(_ written: UInt64, as sets: FieldSets) -> UInt64 {
     return sets.matches(decoded) ? 1 : 0
 }
 
+/// The encoders' row from stores made beforehand, whose names are already identified: no work that the others are spared, so it isn't ranked.
+private let namesKnown = "HTTPBytes, names identified before (not ranked)"
+
 private func hpackRow(_ name: String, _ sets: Lazy<FieldSets>, count: Int, encoded: (() -> [[UInt8]])? = nil) -> [Row] {
     func text(_ sets: FieldSets) -> (blocks: Fixed<UInt8>, ends: Fixed<Int>) {
         if let blocks = encoded?() {
@@ -251,15 +254,16 @@ private func hpackRow(_ name: String, _ sets: Lazy<FieldSets>, count: Int, encod
             let rivals: [(String, Encode)] = [("cursed-http", cursed_encode), ("ls-hpack", lshpack_encode), ("loona-hpack", { text, offsets, ends, count, out, capacity, blockEnds in
                 unsafe loona_encode(text, offsets, ends, count, out, capacity, blockEnds)
             }), ("httlib-hpack", httlib_encode)]
-            var runs: [(String, () -> UInt64)] = [("HTTPBytes", { hpackEncode(sets.stores, &hpackEncoder.value) }), ("HTTPBytes from text", { hpackEncodeText(sets, &hpackEncoder.value) }),
-                                                  ("HTTPBytes, store made too", { hpackEncodeStored(sets, &hpackEncoder.value) })]
+            // From the same text as the others first: what counts. (The rivals that take fields of their own, nghttp2, get them made beforehand, pointing into that text.)
+            var runs: [(String, () -> UInt64)] = [("HTTPBytes from text", { hpackEncodeText(sets, &hpackEncoder.value) }),
+                                                  ("HTTPBytes, store made too", { hpackEncodeStored(sets, &hpackEncoder.value) }), (namesKnown, { hpackEncode(sets.stores, &hpackEncoder.value) })]
             runs.append(("nghttp2", { unsafe nghttp2_encode(sets.nghttp2Fields, sets.setEnds.start, count, output.start, output.count, blockEnds.start) }))
             for (name, encode) in rivals {
                 runs.append((name, {
                     unsafe encode(sets.text.characters, sets.offsets.start, sets.setEnds.start, count, output.start, output.count, blockEnds.start)
                 }))
             }
-            return runs.map { name, run in Contestant(name, run: run, answer: { hpackReads(run(), as: sets) }, remark: { "writes \(run()) bytes" }) }
+            return runs.map { name, run in Contestant(name, isRanked: name != namesKnown, run: run, answer: { hpackReads(run(), as: sets) }, remark: { "writes \(run()) bytes" }) }
         },
     ]
 }
@@ -480,8 +484,8 @@ private func qpackEncodeRow(_ name: String, _ sets: Lazy<FieldSets>, count: Int,
                 return written
             }))
         }
-        let owns = [("HTTPBytes", own), ("HTTPBytes from text", { qpackEncodeText(sets, &encoder.value) })].map { name, run in
-            Contestant(name, run: run, answer: { run() > 0 ? qpackReads(qpackJoined(count: count), as: sets) : 0 }, remark: { "writes \(run()) bytes" })
+        let owns = [("HTTPBytes from text", { qpackEncodeText(sets, &encoder.value) }), (namesKnown, own)].map { name, run in
+            Contestant(name, isRanked: name != namesKnown, run: run, answer: { run() > 0 ? qpackReads(qpackJoined(count: count), as: sets) : 0 }, remark: { "writes \(run()) bytes" })
         }
         return owns + rivals.map { name, run in
             Contestant(name, run: run, answer: {

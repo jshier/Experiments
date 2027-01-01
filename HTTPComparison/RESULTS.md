@@ -111,4 +111,4 @@ picohttpparser dd573d8, llhttp 9.5.0, cursed-http 5e10ca8, httparse 1.10.1, hpar
 
 ### Left out
 
-cursed-http's decoder of chunked bodies and its HTTP/3 client, quiche's connection (it needs BoringSSL), and servers of any kind.
+cursed-http's decoder of chunked bodies (in the rows since 2026-12-30, after these tables) and its HTTP/3 client, quiche's connection (it needs BoringSSL), and servers of any kind.

@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesCrypto
+internal import CAWSLC
 internal import CCryptoBoringSSL
 internal import CommonCrypto
 internal import Crypto
@@ -8,7 +9,10 @@ internal import CryptoKit
 internal import Foundation
 
 /// AES-128 or AES-256 in counter mode (a 96-bit nonce and a 32-bit big-endian counter from 0, so every library's counter
-/// layout agrees: none carries past 32 bits here): `output` holds the ciphertext.
+/// layout agrees: none carries past 32 bits here): `output` holds the ciphertext. Two kinds of row, each the same work
+/// for everybody in it: `run`, a message under a new key, its schedule made in the call, and `runKeyKept`, under a key
+/// whose schedule was made before. (Until 2026-12-30 one row had both: Bytes' and BoringSSL's keys kept, CommonCrypto's
+/// and swift-crypto's schedules made every time.)
 public final class AESCTRContest: @unchecked Sendable {
     public let keyBits: Int
     public let size: Int
@@ -21,6 +25,10 @@ public final class AESCTRContest: @unchecked Sendable {
     let aes: BytesCrypto.AES
     var boringKey = AES_KEY()
     let boringCounter = Buffer(count: 16), boringStream = Buffer(count: 16)
+    let awsSchedule = Buffer(count: awslc_aes_schedule_count())
+    /// CommonCrypto's cryptor for `runKeyKept`: it runs on from message to message, since nothing takes one in counter mode back to a counter
+    /// (`CCCryptorReset` returns `kCCUnimplemented`, and does nothing).
+    let runningCryptor: CCCryptorRef
     let swiftCryptoKey: Crypto.SymmetricKey
     let swiftCryptoNonce: Crypto.AES._CTR.Nonce
     public let output: Buffer
@@ -36,38 +44,51 @@ public final class AESCTRContest: @unchecked Sendable {
         ivBytes = seededBytes(12, seed: 43) + [0, 0, 0, 0]
         iv = Buffer(ivBytes)
         aes = BytesCrypto.AES(key: key.span(keyBits / 8))
-        _ = AES_set_encrypt_key(key.typed, UInt32(keyBits), &boringKey)
+        precondition(AES_set_encrypt_key(key.typed, UInt32(keyBits), &boringKey) == 0)
+        precondition(awslc_aes_set_encrypt_key(awsSchedule.base, key.typed, Int32(keyBits)) == 1)
+        runningCryptor = Self.makeCryptor(key: key, byteCount: keyBits / 8, iv: iv)
         swiftCryptoKey = Crypto.SymmetricKey(data: keyBytes)
         swiftCryptoNonce = try! Crypto.AES._CTR.Nonce(nonceBytes: ivBytes)
         output = Buffer(count: size)
     }
 
-    public var ciphertext: [UInt8] { output.bytes(size) }
-    public var implementations: [Implementation] { [.bytes, .commonCrypto, .boringSSL, .swiftCrypto] }
+    deinit { CCCryptorRelease(runningCryptor) }
 
+    private static func makeCryptor(key: Buffer, byteCount: Int, iv: Buffer) -> CCCryptorRef {
+        var cryptor: CCCryptorRef?
+        precondition(CCCryptorCreateWithMode(
+            CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding), iv.base, key.base, byteCount,
+            nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE), &cryptor
+        ) == kCCSuccess)
+        return cryptor!
+    }
+
+    public var ciphertext: [UInt8] { output.bytes(size) }
+    /// Those of `run`.
+    public var implementations: [Implementation] { [.bytes, .commonCrypto, .boringSSL, .awsLC, .swiftCrypto] }
+    /// Those of `runKeyKept`: swift-crypto has no call that takes a schedule.
+    public static let keyKeepers: [Implementation] = [.bytes, .commonCrypto, .boringSSL, .awsLC]
+
+    /// The message under a new key: the schedule, the message, and whatever is made for them.
     @inline(never)
     public func run(_ implementation: Implementation) -> UInt8 {
         switch implementation {
         case .bytes:
-            var counter = BytesCrypto.AES.Counter(bigEndian32BitCounterIn: iv.span(16))
-            var out = output.mutableSpan(size)
-            aes.counterMode(message.span(size), into: &out, counter: &counter)
+            encrypt(with: BytesCrypto.AES(key: key.span(keyBits / 8)))
         case .commonCrypto:
-            // A cryptor per message, as a one-shot caller makes (CommonCrypto has no one-shot CTR).
-            var cryptor: CCCryptorRef?
-            _ = CCCryptorCreateWithMode(
-                CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding), iv.base, key.base, keyBits / 8,
-                nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE), &cryptor
-            )
-            var moved = 0
-            _ = CCCryptorUpdate(cryptor, message.base, size, output.base, size, &moved)
+            // CommonCrypto has no one-shot CTR.
+            let cryptor = Self.makeCryptor(key: key, byteCount: keyBits / 8, iv: iv)
+            encrypt(with: cryptor)
             CCCryptorRelease(cryptor)
         case .boringSSL:
-            // The counter and keystream block in fixture memory: arrays made here cost two mallocs a call (the row's
-            // earlier "Malloc 2"), harness work the others don't pay.
-            boringCounter.base.copyMemory(from: iv.base, byteCount: 16)
-            var used: UInt32 = 0
-            AES_ctr128_encrypt(message.typed, output.typed, size, &boringKey, boringCounter.typed, boringStream.typed, &used)
+            var schedule = AES_KEY()
+            precondition(AES_set_encrypt_key(key.typed, UInt32(keyBits), &schedule) == 0)
+            encrypt(with: &schedule)
+        case .awsLC:
+            withUnsafeTemporaryAllocation(byteCount: awsSchedule.count, alignment: 16) { schedule in
+                precondition(awslc_aes_set_encrypt_key(schedule.baseAddress!, key.typed, Int32(keyBits)) == 1)
+                awslc_aes_ctr(schedule.baseAddress!, message.typed, output.typed, size, iv.typed)
+            }
         case .swiftCrypto:
             let ciphertext = try! Crypto.AES._CTR.encrypt(messageData, using: swiftCryptoKey, nonce: swiftCryptoNonce)
             ciphertext.withUnsafeBytes { output.pointer.copyMemory(from: $0) }
@@ -75,6 +96,40 @@ public final class AESCTRContest: @unchecked Sendable {
             preconditionFailure("no AES-CTR")
         }
         return output.first
+    }
+
+    /// The message under the key kept: every call from the same counter, but CommonCrypto's, which goes on where its last one ended.
+    @inline(never)
+    public func runKeyKept(_ implementation: Implementation) -> UInt8 {
+        switch implementation {
+        case .bytes: encrypt(with: aes)
+        case .commonCrypto: encrypt(with: runningCryptor)
+        case .boringSSL: encrypt(with: &boringKey)
+        case .awsLC: awslc_aes_ctr(awsSchedule.base, message.typed, output.typed, size, iv.typed)
+        case .cryptoKit, .security, .swiftCrypto: preconditionFailure("no AES-CTR with a key kept")
+        }
+        return output.first
+    }
+
+    @inline(__always)
+    private func encrypt(with aes: borrowing BytesCrypto.AES) {
+        var counter = BytesCrypto.AES.Counter(bigEndian32BitCounterIn: iv.span(16))
+        var out = output.mutableSpan(size)
+        aes.counterMode(message.span(size), into: &out, counter: &counter)
+    }
+
+    @inline(__always)
+    private func encrypt(with cryptor: CCCryptorRef) {
+        var moved = 0
+        precondition(CCCryptorUpdate(cryptor, message.base, size, output.base, size, &moved) == kCCSuccess && moved == size)
+    }
+
+    /// The counter and keystream block in fixture memory: arrays made here cost two mallocs a call, harness work the others don't pay.
+    @inline(__always)
+    private func encrypt(with schedule: inout AES_KEY) {
+        boringCounter.base.copyMemory(from: iv.base, byteCount: 16)
+        var used: UInt32 = 0
+        AES_ctr128_encrypt(message.typed, output.typed, size, &schedule, boringCounter.typed, boringStream.typed, &used)
     }
 
     /// Bytes' multi-core form, in place over `output` (each run encrypts what the last left: the same work).
@@ -101,6 +156,15 @@ public enum AEADAlgorithm: String, CaseIterable, Sendable {
         case .chaCha20Poly1305: EVP_aead_chacha20_poly1305()
         }
     }
+
+    var awsAEAD: awslc_aead {
+        switch self {
+        case .aes128GCM: awslc_aes_128_gcm
+        case .aes192GCM: awslc_aes_192_gcm
+        case .aes256GCM: awslc_aes_256_gcm
+        case .chaCha20Poly1305: awslc_chacha20_poly1305
+        }
+    }
 }
 
 /// One AEAD message: sealed in place (core rows) or by each library's one-shot call (API rows), and opened from a
@@ -121,6 +185,7 @@ public final class AEADContest: @unchecked Sendable {
     let aesGCM: BytesCrypto.AESGCM
     let chaCha: BytesCrypto.ChaCha20Poly1305
     let boring: UnsafeMutablePointer<EVP_AEAD_CTX>
+    let aws: UnsafeMutableRawPointer
     let cryptoKitKey: CryptoKit.SymmetricKey
     let swiftCryptoKey: Crypto.SymmetricKey
     /// The sealed message (BoringSSL's), for the open rows.
@@ -147,6 +212,7 @@ public final class AEADContest: @unchecked Sendable {
         aesGCM = BytesCrypto.AESGCM(key: key.span.bytes)
         chaCha = BytesCrypto.ChaCha20Poly1305(key: seededBytes(32, seed: 53).span.bytes)
         boring = key.withUnsafeBufferPointer { EVP_AEAD_CTX_new(algorithm.boringAEAD, $0.baseAddress, $0.count, 16)! }
+        aws = awslc_aead_new(algorithm.awsAEAD, key, key.count)
         cryptoKitKey = CryptoKit.SymmetricKey(data: keyBytes)
         swiftCryptoKey = Crypto.SymmetricKey(data: keyBytes)
         work = Buffer(count: size + 16)
@@ -163,7 +229,10 @@ public final class AEADContest: @unchecked Sendable {
         sealedTagData = Data(sealedTag)
     }
 
-    deinit { EVP_AEAD_CTX_free(boring) }
+    deinit {
+        EVP_AEAD_CTX_free(boring)
+        awslc_aead_free(aws)
+    }
 
     /// The ciphertext and tag a seal wrote (`work` for in-place sealing; the tag in `tag`).
     public var sealedOutput: [UInt8] { work.bytes(size) + tag.bytes(16) }
@@ -172,7 +241,7 @@ public final class AEADContest: @unchecked Sendable {
     public var openedOutput: [UInt8] { work.bytes(size) }
     public var expectedPlaintext: [UInt8] { plaintext }
 
-    public var implementations: [Implementation] { [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] }
+    public static let implementations: [Implementation] = [.bytes, .cryptoKit, .boringSSL, .awsLC, .swiftCrypto]
 
     /// The plaintext into `work`, for a seal to start from (tests; a timed seal runs over whatever `work` holds).
     public func resetPlaintext() { work.set(plaintext) }
@@ -185,8 +254,15 @@ public final class AEADContest: @unchecked Sendable {
         switch implementation {
         case .bytes: sealWithBytes()
         case .boringSSL: sealWithBoringSSL()
+        case .awsLC: sealWithAWSLC()
         default: sealWithAPI(implementation)
         }
+    }
+
+    @inline(never)
+    private func sealWithAWSLC() -> UInt8 {
+        precondition(awslc_aead_seal(aws, work.typed, size, nonce.typed, aad.typed, aadSize, tag.typed) == 1)
+        return tag.first
     }
 
     @inline(never)
@@ -203,7 +279,7 @@ public final class AEADContest: @unchecked Sendable {
     @inline(never)
     private func sealWithBoringSSL() -> UInt8 {
         var length = 0
-        _ = EVP_AEAD_CTX_seal(boring, work.typed, &length, size + 16, nonce.typed, 12, work.typed, size, aad.typed, aadSize)
+        precondition(EVP_AEAD_CTX_seal(boring, work.typed, &length, size + 16, nonce.typed, 12, work.typed, size, aad.typed, aadSize) == 1)
         UnsafeMutableRawBufferPointer(rebasing: tag.pointer[0..<16]).copyMemory(from: UnsafeRawBufferPointer(rebasing: work.pointer[size..<(size + 16)]))
         return tag.first
     }
@@ -231,7 +307,7 @@ public final class AEADContest: @unchecked Sendable {
                 let box = try! Crypto.AES.GCM.seal(message, using: swiftCryptoKey, nonce: try! Crypto.AES.GCM.Nonce(data: nonceBytes), authenticating: aadData)
                 store(box.ciphertext, box.tag)
             }
-        case .bytes, .boringSSL, .security, .commonCrypto:
+        case .bytes, .boringSSL, .awsLC, .security, .commonCrypto:
             preconditionFailure("no AEAD of this kind")
         }
         return tag.first
@@ -251,8 +327,14 @@ public final class AEADContest: @unchecked Sendable {
         return switch implementation {
         case .bytes: openWithBytes()
         case .boringSSL: openWithBoringSSL()
+        case .awsLC: openWithAWSLC()
         default: openWithAPI(implementation)
         }
+    }
+
+    @inline(never)
+    private func openWithAWSLC() -> UInt8 {
+        UInt8(awslc_aead_open(aws, work.typed, size, nonce.typed, aad.typed, aadSize, sealed.typed + size))
     }
 
     @inline(never)
@@ -308,7 +390,7 @@ public final class AEADContest: @unchecked Sendable {
             }
             opened.withUnsafeBytes { if $0.count > 0 { work.pointer.copyMemory(from: $0) } }
             return 1
-        case .bytes, .boringSSL, .security, .commonCrypto:
+        case .bytes, .boringSSL, .awsLC, .security, .commonCrypto:
             preconditionFailure("no AEAD of this kind")
         }
     }
@@ -395,13 +477,13 @@ public final class AESCBCContest: @unchecked Sendable {
             var out = output.mutableSpan(size)
             decryptor.decrypt(ciphertext.span(size), into: &out)
         case .commonCrypto:
-            CCCryptorReset(cryptor, iv.base)
             var moved = 0
-            _ = CCCryptorUpdate(cryptor, ciphertext.base, size, output.base, size, &moved)
+            precondition(CCCryptorReset(cryptor, iv.base) == kCCSuccess)
+            precondition(CCCryptorUpdate(cryptor, ciphertext.base, size, output.base, size, &moved) == kCCSuccess && moved == size)
         case .boringSSL:
             boringIV.base.copyMemory(from: iv.base, byteCount: 16)
             AES_cbc_encrypt(ciphertext.typed, output.typed, size, &boringKey, boringIV.typed, AES_DECRYPT)
-        case .cryptoKit, .security, .swiftCrypto:
+        case .cryptoKit, .security, .swiftCrypto, .awsLC:
             preconditionFailure("no AES-CBC of whole blocks")
         }
         return output.first
@@ -452,7 +534,7 @@ public final class HeaderProtectionContest: @unchecked Sendable {
             output.pointer[4] = UInt8(truncatingIfNeeded: mask &>> 32)
         case .commonCrypto:
             var moved = 0
-            _ = CCCryptorUpdate(cryptor, sample.base, 16, scratch.base, 16, &moved)
+            precondition(CCCryptorUpdate(cryptor, sample.base, 16, scratch.base, 16, &moved) == kCCSuccess && moved == 16)
             output.base.copyMemory(from: scratch.base, byteCount: 5)
         case .boringSSL:
             // As BoringSSL's own QUIC code does: one block, or five zeros encrypted from the sample's counter and nonce.
@@ -463,7 +545,7 @@ public final class HeaderProtectionContest: @unchecked Sendable {
                 let counter = UInt32(littleEndian: sample.base.load(as: UInt32.self))
                 CRYPTO_chacha_20(output.typed, zeros.typed, 5, key.typed, sample.typed + 4, counter)
             }
-        case .cryptoKit, .security, .swiftCrypto:
+        case .cryptoKit, .security, .swiftCrypto, .awsLC:
             preconditionFailure("no header protection")
         }
         return output.first
@@ -498,12 +580,12 @@ public final class ScryptContest: @unchecked Sendable {
     public func run(_ implementation: Implementation) -> UInt8 {
         switch implementation {
         case .bytes:
-            var room = scratch.mutableSpan(scratch.count)
-            var out = output.mutableSpan(32)
-            try! BytesCrypto.Scrypt.deriveKey(
-                password: passwordBuffer.span(password.count), salt: saltBuffer.span(salt.count), cost: cost, blockSize: 8, parallelism: parallelism,
-                lanes: lanes, scratch: &room, into: &out
-            )
+            // The others make their memory (16 MB, and its page faults) in every call and have no call that takes the caller's: so does this row. With the
+            // memory kept: `runMemoryKept`.
+            withUnsafeTemporaryAllocation(byteCount: scratch.count, alignment: 64) { memory in
+                var room = MutableRawSpan(_unsafeBytes: memory)
+                derive(scratch: &room)
+            }
         case .boringSSL:
             precondition(EVP_PBE_scrypt(
                 passwordBuffer.base.assumingMemoryBound(to: CChar.self), password.count, saltBuffer.typed, salt.count, UInt64(cost), 8,
@@ -514,9 +596,25 @@ public final class ScryptContest: @unchecked Sendable {
                 from: passwordData, salt: saltData, outputByteCount: 32, rounds: cost, blockSize: 8, parallelism: parallelism, maxMemory: 1 << 31
             )
             key.withUnsafeBytes { output.pointer.copyMemory(from: $0) }
-        case .cryptoKit, .security, .commonCrypto:
+        case .cryptoKit, .security, .commonCrypto, .awsLC:
             preconditionFailure("no scrypt")
         }
         return output.first
+    }
+
+    /// Bytes with memory made once.
+    @inline(never)
+    public func runMemoryKept() -> UInt8 {
+        var room = scratch.mutableSpan(scratch.count)
+        derive(scratch: &room)
+        return output.first
+    }
+
+    private func derive(scratch: inout MutableRawSpan) {
+        var out = output.mutableSpan(32)
+        try! BytesCrypto.Scrypt.deriveKey(
+            password: passwordBuffer.span(password.count), salt: saltBuffer.span(salt.count), cost: cost, blockSize: 8, parallelism: parallelism,
+            lanes: lanes, scratch: &scratch, into: &out
+        )
     }
 }

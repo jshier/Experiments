@@ -226,6 +226,11 @@ BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_ext8(bytes_crypto_u8x16 a, bytes_cr
     return (bytes_crypto_u8x16)vextq_u8((uint8x16_t)a, (uint8x16_t)b, 8);
 }
 
+/// `ext` by 12: the last 4 bytes of a, then the first 12 of b.
+BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_ext12(bytes_crypto_u8x16 a, bytes_crypto_u8x16 b) {
+    return (bytes_crypto_u8x16)vextq_u8((uint8x16_t)a, (uint8x16_t)b, 12);
+}
+
 /// `trn1`: words 0 of `a` and `b`, then words 2 of both (Swift's lanes, picked one by one, compiled to a lane insert each).
 BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_trn1_words(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
     return (bytes_crypto_u32x4)vtrn1q_u32((uint32x4_t)a, (uint32x4_t)b);

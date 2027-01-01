@@ -26,6 +26,8 @@ BytesCompression	BrotliFragmentEncoder\.createCommands[46]\(	-	blr	Brotli qualit
 BytesCompression	BrotliFragmentEncoder\.writeCommands\(	-	blr,bl	Brotli quality 1 fragment command writer: no calls (scalar: the bit writer's shifts and ORs are a serial chain)
 BytesCompression	BZip2Stream\.decodeSymbols\(	tbl,cmhi,bsl	bl,blr	bzip2 symbol loop: the front register's tbl pick, moves past it in one fixed shape (cmhi, bsl), no calls in the innermost loop (the outer group loop calls decodeGroupCarefully near the input's end, by design)
 BytesCompression	BZip2Stream\.decodeSymbolsResumably\(	tbl,cmhi,bsl	bl,blr	bzip2 streaming symbol loop (as decodeSymbols): the front register's tbl pick, moves past it in one fixed shape (cmhi, bsl), no calls in the innermost loop
+BytesCompression	LZ4Decoder\.decodeBlock\(	vector128,ldr,str	-	LZ4 long literals and matches: 16-byte moves, 64 a step
+BytesCompression	LZ4Decoder\.decodeBlock\(	-	blr	LZ4 sequence loop: no indirect calls
 BytesCompression	LHADecoder\.decodeSymbols\(	vector128,ldr,str	-	LHA match copies: 16-byte moves
 BytesCompression	LHADecoder\.decodeSymbols\(	-	blr	LHA symbol loop: no indirect calls
 BytesCompression	LHADecoder\.decodeShortBlock\(	-	blr	LHA short blocks: no indirect calls
@@ -61,3 +63,4 @@ BytesCompression	MessageTables\.(build|buildWithPairs|addPairs)\(	-	blr,sdiv,udi
 BytesCompression	InflateStream\.decodeSymbolsNoting\(	vector128	blr,udiv	DEFLATE symbol loop that notes matches (ParallelInflater): match copies of 16 bytes, no indirect calls
 BytesCompression	MatchNotes\.replay\(	vector128	bl,blr,ldrb,strb	Matches copied again: 16 bytes at a time, exact ends by a mask, no calls
 BytesCompression	BlockSearch\.candidate\(	-	bl,blr,ldrb,udiv	The search for blocks: 48 bit positions at once in one register (scalar: a word is the vector), no calls
+BytesCompression	DeflateCompressor\.parse(Lazy|Greedy)	none	longestMatch|skip|memcpy	DEFLATE parsers: searching and inserting inlined (as calls they cost 7% at level 6), no copy of the 259-byte length table a match

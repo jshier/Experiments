@@ -36,6 +36,7 @@ impl H3Client {
         let mut config = quinn::ClientConfig::new(Arc::new(tls));
         let mut transport = quinn::TransportConfig::default();
         transport.stream_receive_window((32u32 << 20).into()).receive_window((64u32 << 20).into()).send_window(16 << 20);
+        // (It sends no more than 1,452 bytes. With `MtuDiscoveryConfig::upper_bound` at 9,216 its transfers from nginx stall until they time out, 2026-12-30.)
         config.transport_config(Arc::new(transport));
         endpoint.set_default_client_config(config);
         drop(guard);

@@ -7,7 +7,7 @@ import Foundation
 
 // LZ4, LZFSE, and LZVN decoding: Bytes' `LZ4Decoder`, `LZFSEDecoder`, and `LZVNDecoder` against Apple's
 // Compression (`COMPRESSION_LZ4_RAW`, `COMPRESSION_LZ4`, `COMPRESSION_LZFSE`, and raw LZVN, the undocumented
-// algorithm 0x900; only where Compression is: elsewhere only the LZVN decoder's row), single-threaded,
+// algorithm 0x900; only where Compression is: elsewhere only the LZVN decoder's row), and raw LZ4 against liblz4, single-threaded,
 // one call each, whole stream into an exactly sized buffer. (The lzfse reference's decoders were compared here until
 // 2026-11-19, then removed: RESULTS-lz4-lzfse.md has the last comparison and how to build it again.)
 //
@@ -120,6 +120,9 @@ func registerLZBenchmarks() {
             }
             register("LZ4 raw decode \(sample.label): Compression", configuration: configuration, fixture, check: check) { f in
                 appleLZ4Raw.value.decompress(f.lz4Raw, into: &f.output)
+            }
+            register("LZ4 raw decode \(sample.label): liblz4", configuration: configuration, fixture, check: check) { f in
+                LibLZ4.decompress(f.lz4Raw, into: &f.output)
             }
             register("LZ4 framed decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
                 lz4DecodeFramed(f.lz4, into: &f.output)

@@ -1,0 +1,140 @@
+#!/bin/bash
+# bench-rivals — a suite's rows against their rivals, in turns: every row whose name has the form "WHAT: WHO" and somebody else's beside it, over several rounds, each row in a
+# process of its own, the order of WHOs another one each round. For results that are quoted; for old against new there's bench-table.
+#
+# usage: Tools/bench-rivals [--rounds N] [--ours REGEX] [--raw FILE] [--list] PACKAGE TARGET [FILTER] [-- SWIFT-BUILD-OPTIONS…]
+#
+#   PACKAGE        a package with a Benchmarks package in it (`Bytes`), or one with its suites inside (`CryptoComparison`)
+#   TARGET         the suite
+#   FILTER         a regular expression for WHAT, all of it (default: everything)
+#   --rounds N     how often (default 3)
+#   --ours REGEX   which WHOs are ours, from their start (default: Bytes)
+#   --raw FILE     every round's medians too: round, what, who, metric, value
+#   --list         only what would run, in the first round's order
+#   -- OPTIONS     another build: `-- --traits Portable --scratch-path .build-portable`
+#
+# The suite is built once, and then its program runs without the package plugin, which takes seconds each time. Rows named "Allocations: …" and rows with nobody else's
+# beside them are left out. A row that fails, or gives nothing, stops the run.
+#
+# Output, tab-separated, by what's compared, the fastest first: what, who, median of the rounds' medians of cycles, how far those are apart in percent (largest over smallest),
+# the same of the time in ns, the median of instructions, and for ours a verdict each by cycles and by time: "won", "lost", or "tie" (closer than either one's rounds are
+# apart), its value over the best other's, and whose that is. Values are of a measured iteration: only their ratios mean anything here.
+#
+# examples:
+#   Tools/bench-rivals CryptoComparison CryptoComparisonBenchmarks > crypto.tsv
+#   Tools/bench-rivals --rounds 5 Bytes Base64Benchmarks 'Decode .*' | column -t -s $'\t'
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+rounds=3 ours='Bytes' raw='' listing=no
+while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+        --rounds) need_value "$@"; need_number "$1" "$2"; rounds="$2"; shift 2 ;;
+        --ours) need_value "$@"; ours="$2"; shift 2 ;;
+        --raw) need_value "$@"; raw="$2"; shift 2 ;;
+        --list) listing=yes; shift ;;
+        -h | --help) usage ;;
+        *) die "unknown option $1" ;;
+    esac
+done
+[[ $# -ge 2 ]] || usage 2
+[[ $rounds -ge 1 ]] || die "--rounds needs one at least"
+directory="$EXPERIMENTS_DIR/$1/Benchmarks" target="$2"
+[[ -f "$directory/Package.swift" ]] || directory="$EXPERIMENTS_DIR/$1"
+[[ -f "$directory/Package.swift" ]] || die "no package in $directory"
+shift 2
+filter='.*'
+if [[ $# -gt 0 && "$1" != -- ]]; then filter="$1"; shift; fi
+if [[ $# -gt 0 ]]; then
+    [[ "$1" == -- ]] || usage 2
+    shift
+fi
+[[ -z "$raw" || "$raw" == /* ]] || raw="$PWD/$raw"
+cd "$directory" || exit 2
+scratch_dir
+
+# The tool that runs a suite's rows is built with it: one of another version of package-benchmark waits forever.
+for product in BenchmarkTool "$target"; do
+    swift build -c release -j "${BENCH_JOBS:-8}" --product "$product" "$@" > "$SCRATCH/build" 2>&1 || { grep -E 'error:' "$SCRATCH/build" | cut -c1-500 >&2; die "$product doesn't build"; }
+done
+products="$(swift build -c release --show-bin-path "$@")" || die "no products"
+bench() {
+    "$products/BenchmarkTool" --baseline-storage-path "$SCRATCH" --grouping benchmark --targets "$target" --benchmark-executable-paths "$products/$target" --no-progress "$@"
+}
+
+bench --command list --format text > "$SCRATCH/listed" 2>&1 || { tail -5 "$SCRATCH/listed" >&2; die "$target doesn't list its rows"; }
+# What runs: "round, what, who". Registration's order is the tool's own, by name.
+OURS="$ours" FILTER="$filter" ROUNDS="$rounds" perl -ne '
+    BEGIN { our (%who, @what); }
+    chomp; s/\e\[[0-9;]*m//g; s/^\s+|\s+$//g;
+    next if /^Allocations:/ || !/^(.+?): (.+)$/;
+    my ($what, $who) = ($1, $2); next unless $what =~ /^(?:$ENV{FILTER})$/;
+    push @what, $what unless $who{$what}; push @{$who{$what}}, $who;
+    END {
+        @what = grep { my @of = @{$who{$_}}; my $mine = grep { /^(?:$ENV{OURS})/ } @of; $mine > 0 && $mine < @of } @what;
+        for my $round (1 .. $ENV{ROUNDS}) {
+            for my $i (0 .. $#what) {
+                my @of = @{$who{$what[$i]}}; my $first = ($round - 1 + $i) % @of;
+                # (In every other round those after the first go backwards, so that nobody always follows the same one.)
+                my @turn = (@of[$first .. $#of], @of[0 .. $first - 1]); @turn = ($turn[0], reverse @turn[1 .. $#turn]) if $round % 2 == 0;
+                print "$round\t$what[$i]\t$_\n" for @turn;
+            }
+        }
+    }' "$SCRATCH/listed" > "$SCRATCH/plan"
+[[ -s "$SCRATCH/plan" ]] || { note "no row with a rival matches '$filter'"; exit 1; }
+if [[ $listing == yes ]]; then awk -F'\t' '$1 == 1 { print $2 "\t" $3 }' "$SCRATCH/plan"; exit 0; fi
+
+count="$(wc -l < "$SCRATCH/plan" | tr -d ' ')"
+note "$("$EXPERIMENTS_DIR/Tools/machine" --line)"
+note "$((count / rounds)) rows, $rounds rounds"
+: > "$SCRATCH/all"
+done=0
+started=$SECONDS
+while IFS=$'\t' read -r round what who <&3; do
+    name="$what: $who"
+    pattern="$(NAME="$name" perl -e '$_ = $ENV{NAME}; s/([\\.*+?()\[\]{}|^\$])/\\$1/g; print')"
+    rm -rf "$SCRATCH/row" && mkdir "$SCRATCH/row"
+    bench --command run --format influx --path "$SCRATCH/row" --filter "$pattern" > "$SCRATCH/out" 2>&1 || { tail -5 "$SCRATCH/out" >&2; die "$name failed"; }
+    # (Names with commas are in quotes. The units beside the values are only those of the printed table: they are plain counts, and nanoseconds.)
+    lines="$(cat "$SCRATCH/row"/*.csv 2> /dev/null | ROUND="$round" WHAT="$what" WHO="$who" perl -ne '
+        next unless /^[^#,][^,]*(?:,[^,]*){5},([^,]*),([^,]*),(?:"((?:[^"]|"")*)"|([^,]*)),50\.0,([^,]*),/;
+        my ($metric, $row, $value) = ($1, $3 // $4, $5); $row =~ s/""/"/g;
+        print join("\t", @ENV{qw(ROUND WHAT WHO)}, $metric, $value), "\n" if $row eq "$ENV{WHAT}: $ENV{WHO}"' || true)"
+    [[ -n "$lines" ]] || { tail -5 "$SCRATCH/out" >&2; die "$name gave nothing"; }
+    printf '%s\n' "$lines" >> "$SCRATCH/all"
+    done=$((done + 1))
+    if [[ $((done % 100)) -eq 0 ]]; then note "$done of $count, $((SECONDS - started)) s"; fi
+done 3< "$SCRATCH/plan"
+note "$count rows in $((SECONDS - started)) s"
+[[ -z "$raw" ]] || cp "$SCRATCH/all" "$raw"
+
+printf 'what\twho\tcycles\tapart %%\ttime, ns\tapart %%\tinstructions\tby cycles\tby time\n'
+OURS="$ours" perl -F'\t' -lane '
+    push @what, $F[1] unless $of{$F[1]}; my $kind = $F[3] =~ /^Cycles/ ? "cycles" : $F[3] =~ /^Instructions/ ? "instructions" : $F[3] =~ /wall/ ? "time" : next;
+    push @{$of{$F[1]}{$F[2]}{$kind}}, $F[4];
+    sub median { my @v = sort { $a <=> $b } @_; @v % 2 ? $v[$#v / 2] : ($v[@v / 2 - 1] + $v[@v / 2]) / 2 }
+    sub apart { my @v = sort { $a <=> $b } @_; $v[0] > 0 ? 100 * ($v[-1] / $v[0] - 1) : 0 }
+    END {
+        for my $what (@what) {
+            my %rows;
+            for my $who (keys %{$of{$what}}) {
+                my $row = $of{$what}{$who};
+                $rows{$who} = { map { $_ => [median(@{$row->{$_}}), apart(@{$row->{$_}})] } keys %$row };
+            }
+            my $by = (grep { !$rows{$_}{cycles} } keys %rows) ? "time" : "cycles";
+            for my $who (sort { $rows{$a}{$by}[0] <=> $rows{$b}{$by}[0] || $a cmp $b } keys %rows) {
+                my @verdicts = ("", "");
+                if ($who =~ /^(?:$ENV{OURS})/) {
+                    @verdicts = map {
+                        my $kind = $_; my ($best) = sort { $rows{$a}{$kind}[0] <=> $rows{$b}{$kind}[0] } grep { !/^(?:$ENV{OURS})/ && $rows{$_}{$kind} } keys %rows;
+                        my $mine = $rows{$who}{$kind};
+                        if (!$mine || !$best || $rows{$best}{$kind}[0] <= 0) { "-" } else {
+                            my $ratio = $mine->[0] / $rows{$best}{$kind}[0]; my ($spread) = sort { $b <=> $a } $mine->[1], $rows{$best}{$kind}[1];
+                            sprintf "%s %.3f %s", 100 * abs($ratio - 1) <= $spread ? "tie" : $ratio < 1 ? "won" : "lost", $ratio, $best;
+                        }
+                    } qw(cycles time);
+                }
+                print join "\t", $what, $who, (map { my $v = $rows{$who}{$_}; $v ? (sprintf("%.0f", $v->[0]), sprintf("%.1f", $v->[1])) : ("-", "-") } qw(cycles time)),
+                    $rows{$who}{instructions} ? sprintf("%.0f", $rows{$who}{instructions}[0]) : "-", @verdicts;
+            }
+        }
+    }' "$SCRATCH/all"

@@ -25,7 +25,7 @@ import Testing
     func rsaSigningRowsVerify(bits: Int) {
         let contest = RSASignContest(bits: bits)
         for operation in RSASignOperation.allCases {
-            for implementation in [Implementation.bytes, .security, .boringSSL, .swiftCrypto] {
+            for implementation in RSASignContest.implementations {
                 #expect(contest.ourVerification(of: contest.signature(implementation, operation), operation), "\(implementation) \(operation)")
             }
         }

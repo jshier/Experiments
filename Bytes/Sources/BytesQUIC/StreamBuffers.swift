@@ -1,8 +1,8 @@
 package import Bytes
 
-// What a stream (or a CRYPTO stream) keeps in memory: sent bytes until they're acknowledged, received ones until they're
-// read. Both are rings of a power of two bytes that start small, grow as they need up to a limit, and start again at
-// their first byte whenever they empty, so a stream that keeps up stays in the same cached memory.
+// What a stream (or a CRYPTO stream) keeps in memory: sent bytes until they're acknowledged, in blocks (`SendBlocks`), and received ones until they're
+// read, in a ring of a power of two bytes that starts small, grows as it needs up to a limit, and starts again at its first byte whenever it empties, so
+// a stream that keeps up stays in the same cached memory.
 
 /// The bytes of a stream from `base` on, in a ring.
 package struct StreamRing: ~Copyable, Sendable {
@@ -90,18 +90,6 @@ package struct StreamRing: ~Copyable, Sendable {
         }
     }
 
-    /// Calls `body` with free places from `offset` on: at most `count` bytes, fewer where the ring wraps.
-    package mutating func fill<E: Error>(at offset: Int, count: Int, _ body: (inout OutputRawSpan) throws(E) -> Void) throws(E) -> Int {
-        precondition(offset >= 0 && count > 0 && offset &+ count <= capacity, "Bytes past the ring's room")
-        guard let storage else { return 0 }
-        let start = (head &+ offset) & (capacity &- 1), end = min(start &+ count, capacity)
-        // Unsafe: the storage is shared by reference. Safe: this ring owns it, and no span of it lives during a mutation.
-        return try unsafe storage.withOutputRawSpan(overwriting: start..<end) { output throws(E) in
-            try body(&output)
-            return output.byteCount
-        }
-    }
-
     /// The bytes from `offset` on, up to `count`, as far as they're in one piece.
     @inline(__always) @_lifetime(borrow self)
     package func bytes(at offset: Int, count: Int) -> RawSpan {
@@ -114,16 +102,6 @@ package struct StreamRing: ~Copyable, Sendable {
         return unsafe _overrideLifetime(span, borrowing: self)
     }
 
-    /// Copies `count` bytes from `offset` on into `output`.
-    @inline(__always)
-    package func copy(at offset: Int, count: Int, into output: inout MutableRawSpan, at position: Int) {
-        let first = bytes(at: offset, count: count)
-        output.copyBytes(from: first, toByteOffset: position)
-        if first.byteCount < count {
-            output.copyBytes(from: bytes(at: offset &+ first.byteCount, count: count &- first.byteCount), toByteOffset: position &+ first.byteCount)
-        }
-    }
-
     /// Drops the ring's first `count` bytes; `isEmpty` if nothing is left after them.
     @inline(__always)
     package mutating func removeFirst(_ count: Int, isEmpty: Bool) {
@@ -132,8 +110,10 @@ package struct StreamRing: ~Copyable, Sendable {
 }
 
 /// A stream's sending side: what was written and isn't acknowledged, what of it was never sent, and what was lost.
+///
+/// Whatever changes how much is kept is given the pool that the memory comes from and goes back to at once. (A CRYPTO stream, which is over soon, has none.)
 package struct SendBuffer: ~Copyable, Sendable {
-    private var ring = StreamRing()
+    private var blocks = SendBlocks()
     /// Everything before it is acknowledged, and gone.
     package private(set) var base: UInt64 = 0
     /// The end of what was written.
@@ -153,24 +133,15 @@ package struct SendBuffer: ~Copyable, Sendable {
 
     package init(limit: Int) { self.limit = limit }
 
-    /// The room a ring needs for as much of `count` more bytes as the limit allows, or 0 if this one has it.
-    @inline(__always)
-    package func missingCapacity(for count: Int) -> Int {
-        let needed = Int(end &- base) &+ min(count, freeByteCount)
-        return needed > ring.capacity ? needed : 0
-    }
-
-    /// Goes on in a larger ring, and returns this one's.
-    package mutating func move(to ring: consuming StreamRing) -> StreamRing { self.ring.move(to: ring, keeping: Int(end &- base)) }
-
     /// Lets go of what's past `bound`: it's neither sent nor sent again. The stream ends there, or, if more was sent, where that ends.
     ///
     /// - Precondition: `bound` is no more than what was written, nor than a `bound` before it.
-    package mutating func cut(at bound: UInt64) {
+    package mutating func cut(at bound: UInt64, givingBackTo pool: inout BlockPool) {
         precondition(bound <= end && bound <= self.bound, "A cut past the end")
         self.bound = bound
         end = max(next, bound)
         lost.remove(bound..<UInt64.max)
+        blocks.trim(to: base..<end, givingBackTo: &pool)
     }
 
     /// Doubles the limit, up to `maximum`, if everything written was sent, and a round trip has passed since it last grew.
@@ -182,6 +153,8 @@ package struct SendBuffer: ~Copyable, Sendable {
 
     /// The bytes kept.
     package var byteCount: Int { Int(end &- base) }
+    /// The bytes there's memory for.
+    package var capacity: Int { blocks.capacity }
     /// The bytes there's room for.
     package var freeByteCount: Int { limit &- Int(end &- base) }
     /// Whether all that has to arrive did.
@@ -189,21 +162,37 @@ package struct SendBuffer: ~Copyable, Sendable {
     package var hasLost: Bool { !lost.isEmpty }
 
     /// Copies as much of `bytes` in as there's room for, and returns how much.
-    package mutating func append(_ bytes: RawSpan) -> Int {
-        let count = min(bytes.byteCount, freeByteCount), kept = Int(end &- base)
-        guard count > 0 else { return 0 }
-        ring.reserve(kept &+ count, keeping: kept)
-        ring.write(bytes.extracting(first: count), at: kept)
-        end &+= UInt64(count)
-        return count
+    package mutating func append(_ bytes: RawSpan, from pool: inout BlockPool) -> Int {
+        let count = min(bytes.byteCount, freeByteCount)
+        var copied = 0
+        while copied < count {
+            let room = unsafe blocks.room(for: count &- copied, after: base..<end, from: &pool)
+            // Unsafe: writes to memory by its address. Safe: `room` is as many bytes of a block that's this buffer's alone, and the source is another object's memory.
+            bytes.withUnsafeBytes { source in
+                unsafe room.baseAddress!.copyMemory(from: source.baseAddress! + copied, byteCount: room.count)
+            }
+            copied &+= room.count
+            end &+= UInt64(room.count)
+        }
+        return copied
     }
 
-    /// Lets `body` write up to `count` bytes in place, and returns how many it did.
-    package mutating func append<E: Error>(upTo count: Int, _ body: (inout OutputRawSpan) throws(E) -> Void) throws(E) -> Int {
-        let count = min(count, freeByteCount), kept = Int(end &- base)
+    /// Lets `body` write up to `count` bytes in place, fewer where a block ends, and returns how many it did.
+    package mutating func append<E: Error>(upTo count: Int, from pool: inout BlockPool, _ body: (inout OutputRawSpan) throws(E) -> Void) throws(E) -> Int {
+        let count = min(count, freeByteCount)
         guard count > 0 else { return 0 }
-        ring.reserve(kept &+ count, keeping: kept)
-        let written = try ring.fill(at: kept, count: count, body)
+        let room = unsafe blocks.room(for: count, after: base..<end, from: &pool)
+        // Unsafe: an output span over memory by its address. Safe: as in `append(_:from:)`; `finalize` checks that `body` left the span in place.
+        var output = unsafe OutputRawSpan(buffer: room, initializedCount: 0)
+        // (Nothing written may leave a block without a byte in it.)
+        defer { if base == end { blocks.removeAll(givingBackTo: &pool) } }
+        do throws(E) {
+            try body(&output)
+        } catch {
+            _ = unsafe output.finalize(for: room)
+            throw error
+        }
+        let written = unsafe output.finalize(for: room)
         end &+= UInt64(written)
         return written
     }
@@ -218,13 +207,13 @@ package struct SendBuffer: ~Copyable, Sendable {
 
     /// Copies `range` into a packet, and counts it as sent.
     package mutating func send(_ range: Range<UInt64>, into output: inout MutableRawSpan, at position: Int) {
-        ring.copy(at: Int(range.lowerBound &- base), count: Int(range.upperBound &- range.lowerBound), into: &output, at: position)
+        blocks.copy(range, of: base..<end, into: &output, at: position)
         if range.lowerBound < next { lost.remove(range) }
         next = max(next, range.upperBound)
     }
 
     /// A packet with `range` arrived.
-    package mutating func acknowledge(_ range: Range<UInt64>) {
+    package mutating func acknowledge(_ range: Range<UInt64>, givingBackTo pool: inout BlockPool) {
         guard range.upperBound > base else { return }
         if !lost.isEmpty { lost.remove(range) }
         var newBase = base
@@ -237,8 +226,8 @@ package struct SendBuffer: ~Copyable, Sendable {
                 acknowledged.removeFirst()
             }
         }
-        ring.removeFirst(Int(newBase &- base), isEmpty: newBase == end)
         base = newBase
+        blocks.trimStart(to: base..<end, givingBackTo: &pool)
     }
 
     /// A packet with `range` was lost: whatever of it isn't acknowledged is sent again.
@@ -259,21 +248,33 @@ package struct SendBuffer: ~Copyable, Sendable {
         lost = NumberRanges()
     }
 
-    /// Goes on in a ring a quarter as large or less, if that's enough for now, and returns this one's: its stream had much room once, which others need more.
-    package mutating func shrink() -> StreamRing? {
-        guard StreamRing.capacity(for: byteCount) <= ring.capacity / 4 else { return nil }
-        var smaller = StreamRing()
-        if byteCount > 0 { smaller.reserve(byteCount, keeping: 0) }
-        return ring.move(to: smaller, keeping: byteCount)
-    }
-
-    /// Gives the memory away: nothing more is sent.
-    package mutating func release() -> StreamRing {
-        let ring = ring.take()
+    /// Gives the memory back: nothing more is sent.
+    package mutating func release(givingBackTo pool: inout BlockPool) {
+        blocks.removeAll(givingBackTo: &pool)
         (base, next) = (end, end)
         acknowledged = NumberRanges()
         lost = NumberRanges()
-        return ring
+    }
+}
+
+/// Without a pool: what the memory is needed for is over soon, as a CRYPTO stream is, and it's freed then. (Out of line, or streams' acknowledgements pay for it.)
+package extension SendBuffer {
+    @inline(never)
+    mutating func append(_ bytes: RawSpan) -> Int {
+        var pool = BlockPool(limit: 0)
+        return append(bytes, from: &pool)
+    }
+
+    @inline(never)
+    mutating func acknowledge(_ range: Range<UInt64>) {
+        var pool = BlockPool(limit: 0)
+        acknowledge(range, givingBackTo: &pool)
+    }
+
+    @inline(never)
+    mutating func release() {
+        var pool = BlockPool(limit: 0)
+        release(givingBackTo: &pool)
     }
 }
 

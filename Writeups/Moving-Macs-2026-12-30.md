@@ -45,7 +45,7 @@ This was rehearsed on the M1 Max: a copy of exactly what the commit holds, in an
 1. **Memory of `.aea` and `.xip` on 32 cores.** `extraBuffersPerDecoder` went from 3 to 2 on measurements with 10 cores and a simulation of 32. Compare
    both with `unwrap test` on Xcode's archives (`NativeAEA/RESULTS.md`, 2026-12-30): if 2 is slower there, the formula needs the width.
 2. ~~The two `@DirectParsing`s~~: one since 2026-12-30, on the M3 Ultra's `combined` (9eddf02; `NativeArchives/ARCHITECTURE.md`, "The argument-parser branch") and on GitHub. The M1 Max's clone has to fetch it before the pins resolve there.
-3. **Limits**: `Tools/check --only thresholds` for the packages that changed. Rows `NAME-serial` and `NAME-8P2E` describe the same on every Mac, `NAME` that Mac's width. Known
+3. ~~Limits~~: all checked on 2026-12-31 (`BytesCompression/RESULTS.md`: they found the DEFLATE encoder slowing PNGs down), 20 lowered. What was known before: Rows `NAME-serial` and `NAME-8P2E` describe the same on every Mac, `NAME` that Mac's width. Known
    here: `Package-gzip` 168 mallocs for a limit of 163; three rows of NativeMacEncodings vary between 41 and 48.
 4. **Threads of the PNG encoder and decoder** beyond 8 performance cores: never measured (`ImageComparison/compare encode`, `BytesImage/RESULTS.md`).
 5. **`Tools/probe sys`** has socket rows since 2026-12-28 that the M3 Ultra's results lack; `Tools/probe compare` puts the Macs side by side.

@@ -27,7 +27,8 @@ public extension PNGEncoder {
     ///   - resources: The machine.
     ///   - compression: How much work goes into a smaller file.
     ///   - reductions: What may be left out.
-    ///   - bandByteCount: About how many bytes of rows one lane encodes at a time.
+    ///   - bandByteCount: About how many bytes of rows one lane encodes at a time. The files differ by it, so it doesn't follow the machine: with 24 lanes an image of 6 MB of
+    ///     pixels takes 4 to 17% less time in bands of 128 KB.
     init(resources: SystemResources, _ compression: Compression = .level(6), reductions: Reductions = [], bandByteCount: Int = 256 << 10) {
         self.init(compression, reductions: reductions, lanes: max(1, resources.performanceCores), bandByteCount: bandByteCount)
     }

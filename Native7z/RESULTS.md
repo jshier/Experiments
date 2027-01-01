@@ -8,6 +8,56 @@ its experimental ones, and extraction through Disk. M1 Max, macOS 27.2, Xcode 27
 cores), so walls moved 2x between identical runs. Instructions, CPU time, mallocs, and the comparisons with 7-Zip's
 output are what this record stands on; the times are to be taken again on an idle machine.
 
+## 2026-12-31: one large file, written in any order (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 7)
+
+**A single large file packed with 7-Zip's own settings took six to seven times as long as 7-Zip needs**, in every version with runs, Unwrap 1.5.0 too, and no comparison had one: the largest file in `native7z-speed` was 128 MB, one block. `unwrap extract` and `7zz x` in turn, medians of 3 to 5; peak memory in MiB:
+
+| Archive | before | now | 7-Zip |
+|---|--:|--:|--:|
+| 2 GB, `native7z-speed/one-file.7z`, blocks of 128 MB | 6.59 s, 775 (1.5.0: 7.15 s) | **1.06 s**, 638 | 1.16 s, 2,638 |
+| 4 GB of Xcode's platforms, blocks of 128 MB | 12.34 s, 1,363 | **1.61 s**, 1,167 | 1.77 s, 4,458 |
+| `big.7z`, 4.8 GB in runs of 16 MB | 0.74 s, 761 | **0.73 s**, 765 | 1.00 s, 45 |
+
+- **Why**: every run reserves at most `capacity / decoders` chunks (6 of 4 MiB here, 16 at most), and the file's one writer took the chunks in the file's order. A run of 32 chunks stood still after its first 6 until the writer had come to it, so that the runs decoded one after another. For the same reason `big.7z`, whose
+  runs are 4 chunks, fell from 0.75 to 3.8 s between 512 and 320 MiB of chunks: no slope, a cliff where a run stops fitting.
+- **Now** the writer of a file of 32 MiB or more takes whichever chunk is there and writes it where it belongs (`FolderTable.takeAny(file:)`, Disk's `FileOutput.write(_:at:)`); each chunk's CRC-32 is joined with the others' at the end (`CRC32.combine`). No decoder waits for those before it, so few chunks do for each.
+- **What chunks need now** (`SevenZipDriver x … 0 MIB`): the 4 GB file takes 1.60 s with 256 MiB and 1.62 with 768, `big.7z` 1.10 and 0.75. Small runs written far apart cost APFS more than those in order, and setting the file's size first changes nothing. The default stays (below: 296,195 small items want it too). What 1,167 MiB are is the decoders' dictionaries, 32 of 32 MiB.
+- **`big.7z` needs 765 MiB where 7-Zip needs 45**, and is 1.4 times as fast for it. With 128 MiB of chunks it takes 1.23 s and 163 MiB.
+- Reserving whole runs instead, in order, gave 3.86 s for the 4 GB file: 6 decoders at a time then hold all there is.
+- Chunks that two files share are taken in any order too. Kept back until the file's others were written, one was enough to stop a pool of two: the next run never got its buffers. And `wait(in:until:park:)`'s recheck mustn't take what it finds, as its documentation says: a chunk decoded between the two looks was lost, once in some ten extractions.
+  `AnyOrderTests` hangs or fails with either mistake put back.
+
+**Later the same day: only where a run is long.** The comparison's `big.7z` came out 3% slower than 1.5.0's, too little to be flagged; run again 20 times, its median was 0.774 against 0.751 s and its mean 0.92 against 0.75. Each version in turn, 16 to 20 rounds, the disk
+settled (`sync`) before each run, medians: in order (1.5.0, and the build before this change) 0.76 to 0.93 s, in any order 0.88 to 1.15, with single runs of 1.3 to 5.9 s; the same CPU time. The disk is what moves (4.8 GB a run): only versions in turn say anything. Its
+runs of 16 MiB fit in what a decoder may hold, so nothing ever stood still there, and chunks out of order only cost APFS. Now a file's chunks are taken in any order only if one of its runs doesn't fit (`FolderTable.hasLongRun(file:)`): `big.7z` 0.76 s where the build before had
+0.76 and the one between 0.88, and the 2 GB archives as fast as before (1.05 to 1.25 s; BCJ2 1.72, Delta 2.98). The table above has a median of 3 to 5 runs for it: too few.
+
+**Behind Delta and BCJ2**, which read what the runs decode to in order, the same thing cost as much, and there the runs have to wait. `Stages` reserves whole runs now, fewer at a time, and has as much memory for them as the machine has for whole units (`SystemResources.wholeUnitMemory`, 2 GiB here), unless less
+was asked for. 2 GB of Xcode's platforms, medians of 5 in turn:
+
+| 7-Zip's own settings and | before | whole runs, 1 GiB | and 2 GiB | 7-Zip |
+|---|--:|--:|--:|--:|
+| `-mf=BCJ2` | 7.47 s, 589 MiB | 2.74 s, 561 | **1.92 s**, 1,190 | 2.16 s, 2,234 |
+| `-mf=Delta:4` | 10.04 s, 588 MiB | 3.99 s, 553 | **2.59 s**, 1,186 | 3.18 s, 2,381 |
+
+**A review found that a file to be replaced was deleted before anything of the new one had been decoded** (the file was made when the writer asked whether it could be written in any order): a wrong password would have cost the old file. It's made at the first write now, as before, and a test has it (`replacedByNothing`).
+exFAT and FAT write zeros up to where a write begins (4 MB at 400 MB: 177 ms, 408 MB written), so files there are written in order, as before; those on servers too.
+
+`./compare --mode extract` (which had been left out of the last runs; three rounds): Native7z is faster on all 62 archives that were there, by 1.06 (LZMA, one thread's work) to 22.8 times, and on the two new ones by 1.11.
+
+## 2026-12-30, evening: the same memory on 32 cores (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 8)
+
+Extracting 296,195 items (1.72 GB of 7z, Xcode's macOS platform and toolchain), median, by the memory for decoded chunks:
+
+| Memory | Seconds |
+|---:|---:|
+| 192 MB | 17.2 |
+| 384 | 12.3 |
+| **768 (32 MiB a performance core)** | **10.8** |
+| 1,536 | 10.5 |
+
+So the rule holds with 24 performance cores. No difference by `decodingUnit`'s divisor (1 to 8: 0.047 s for blocks, 1.88 to 1.91 s for testing the large archive) or `dictionaryMemory` (512 MB to 2 GB). Nothing changed.
+
 ## 2026-12-30: memory for decoded chunks (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, quiet)
 
 Extracting the 291,000 items of 776 MB, by `SystemResources.decodedChunkMemory`, three runs in turn:

@@ -1,4 +1,5 @@
 internal import BytesCrypto
+internal import CAWSLC
 internal import CCryptoBoringSSL
 internal import CommonCrypto
 internal import Crypto
@@ -51,7 +52,7 @@ public final class HashContest: @unchecked Sendable {
 
     /// Which implementations have this hash.
     public var implementations: [Implementation] {
-        algorithm == .sha224 ? [.bytes, .commonCrypto, .boringSSL] : [.bytes, .cryptoKit, .commonCrypto, .boringSSL, .swiftCrypto]
+        algorithm == .sha224 ? [.bytes, .commonCrypto, .boringSSL, .awsLC] : [.bytes, .cryptoKit, .commonCrypto, .boringSSL, .awsLC, .swiftCrypto]
     }
 
     @inline(never)
@@ -61,6 +62,7 @@ public final class HashContest: @unchecked Sendable {
         case .cryptoKit: cryptoKit()
         case .commonCrypto: commonCrypto()
         case .boringSSL: boringSSL()
+        case .awsLC: awslc_hash(Int32(algorithm.digestByteCount), message.typed, size, output.typed)
         case .swiftCrypto: swiftCrypto()
         case .security: preconditionFailure("no Security hash")
         }
@@ -170,7 +172,7 @@ public final class HMACContest: @unchecked Sendable {
     public var tag: [UInt8] { output.bytes(algorithm.digestByteCount) }
 
     public var implementations: [Implementation] {
-        algorithm == .sha224 ? [.bytes, .commonCrypto, .boringSSL] : [.bytes, .cryptoKit, .commonCrypto, .boringSSL, .swiftCrypto]
+        algorithm == .sha224 ? [.bytes, .commonCrypto, .boringSSL, .awsLC] : [.bytes, .cryptoKit, .commonCrypto, .boringSSL, .awsLC, .swiftCrypto]
     }
 
     @inline(never)
@@ -180,6 +182,7 @@ public final class HMACContest: @unchecked Sendable {
         case .cryptoKit: cryptoKit()
         case .commonCrypto: commonCrypto()
         case .boringSSL: boringSSL()
+        case .awsLC: awslc_hmac(Int32(algorithm.digestByteCount), key.typed, 32, message.typed, size, output.typed)
         case .swiftCrypto: swiftCrypto()
         case .security: preconditionFailure("no Security HMAC")
         }
@@ -246,7 +249,9 @@ public final class HKDFContest: @unchecked Sendable {
     let salt = seededBytes(32, seed: 22)
     let info = Array("tls13 c hs traffic".utf8)
     let secretBuffer: Buffer, saltBuffer: Buffer, infoBuffer: Buffer
-    let secretData: Data, saltData: Data, infoData: Data
+    let saltData: Data, infoData: Data
+    /// The secret as CryptoKit and swift-crypto take it, made once (until 2026-12-30 in every call, which nobody else paid).
+    let cryptoKitSecret: CryptoKit.SymmetricKey, swiftCryptoSecret: Crypto.SymmetricKey
     let pseudorandomKey = Buffer(count: 32)
     public let output = Buffer(count: 32)
 
@@ -254,7 +259,8 @@ public final class HKDFContest: @unchecked Sendable {
         secretBuffer = Buffer(secret)
         saltBuffer = Buffer(salt)
         infoBuffer = Buffer(info)
-        secretData = Data(secret)
+        cryptoKitSecret = CryptoKit.SymmetricKey(data: secret)
+        swiftCryptoSecret = Crypto.SymmetricKey(data: secret)
         saltData = Data(salt)
         infoData = Data(info)
     }
@@ -272,19 +278,19 @@ public final class HKDFContest: @unchecked Sendable {
             BytesCrypto.HKDF<BytesCrypto.SHA256>.expand(pseudorandomKey: pseudorandomKey.span(32), info: infoBuffer.span(info.count), into: &out)
         case .cryptoKit:
             let key = CryptoKit.HKDF<CryptoKit.SHA256>.deriveKey(
-                inputKeyMaterial: CryptoKit.SymmetricKey(data: secretData), salt: saltData, info: infoData, outputByteCount: 32
+                inputKeyMaterial: cryptoKitSecret, salt: saltData, info: infoData, outputByteCount: 32
             )
             key.withUnsafeBytes { output.pointer.copyMemory(from: $0) }
         case .swiftCrypto:
             let key = Crypto.HKDF<Crypto.SHA256>.deriveKey(
-                inputKeyMaterial: Crypto.SymmetricKey(data: secretData), salt: saltData, info: infoData, outputByteCount: 32
+                inputKeyMaterial: swiftCryptoSecret, salt: saltData, info: infoData, outputByteCount: 32
             )
             key.withUnsafeBytes { output.pointer.copyMemory(from: $0) }
         case .boringSSL:
             _ = HKDF(
                 output.typed, 32, EVP_sha256(), secretBuffer.typed, 32, saltBuffer.typed, 32, infoBuffer.typed, info.count
             )
-        case .security, .commonCrypto:
+        case .security, .commonCrypto, .awsLC:
             preconditionFailure("no HKDF")
         }
         return output.first
@@ -343,7 +349,7 @@ public final class PBKDF2Contest: @unchecked Sendable {
                 from: passwordData, salt: saltData, using: function, outputByteCount: outputByteCount, unsafeUncheckedRounds: iterations
             )
             key.withUnsafeBytes { output.pointer.copyMemory(from: $0) }
-        case .cryptoKit, .security:
+        case .cryptoKit, .security, .awsLC:
             preconditionFailure("no PBKDF2")
         }
         return output.first

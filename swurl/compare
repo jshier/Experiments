@@ -9,11 +9,16 @@
 # (20 MB from a file as a POST); over TLS 1.3: tls-small, tls-many, tls-null, tls-file, tls-upload; over HTTP/2: h2-small,
 # h2-many, h2-null, h2-file, h2-upload (20 MB); over HTTP/3: h3-small, h3-many, h3-null, h3-file, h3-upload (20 MB). Default: all.
 #
+# All TLS is AES-128-GCM and X25519, whatever a tool would rather have, so that these rows compare programs and not ciphers. With what each asks for first (AES-256-GCM, for
+# most; ChaCha20 for macOS's curl): tls-null-shipped, tls-upload-shipped, h2-null-shipped, h3-null-shipped, tls-small-shipped, among the default ones too.
+#
+# After each row, on stderr, how much of one core nginx's busiest process used while the row's programs ran: near 1, the row is as fast as the server, and only CPU tells programs apart.
+#
 # --check: instead of timing, runs each command once and checks what it wrote against the file, how much of an upload arrived,
 # and which protocol the server saw. (nscurl exits 0 even for a command line it refuses.) Exit 1 if any is wrong.
 #
-# Tools: swurl, curl (macOS's), brew (brew's curl), wget and xh (brew's), nscurl (macOS's, on URLSession); those not installed are
-# left out, and so is a tool from the rows it can't do: wget has HTTP/1.1 only, brew's xh no HTTP/3, macOS's curl no HTTP/3, and xh and
+# Tools: swurl, curl (macOS's), brew (brew's curl), wget and xh (brew's), nscurl (macOS's, on URLSession). One that isn't installed is an error;
+# a tool is left out of the rows it can't do: wget has HTTP/1.1 only, brew's xh no HTTP/3, macOS's curl no HTTP/3, and xh and
 # nscurl take one URL. nscurl can't be given a root certificate, so it alone doesn't check the server's (-k). xh saves with -d,
 # without which it holds the whole body in memory, except compressed ones, which -d doesn't ask for.
 #
@@ -24,7 +29,8 @@ cd "$(dirname "$0")" || exit 2
 root="$(cd .. && pwd)"
 work="$HOME/Scratch/swurl.noindex/nginx"
 swurl="${SWURL:-$PWD/.build/release/swurl}"
-plain=http://127.0.0.1:18081 sink=http://127.0.0.1:18082 tls=https://localhost:18485 secure=https://localhost:18483
+plain=http://127.0.0.1:18081 sink=http://127.0.0.1:18082 tls=https://127.0.0.1:18485 secure=https://127.0.0.1:18483
+shipped_tls=https://127.0.0.1:18492 shipped_secure=https://127.0.0.1:18491
 ca="$work/ca/ca.pem"
 rounds=5 check='' tools="swurl curl brew wget xh nscurl"
 while [[ "${1:-}" == -* ]]; do
@@ -37,7 +43,8 @@ while [[ "${1:-}" == -* ]]; do
     esac
 done
 rows=("$@")
-[[ ${#rows[@]} -gt 0 ]] || rows=(small many file null pipe chunked gzip upload post tls-small tls-many tls-null tls-file tls-upload h2-small h2-many h2-null h2-file h2-upload h3-small h3-many h3-null h3-file h3-upload)
+[[ ${#rows[@]} -gt 0 ]] || rows=(small many file null pipe chunked gzip upload post tls-small tls-many tls-null tls-file tls-upload h2-small h2-many h2-null h2-file h2-upload h3-small h3-many h3-null h3-file h3-upload
+    tls-small-shipped tls-null-shipped tls-upload-shipped h2-null-shipped h3-null-shipped)
 [[ -x "$swurl" ]] || { echo "compare: build it first: mise run build" >&2; exit 2; }
 
 started="$(./servers start ${check:+--log})"
@@ -56,7 +63,8 @@ path() {
 
 # command TOOL ROW: the command line, or nothing if the tool can't do the row.
 command_line() {
-    local tool="$1" protocol='' kind="$2" base="$plain" flags='' upload="$sink/"
+    local tool="$1" protocol='' kind="$2" base="$plain" flags='' upload="$sink/" tls="$tls" secure="$secure"
+    [[ "$kind" != *-shipped ]] || tls="$shipped_tls" secure="$shipped_secure" kind="${kind%-shipped}"
     case "$kind" in
         tls-*) protocol=tls base="$tls" upload="$tls/sink" ;;
         h2-*) protocol=h2 base="$secure" upload="$secure/keep" ;;
@@ -138,7 +146,8 @@ command_line() {
 
 # What the server saw and what came out, for one command.
 check_one() {
-    local tool="$1" row="$2" line="$3" kind="${2#*-}" requests=1 protocol=HTTP/1.1 problems='' seen size
+    local tool="$1" row="${2%-shipped}" line="$3" shown="$2" kind requests=1 protocol=HTTP/1.1 problems='' seen size
+    kind="${row#*-}"
     case "$row" in h2-*) protocol=HTTP/2.0 ;; h3-*) protocol=HTTP/3.0 ;; esac
     rm -f "$out/body"
     : > "$work/logs/requests.log"
@@ -163,20 +172,27 @@ check_one() {
             null) grep -q " 1073741824 /1g" <<< "$seen" || problems+=" seen: $seen;" ;;
             chunked) [[ "$(cut -d' ' -f5 <<< "$seen")" -ge 104857600 ]] || problems+=" seen: $seen;" ;;
         esac
+        # (As shipped the suite is each tool's; else it's one.)
+        [[ "$shown" == *-shipped || "$row" != *-* ]] || ! grep -qv " TLSv1.3 TLS_AES_128_GCM_SHA256 X25519 \.$" <<< "$seen" || problems+=" another suite, or resumed: $(head -1 <<< "$seen");"
     fi
-    printf '%s\t%s\t%s\n' "$row" "$tool" "${problems:-ok}"
+    printf '%s\t%s\t%s\n' "$shown" "$tool" "${problems:-ok}"
     [[ -z "$problems" ]]
 }
 
+for tool in $tools; do [[ -x "$(path "$tool")" ]] || { echo "compare: $tool isn't at $(path "$tool"): install it, or leave it out with --tools" >&2; exit 2; }; done
+
+# CPU seconds of each of the servers' processes, by line: PID SECONDS.
+spent() { ps -o pid=,time= -p "$(./servers workers | paste -sd, -)" | awk '{ n = split($2, t, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + t[i]; print $1, s }'; }
+now() { perl -MTime::HiRes=time -e 'print time'; }
+
 failed=
 for row in "${rows[@]}"; do
-    case "$row" in
+    case "${row%-shipped}" in
         small|many|file|null|pipe|chunked|gzip|upload|post|tls-small|tls-many|tls-null|tls-file|tls-upload|h[23]-small|h[23]-many|h[23]-null|h[23]-file|h[23]-upload) ;;
         *) echo "compare: no row '$row'" >&2; exit 2 ;;
     esac
     commands=()
     for tool in $tools; do
-        [[ -x "$(path "$tool")" ]] || continue
         line="$(command_line "$tool" "$row")"
         [[ -n "$line" ]] || continue
         if [[ -n "$check" ]]; then
@@ -190,11 +206,18 @@ for row in "${rows[@]}"; do
     # (The small ones vary more, and take no time.)
     count=$rounds
     [[ "$row" != *small ]] || count=$((rounds * 5))
+    before="$(spent)" since="$(now)"
     "$root/Tools/compare-runs" --rounds "$count" "${commands[@]}" 2> "$out/log" || {
         rc=$?
         # Which tool failed, and what it said, without the notes on the rounds.
         grep -v '^round ' "$out/log" >&2 || true
         exit "$rc"
     }
+    { echo "$before"; echo; spent; } | awk -v wall="$(now) - $since" -v row="$row" '
+        BEGIN { split(wall, t, " - ") }
+        !NF { isAfter = 1; next }
+        !isAfter { before[$1] = $2; next }
+        $2 - before[$1] > most { most = $2 - before[$1] }
+        END { printf "%s: the busiest server process used %.2f of a core\n", row, most / (t[1] - t[2]) }' >&2
 done
 [[ -z "$failed" ]]

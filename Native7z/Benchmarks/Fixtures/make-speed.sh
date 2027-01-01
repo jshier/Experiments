@@ -9,6 +9,7 @@
 #   code-FILTER   the 48 MB of programs through a filter and LZMA2
 #   blocks-…      large-'s files in blocks of 4 MB or less, which can be decoded side by side: LZMA2 alone (blocks-plain) and
 #                 behind each kind of filter, and the added coders behind BCJ
+#   one-file      one file of 2 GB, with 7-Zip's own settings: blocks of 128 MB, each more than a decoder may have waiting for the file's writer
 #
 # It writes and deletes only inside the repository's TestData/.
 set -euo pipefail
@@ -58,7 +59,10 @@ perl -e '
     print $words;
 ' > "$work/large/random.bin"
 cp -c "$work/code/code.bin" "$work/large/code.bin"
-find "$work/large" "$work/code" -exec touch -t 202612250000 {} +
+# (The same 128 MB again are farther back than the dictionary reaches: nothing is made smaller by them.)
+mkdir "$work/one"
+for _ in {1..16}; do cat "$work/large/text.txt" "$work/large/code.bin" "$work/large/random.bin"; done > "$work/one/one.bin"
+find "$work/large" "$work/code" "$work/one" -exec touch -t 202612250000 {} +
 
 # make TOOL NAME TREE OPTIONS...: NAME.7z and NAME-aes.7z.
 make() {
@@ -81,6 +85,7 @@ for coder in "${coders[@]}"; do
 done
 for one in "${running[@]}"; do wait "$one"; done
 make "$sevenzip" large-lzma2 large
+make "$sevenzip" one-file one
 make "$sevenzip" large-bzip2 large -m0=BZip2
 for coder in zstd brotli lz4; do make "$added" "large-$coder" large "-m0=$coder"; done
 for filter in BCJ BCJ2 ARM64 Delta:4; do

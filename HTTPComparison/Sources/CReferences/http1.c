@@ -81,6 +81,12 @@ uint64_t cursed_responses(const char *bytes, size_t count, const size_t *offsets
     return hash;
 }
 
+uint64_t cursed_chunked(const char *bytes, size_t count, char *copy) {
+    int body = 0;
+    // (Into another buffer it takes one pass, and copies as it goes; in place it would take two, after the copy that this needs. The body may be as large as the text.)
+    return fb_decode_chunked(bytes, (int)count, copy, (int)count, &body) == (int)count ? (uint64_t)body : 0;
+}
+
 // MARK: - llhttp
 
 typedef struct {

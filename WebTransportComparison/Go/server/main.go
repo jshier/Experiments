@@ -80,7 +80,19 @@ func main() {
 		H3: &http3.Server{
 			Handler:    mux,
 			QUICConfig: measure.Config(),
-			TLSConfig:  http3.ConfigureTLSConfig(&tls.Config{Certificates: []tls.Certificate{certificate(flag.Arg(1))}}),
+			TLSConfig: http3.ConfigureTLSConfig(&tls.Config{
+				Certificates: []tls.Certificate{certificate(flag.Arg(1))},
+				// As the Rust server's: X25519 for all, and AES-128-GCM, which Go chooses by itself where the CPU has AES (it can't be told for TLS 1.3).
+				CurvePreferences: []tls.CurveID{tls.X25519},
+				VerifyConnection: func(state tls.ConnectionState) error {
+					if state.CipherSuite != tls.TLS_AES_128_GCM_SHA256 {
+						fmt.Fprintf(os.Stderr, "another suite: %s\n", tls.CipherSuiteName(state.CipherSuite))
+						os.Exit(1)
+					}
+					log.Printf("%s, %v, resumed %v", tls.CipherSuiteName(state.CipherSuite), state.CurveID, state.DidResume)
+					return nil
+				},
+			}),
 		},
 		// Chrome's page comes from another port.
 		CheckOrigin: func(*http.Request) bool { return true },

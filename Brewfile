@@ -29,6 +29,16 @@ brew "imagemagick"
 brew "vips"
 brew "ffmpeg"
 
+# What the other comparisons measure against: languages of rivals, codecs, crypto, archive tools (Unwrap/Scripts/compare-tools builds four that aren't here).
+brew "rust"        # HTTP, JSON, PNG, WebSocket, WebTransport, swurl's libraries
+brew "go"          # webtransport-go
+brew "zig"         # hparse
+brew "aws-lc"      # keg-only: CryptoComparison
+brew "simdutf"     # Base64
+brew "zlib-ng"     # DEFLATE
+brew "unxip"
+brew "plzip"
+
 # Unarchivers and decompressors the archive work compares against (NativeArchives/RESULTS.md): output
 # item by item, then time.
 brew "sevenzip"    # 7zz: 7z, and every other format it reads
