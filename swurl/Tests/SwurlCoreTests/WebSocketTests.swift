@@ -3,6 +3,7 @@ import BytesSockets
 import BytesTesting
 import BytesTestSupport
 import Darwin
+import Dispatch
 import HTTPBytes
 import SwurlCore
 import Synchronization
@@ -60,25 +61,25 @@ import WebSocketDeflate
     /// A server on a thread of its own.
     struct Server: ~Copyable {
         let port: UInt16, mailbox: WebSocketMailbox
-        private let log = Log(), thread: JoinableThread?
+        private let log = Log(), end = DispatchSemaphore(value: 0)
 
         init(_ options: WebSocketLoopOptions = WebSocketLoopOptions()) throws {
             var made = try WebSocketLoop(options)
-            port = try made.listen(on: .loopback(v6: false, port: 0))
-            mailbox = made.mailbox
-            let holder = Holder(made)
-            thread = JoinableThread { [log] in
-                var loop = holder.loop.take()!, echo = Echo(log: log)
-                loop.run(&echo)
+            let port = try made.listen(on: .loopback(v6: false, port: 0))
+            let mailbox = try WebSocketLoop.start(made, Echo(log: log)) { [end] loop, echo in
+                var loop = loop, echo = echo
                 // (The clients are gone, or on their way: what they said last is still to be read.)
                 while loop.sockets.count > 0 { loop.turn(&echo) }
+                end.signal()
             }
+            // (At last: a structure that can't be copied can't be left half made.)
+            (self.port, self.mailbox) = (port, mailbox)
         }
 
         /// Ends it once all clients are gone, and says what it saw.
         consuming func stop() -> [String] {
             mailbox.stop()
-            thread?.join()
+            end.wait()
             return log.all
         }
     }
@@ -92,12 +93,6 @@ import WebSocketDeflate
         return server.stop()
     }
 
-    /// (Carries the loop to its thread.)
-    private final class Holder: @unchecked Sendable {
-        var loop: WebSocketLoop?
-        init(_ loop: consuming WebSocketLoop) { self.loop = consume loop }
-    }
-
     private func connect(_ port: UInt16, _ path: String = "/", _ options: WebSocketClientOptions = WebSocketClientOptions()) throws(WebSocketFailure) -> WebSocketClient {
         try WebSocketClient("ws://127.0.0.1:\(port)\(path)", options, until: Deadline(after: 30_000_000_000, from: now()))
     }
@@ -107,6 +102,35 @@ import WebSocketDeflate
         var message: [UInt8]?
         _ = try socket.receive(until: Deadline(after: 30_000_000_000, from: now())) { message = [UInt8](copying: $0.bytes) }
         return message
+    }
+
+    /// On its thread a loop goes on though nobody has its mailbox, and gives the handler back at its end; who's still there then is cut off.
+    @Test(.timeLimit(.minutes(1))) func onItsOwnThread() throws {
+        struct Counter: WebSocketHandler, ~Copyable {
+            var count = 0
+
+            mutating func didReceive(_ message: WebSocketMessage, from id: WebSocketID, _ sockets: inout WebSocketSet) {
+                count += 1
+                sockets.send(message.bytes, as: message.kind, to: id)
+            }
+        }
+        let counted = Mutex<Int?>(nil), end = DispatchSemaphore(value: 0)
+        var loop = try WebSocketLoop()
+        let port = try loop.listen(on: .loopback(v6: false, port: 0)), mailbox = loop.mailbox
+        try WebSocketLoop.start(loop, Counter()) { [end] _, counter in
+            let count = counter.count
+            counted.withLock { $0 = count }
+            end.signal()
+        }
+        var socket = try connect(port)
+        for text in ["a", "b"] {
+            try socket.send(text)
+            #expect(try socket.receive()?.text == text)
+        }
+        mailbox.stop()
+        end.wait()
+        #expect(counted.withLock { $0 } == 2)
+        #expect(throws: WebSocketFailure.self) { _ = try socket.receive(until: Deadline(after: 30_000_000_000, from: now())) }
     }
 
     // MARK: - Client and server

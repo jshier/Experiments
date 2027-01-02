@@ -1,12 +1,15 @@
 internal import Bytes
 internal import BytesSockets
 internal import Darwin
+internal import FileBytes
 internal import SwingCore
 
 /// The program: a command line in, an exit code out.
 package enum SwingTool {
     /// Runs the command line and ends the process.
     package static func main() -> Never {
+        // (One that's closed would be the socket, to whoever has something to say.)
+        FileIO.openStandardDescriptors()
         // Unsafe: C's text. Safe: it ends in a zero, and is copied.
         let program = unsafe String(cString: getprogname())
         func complain(_ text: String) { put(text, STDERR_FILENO) }

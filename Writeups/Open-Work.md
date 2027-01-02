@@ -3,7 +3,7 @@
 What hasn't been built or settled, across the projects. Each project's own list stays the record (its `RESULTS.md` or `ARCHITECTURE.md`, named here); this is the index. Checked against the code on 2026-12-31, except items marked *(unchecked)*, which are as they were noted on
 2026-12-20: look at the code before starting one. Gains are as the sources state them. The plans that were carried out are in git's history (deleted on 2026-12-31, and a first set on 2026-12-20).
 
-Lists of their own: what rivals still do faster, `Performance-Summary-2027-01-01.md`, "What could still be gained", and `Comparisons-Plan-2026-12-30.md`; stronger compression and more encoders, `Codecs-Plan-2026-11-28.md`; formats nobody here reads, `Archive-Formats-2026-12-22.md`; StuffIt's methods, `../NativeStuffIt/RESULTS.md`; what's left from moving between Macs, `Moving-Macs-2026-12-30.md`.
+Lists of their own: what the last survey of swurl and its libraries found, `Network-Survey-2027-01-01.md` (all of it done but what its second paragraph leaves out); what rivals still do faster, `Performance-Summary-2027-01-01.md`, "What could still be gained", and `Comparisons-Plan-2026-12-30.md`; stronger compression and more encoders, `Codecs-Plan-2026-11-28.md`; formats nobody here reads, `Archive-Formats-2026-12-22.md`; StuffIt's methods, `../NativeStuffIt/RESULTS.md`; what's left from moving between Macs, `Moving-Macs-2026-12-30.md`.
 
 ## Compression (BytesCompression)
 
@@ -47,7 +47,7 @@ To be confirmed by hand: a real drag to the Finder, 120 Hz and HDR on an unlocke
 
 - swurl: what isn't built is in `swurl/ARCHITECTURE.md`, "Left out on purpose". Several sessions on one WebTransport connection (HTTPBytes' `Session` has one); which sockets HTTP/3 should use, measured on the M3 Ultra. An HTTP/3 upload's poll loop beside a TCP connection that's held back has no test of its own.
 - HTTPBytes: RFC 2231's continuations, a policy for `Host`, a server's side of the connections (`HTTPBytes/RESULTS.md`); tiny heads (hparse takes half the time, checking less).
-- `ThreadLock` (swurl) to `Mutex`; `makeRoom(for:)` in Bytes' `ByteBuffer`; seeded handshakes from NIST's vectors in tests; NativeRar's keys after the last entry. *(the last two unchecked)*
+- `makeRoom(for:)` in Bytes' `ByteBuffer`; seeded handshakes from NIST's vectors in tests; NativeRar's keys after the last entry. *(the last two unchecked)*
 - SocketStream: destroying an `MQTTPublish` goes through an indirect metadata call, 2.5% of a packet. *(unchecked)*
 - swift-argument-parser: proposals upstream (#1023, #1024, #1025, open on 2026-12-18), all in use here by the fork (`SwiftArgumentParser-Performance-2026-12-18.md`).
 

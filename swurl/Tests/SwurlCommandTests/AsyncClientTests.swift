@@ -147,6 +147,33 @@ import Testing
         #expect(server.stop().map { String(decoding: $0, as: UTF8.self).components(separatedBy: "GET ").count - 1 } == [2])
     }
 
+    /// Their time is over before their turn comes: it counts from when they were asked for, wherever they wait, and those without a limit wait on.
+    @Test(arguments: [false, true]) func lateBeforeItsTurn(isHostFull: Bool) async throws {
+        let gates = ScriptedServer.Gates(), server = try ScriptedServer(gates: gates)
+        server.start([[.readRequest, .open(1), .wait(2), .send(Self.answer("a")), .readRequest, .send(Self.answer("b"))]])
+        defer { gates.openAll() }
+        var limits = AsyncClientLimits(), late = TransferOptions()
+        if isHostFull { limits.maximumConnectionsPerHost = 1 } else { limits.maximumCount = 1 }
+        late.connection.transferTimeout = .nanoseconds(1)
+        var client: AsyncClient? = Self.client(gates, limits)
+        let url = try Self.url(server.port)
+        func start(_ options: TransferOptions) -> Task<Response, any Error> {
+            Task.immediate(executorPreference: OwnThreads.executor) { [client] in try await client!.response(to: url, options) }
+        }
+        let first = start(TransferOptions())
+        await Self.wait(for: 1, gates)
+        // (One is the client's next, the others are in its list; and then one that waits for as long as it takes.)
+        for task in (0..<3).map({ _ in start(late) }) { await #expect { try await task.value } throws: { ($0 as? TransferError)?.code == .timedOut } }
+        let last = start(TransferOptions())
+        gates.open(2)
+        #expect(try await first.value.body == [0x61])
+        let answer = try await last.value
+        #expect(answer.body == [0x62] && answer.metrics.total! >= answer.metrics.queued + answer.metrics.redirecting && answer.metrics.redirecting < .milliseconds(500))
+        client = nil
+        await Self.wait(for: 0, gates)
+        #expect(server.stop().map { String(decoding: $0, as: UTF8.self).components(separatedBy: "GET ").count - 1 } == [2])
+    }
+
     /// A handshake that nobody answers ends with the only one who waits for it, and its host's one place is another's at once.
     @Test func cancelledWhileConnecting() async throws {
         let gates = ScriptedServer.Gates(), server = try ScriptedServer(gates: gates)

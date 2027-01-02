@@ -4,6 +4,7 @@ import BytesTesting
 import BytesTestSupport
 import Dispatch
 import SwurlCore
+import Synchronization
 import Testing
 import WebSocket
 
@@ -21,6 +22,69 @@ import WebSocket
                 async let second = socket.receive()
                 try await socket.send("a")
                 #expect(try await Set([#require(first).text, #require(second).text]) == ["one", "two"])
+            }
+        }
+        server.stop()
+    }
+
+    /// A message is there: a task that was cancelled doesn't get it, so that a loop over a busy WebSocket ends. Another does.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `cancelled with a message there`() async throws {
+        let server = try WebSocketScript.serve(following: Self.words) { WebSocketScript.hearAll(from: $0) }
+        do {
+            let socket = try await AsyncWebSocket.connect(to: "ws://127.0.0.1:\(server.port)/")
+            #expect(try await socket.receive()?.text == "one")
+            let result = await Task(executorPreference: OwnThreads.executor) {
+                withUnsafeCurrentTask { $0!.cancel() }
+                return try await socket.receive()
+            }.result
+            if case .failure(WebSocketFailure.cancelled) = result {} else { Issue.record("\(result)") }
+            #expect(try await socket.receive()?.text == "two")
+        }
+        server.stop()
+    }
+
+    /// What was sent before gets there, though the task was cancelled before it closes: more than the system takes at once, and a server that begins to read only then.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `closed by a cancelled task`() async throws {
+        let count = 900_000, isClosing = Atomic(false), (results, result) = AsyncStream<Bool>.makeStream()
+        let server = try WebSocketScript.serve { descriptor in
+            while !isClosing.load(ordering: .relaxed) { sched_yield() }
+            // (The message under a head of fourteen bytes, then a masked Close with its code.)
+            let isWhole = WebSocketScript.hear(count + 14, from: descriptor) != nil && WebSocketScript.hear(8, from: descriptor)?.first == 0x88
+            WebSocketScript.say([0x88, 2, 0x03, 0xE8], to: descriptor)
+            result.yield(isWhole)
+            result.finish()
+            WebSocketScript.hearAll(from: descriptor)
+        }
+        do {
+            let socket = try await AsyncWebSocket.connect(to: "ws://127.0.0.1:\(server.port)/")
+            try await socket.send([UInt8](repeating: 1, count: count).span.bytes, as: .binary)
+            await Task(executorPreference: OwnThreads.executor) {
+                withUnsafeCurrentTask { $0!.cancel() }
+                isClosing.store(true, ordering: .relaxed)
+                await socket.close(until: .in(.seconds(20)))
+            }.value
+            #expect(socket.closeCode == .normal)
+            for await isWhole in results { #expect(isWhole) }
+        }
+        server.stop()
+    }
+
+    /// (With a sanitizer the other tests keep every core busy, and as many yields take half a minute.)
+    private static let turns = isSanitizedBuild ? 300 : 3000
+
+    /// One who comes by without having waited, and finds nothing more, doesn't take it from another that waits: what comes next is told to that one.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `one waits and another comes by`() async throws {
+        let server = try WebSocketScript.serve { descriptor in while WebSocketScript.hear(7, from: descriptor) != nil { WebSocketScript.say([0x81, 1, 0x61], to: descriptor) } }
+        do {
+            let socket = try await AsyncWebSocket.connect(to: "ws://127.0.0.1:\(server.port)/")
+            for turn in 0..<Self.turns {
+                let waiting = Task(executorPreference: OwnThreads.executor) { try await socket.receive()?.text }
+                // (At every moment of the other's wait.)
+                for _ in 0..<(turn % 50) { sched_yield() }
+                try await socket.send("a")
+                let other = Task(executorPreference: OwnThreads.executor) { try await socket.receive()?.text }
+                try await socket.send("a")
+                #expect(try await [waiting.value, other.value] == ["a", "a"])
             }
         }
         server.stop()

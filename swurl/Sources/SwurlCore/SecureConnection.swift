@@ -2,7 +2,7 @@ internal import Bytes
 internal import BytesCrypto
 internal import BytesQUIC
 internal import BytesSockets
-internal import BytesTLS
+package import BytesTLS
 internal import Darwin
 internal import FileBytes
 internal import HTTP2
@@ -17,7 +17,7 @@ public struct TLSOptions: Sendable, Equatable {
     public var rootFiles: [[UInt8]] = []
     /// `--capath`, `SSL_CERT_DIR`: folders with a root in each file, named as `openssl rehash` does.
     public var rootDirectories: [[UInt8]] = []
-    /// `--ca-native`: whether macOS is asked about a server the named roots don't vouch for. (It is without named ones: ``consultsSystem``.)
+    /// `--ca-native`: whether macOS is asked about a server the named roots don't vouch for. (Without named ones it always is, unless there are revocation lists.)
     public var asksSystem = false
     /// `--crlfile`: a PEM file of the revocation lists every certificate but the root's must have one of, or `nil` for no such check.
     public var revocationFile: [UInt8]?
@@ -118,6 +118,7 @@ package enum TrustedRoots {
         }
         var verifier = CertificateVerifier(trustStore: store)
         verifier.revocationLists = lists
+        verifier.serverKeyUsage = .asOpenSSL
         return Judge(verifier: verifier)
     }
 
@@ -125,24 +126,35 @@ package enum TrustedRoots {
     ///
     /// A chain those roots vouched for a moment ago isn't checked again (``AcceptedChains``). Only that is remembered: not a refusal, not macOS's word, and nothing
     /// where there are revocation lists. That the server has the certificate's key is TLS's to check, each time; so are its status here, and a pinned key by the caller.
+    ///
+    /// - Returns: The path to one of the roots; `nil` if it's macOS that trusts the server.
+    @discardableResult
     package static func verify(
         _ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions, by judge: Judge, unixTime time: Int = Int(Timestamp.now.seconds)
-    ) throws(Connection.CertificateRefusal) {
-        let verifier = judge.verifier, remembers = verifier.revocationLists == nil
-        if !remembers || !judge.accepted.contains(chain, host: host, unixTime: time, now: AcceptedChains.now) {
+    ) throws(Connection.CertificateRefusal) -> VerifiedChain? {
+        let verifier = judge.verifier, remembers = verifier.revocationLists == nil, path: VerifiedChain?
+        if remembers, let known = judge.accepted.finding(chain, host: host, unixTime: time, now: AcceptedChains.now) { path = known.path } else {
             do {
-                let validity = try verifier.verify(chain: chain, host: host.span.bytes, unixTime: time)
-                if remembers { judge.accepted.insert(chain, host: host, validity: validity, now: AcceptedChains.now) }
+                let found = try verifier.verify(chain: chain, host: host.span.bytes, unixTime: time)
+                if remembers { judge.accepted.insert(chain, host: host, validity: found.validity, path: found, now: AcceptedChains.now) }
+                path = found
             } catch {
                 // Only a chain that leads to no known root is macOS's to judge.
                 let isKnown = switch error {
                 case .unableToGetLocalIssuer, .selfSigned, .selfSignedInChain: !options.consultsSystem || !SystemTrust.trusts(chain, host: host)
                 default: true
                 }
-                if isKnown { throw Connection.CertificateRefusal(reason: error.transferError(host: host.span.bytes), alert: error.alert) }
+                if isKnown { throw Connection.CertificateRefusal(reason: error.transferError(host: host.span.bytes), alert: error.alert, problem: error) }
+                path = nil
             }
         }
-        if options.asksStatus { try verifyStatus(status, chain, verifier) }
+        guard options.asksStatus else { return path }
+        do throws(Connection.CertificateRefusal) { try verifyStatus(status, chain, verifier) } catch {
+            var error = error
+            error.path = path
+            throw error
+        }
+        return path
     }
 
     /// Checks the word a server sent about its certificate. (Where only macOS knows the issuer, none does: it has no path to check it by.)
@@ -196,16 +208,6 @@ extension CertificateError {
         how to fix it, please visit the webpage mentioned above.
         """)
     }
-
-    /// The alert the server is told.
-    var alert: TLSAlert {
-        switch self {
-        case .expired, .notYetValid: .certificateExpired
-        case .unableToGetLocalIssuer, .unableToGetIssuer, .selfSigned, .selfSignedInChain: .unknownCA
-        case .revoked: .certificateRevoked
-        default: .badCertificate
-        }
-    }
 }
 
 extension TLSClientError {
@@ -214,9 +216,9 @@ extension TLSClientError {
         switch self {
         case .unsupportedServerVersion:
             TransferError(.tlsConnectError, "TLS connect error: the server speaks no version of TLS that was offered (swurl has 1.2 and 1.3)")
-        case let .peerAlert(alert): TransferError(.tlsConnectError, "TLS connect error: the server refused: \(alert)")
+        case let .peerAlert(alert): TransferError(.tlsConnectError, "TLS connect error: \(alert.sentence)")
         case .truncated: TransferError(.tlsConnectError, "TLS connect error: unexpected eof while reading")
-        case let .failed(alert): TransferError(.tlsConnectError, "TLS connect error: \(alert)")
+        case let .failed(failure): TransferError(.tlsConnectError, "TLS connect error: \(failure)")
         }
     }
 }
@@ -304,6 +306,12 @@ extension Connection {
         return tls?.session.isResumed ?? false
     }
 
+    /// The certificates the server sent, or had sent when the session began that this one goes on with.
+    var serverChain: [[UInt8]] {
+        if let http3 { return http3.session.quic.certificateChain }
+        return tls?.session.certificateChain ?? []
+    }
+
     /// The TLS handshake.
     ///
     /// - Parameter verify: Judges the server's certificates: throws the reason to go no further. (Not asked in a resumed one.)
@@ -380,6 +388,8 @@ extension Connection {
     package struct CertificateRefusal: Error {
         package var reason: TransferError
         var alert: TLSAlert
+        /// What's wrong with the chain; `nil` if it's something else, such as its status, or the roots. And the path it was found good by before that.
+        var problem: CertificateError?, path: VerifiedChain?
     }
 
     /// Whether the next request can go out on it.
@@ -453,7 +463,7 @@ extension Connection {
             if tls!.session.status == .peerClosed { return 0 }
             // Records that carry nothing (tickets, key updates, empty ones) are few in an honest connection.
             fruitless += 1
-            guard fruitless < Self.maximumFruitlessReceiveCount else { throw .tls(.failed(.unexpectedMessage)) }
+            guard fruitless < Self.maximumFruitlessReceiveCount else { throw .tls(.failed(TLSFailure(.unexpectedMessage))) }
             // An answer to a key update, for instance.
             if tls!.session.hasPendingOutput, tls!.session.status == .connected, tls!.outgoing.isEmpty { try flushSecure(until: deadline) }
             // Whoever sends without end may be sending nothing of use, and never lets this wait.

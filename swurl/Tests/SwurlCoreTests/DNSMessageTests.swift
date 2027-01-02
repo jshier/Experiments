@@ -27,13 +27,15 @@ struct DNSMessageTests {
     @Test func answers() {
         #expect(DNSMessage.addresses(.a, in: Self.answer) == [[192, 0, 2, 1], [192, 0, 2, 2]])
         #expect(DNSMessage.addresses(.aaaa, in: Self.answer) == [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]])
-        // Cut anywhere, it says nothing; nor does it with an error, or as a question.
-        for count in 0..<Self.answer.count { #expect(DNSMessage.addresses(.a, in: Array(Self.answer[..<count])).isEmpty, "\(count)") }
-        for (offset, value) in [(3, 0x83), (2, 0x01)] as [(Int, UInt8)] {
+        // Cut anywhere, it says nothing; nor does it with a server's failure, or as a question. That there's no such name is an answer.
+        for count in 0..<Self.answer.count { #expect(DNSMessage.addresses(.a, in: Array(Self.answer[..<count])) == nil, "\(count)") }
+        for (offset, value) in [(3, 0x82), (3, 0x85), (2, 0x01)] as [(Int, UInt8)] {
             var other = Self.answer
             other[offset] = value
-            #expect(DNSMessage.addresses(.a, in: other).isEmpty)
+            #expect(DNSMessage.addresses(.a, in: other) == nil)
         }
+        let noSuchName: [UInt8] = [0, 0, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0x61, 0, 0, 1, 0, 1]
+        #expect(DNSMessage.addresses(.a, in: noSuchName) == [] && DNSMessage.addresses(.a, in: noSuchName.dropLast()) == nil)
     }
 
     /// Whatever a byte is changed to, the end is where it was.
@@ -42,7 +44,7 @@ struct DNSMessageTests {
             for value in [0, 1, 0x3F, 0x40, 0xC0, 0xFF] as [UInt8] {
                 var other = Self.answer
                 other[offset] = value
-                #expect(DNSMessage.addresses(.a, in: other).allSatisfy { $0.count == 4 })
+                #expect(DNSMessage.addresses(.a, in: other)?.allSatisfy { $0.count == 4 } ?? true)
             }
         }
     }

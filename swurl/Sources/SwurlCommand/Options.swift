@@ -15,7 +15,7 @@ struct Ordered: Sendable {
     @Sendable static func parse(_ text: String) -> Self {
         // Unsafe: a global counter. Safe: only the parser runs this, on the main thread, before anything else does.
         unsafe count += 1
-        return unsafe Self(value: [UInt8](text.utf8), order: count)
+        return unsafe Self(value: text.commandLineBytes, order: count)
     }
 }
 
@@ -44,7 +44,7 @@ struct Swurl: ParsableCommand {
     var urls: [String] = []
 
     /// Every URL: `Arguments` writes those without `--url` with it. (These, `-o`, and `-T` don't reach the parser: `Arguments.lists(_:)`.)
-    @Option(name: .customLong("url"), parsing: .unconditionalSingleValue, help: "What to request (the same as without --url).")
+    @Option(name: .customLong("url"), parsing: .unconditionalSingleValue, help: "What to request (the same as without --url), or @file: URLs, one on a line, each saved as by -O.")
     var allURLs: [String] = []
 
     // MARK: The request
@@ -113,6 +113,15 @@ struct Swurl: ParsableCommand {
 
     @Flag(name: .customLong("digest"), help: "Prove the password with Digest instead of sending it.")
     var digest = false
+
+    @Flag(name: .customLong("negotiate"), help: "Show who you are by the tickets of your Kerberos realm (SPNEGO).")
+    var negotiate = false
+
+    @Option(name: .customLong("delegation"), parsing: .unconditional, help: "Whether the server may act for you then: none (the default), policy, or always.")
+    var delegation: String?
+
+    @Option(name: .customLong("service-name"), parsing: .unconditional, help: "What the server is called in the realm (HTTP).")
+    var serviceName: String?
 
     @Flag(name: .customLong("anyauth"), help: "Ask the server which authentication it takes, and use the best.")
     var anyAuthentication = false
@@ -470,6 +479,12 @@ struct Swurl: ParsableCommand {
     @Flag(name: .customLong("proxy-digest"), help: "As --digest, for the proxy.")
     var proxyDigest = false
 
+    @Flag(name: .customLong("proxy-negotiate"), help: "As --negotiate, for the proxy.")
+    var proxyNegotiate = false
+
+    @Option(name: .customLong("proxy-service-name"), parsing: .unconditional, help: "As --service-name, for the proxy.")
+    var proxyServiceName: String?
+
     @Flag(name: .customLong("proxy-anyauth"), help: "As --anyauth, for the proxy.")
     var proxyAnyAuthentication = false
 
@@ -708,7 +723,6 @@ struct TransferRate: Sendable {
     }
 }
 
-/// A size: bytes, or with a unit of 1024
 /// A size: bytes, or with a unit of 1024 (`k`, `M`, `G`, `T`, `P`).
 struct ByteSize: Sendable {
     var byteCount: Int

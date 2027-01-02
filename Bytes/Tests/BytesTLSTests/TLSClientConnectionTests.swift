@@ -351,7 +351,7 @@ private func connect(_ peer: inout Peer, recordLimit: UInt64? = nil) throws -> T
 
     @Test func malformedRecords() throws {
         for (bytes, error) in [
-            (Array("HTTP/1.1 400 Bad Request\r\n\r\n".utf8), .failed(.unexpectedMessage)),
+            (Array("HTTP/1.1 400 Bad Request\r\n\r\n".utf8), .failed(.notTLS)),
             ([23, 3, 3, 0, 20], .failed(.unexpectedMessage)), // Protected, before there are keys.
             ([22, 3, 3, 0x40, 0x01], .failed(.recordOverflow)),
             ([22, 3, 3, 0, 0], .failed(.unexpectedMessage)),
@@ -450,6 +450,43 @@ private func connect(_ peer: inout Peer, recordLimit: UInt64? = nil) throws -> T
             }
             #expect(throws: TLSClientError.failed(.userCanceled)) { _ = try client.take(TestRecords.plain(.handshake, hello)) }
             #expect(try client.written().isEmpty)
+        }
+    }
+
+    /// user_canceled ends nothing, whatever its level, in the handshake or after it: close_notify does, which is to follow (RFC 8446, 6.1). Without that the end of
+    /// the transport is still a truncation. A server may send a few of them.
+    @Test(arguments: [1, 2] as [UInt8]) func userCanceled(level: UInt8) throws {
+        let canceled = [level, TLSAlert.userCanceled.rawValue]
+        /// What a connected client makes of some records: its data, or its error.
+        func outcome(_ records: (inout TestRecords) -> [UInt8]) throws -> (data: [UInt8]?, error: TLSClientError?, end: TLSClientError?) {
+            var peer = Peer(server: TestServer())
+            var client = try connect(&peer)
+            do throws(TLSClientError) {
+                let data = try client.take(records(&peer.writing!))
+                do throws(TLSClientError) { try client.receiveEnd() } catch { return (data, nil, error) }
+                return (data, nil, nil)
+            } catch { return (nil, error, nil) }
+        }
+        #expect(try outcome { $0.seal([1, 2]) + $0.seal(canceled, .alert) } == ([1, 2], nil, .truncated))
+        #expect(try outcome { $0.seal(canceled, .alert) + $0.seal([3]) + $0.seal([1, 0], .alert) } == ([3], nil, nil))
+        // Another alert after it is that alert; nine are too many.
+        #expect(try outcome { $0.seal(canceled, .alert) + $0.seal([2, 80], .alert) } == (nil, .peerAlert(.internalError), nil))
+        #expect(try outcome { records in Array((0..<8).map { _ in records.seal(canceled, .alert) }.joined()) } == ([], nil, .truncated))
+        #expect(try outcome { records in Array((0..<9).map { _ in records.seal(canceled, .alert) }.joined()) } == (nil, .failed(.unexpectedMessage), nil))
+
+        // In the handshake: unprotected before ServerHello, and under its keys.
+        for hasKeys in [false, true] {
+            for (count, error) in [(1, TLSClientError.peerAlert(.closeNotify)), (8, .peerAlert(.closeNotify)), (9, .failed(.unexpectedMessage))] {
+                var client = TLSClientConnection(configuration()), server = TestServer()
+                let hello = try server.serverHello(for: Peer.hello(client.written()))
+                if hasKeys { _ = try client.take(TestRecords.plain(.handshake, hello)) }
+                var sealing = TestRecords(server.serverHandshake!)
+                func alert(_ content: [UInt8]) -> [UInt8] { hasKeys ? sealing.seal(content, .alert) : TestRecords.plain(.alert, content) }
+                for _ in 0..<min(count, 8) { #expect(try client.take(alert(canceled)).isEmpty) }
+                #expect(client.status == .handshaking)
+                let last = alert(count == 9 ? canceled : [1, 0])
+                #expect(throws: error) { _ = try client.take(last) }
+            }
         }
     }
 

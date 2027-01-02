@@ -23,7 +23,7 @@ public struct URLGlobError: Error, Sendable, Equatable {
             for _ in 0..<max(position - 1, 1) { text.append(0x20) }
             text.append(ascii: "^")
         }
-        return String(decoding: text, as: UTF8.self)
+        return CommandLineText.string(text)
     }
 
     public static func ==(a: Self, b: Self) -> Bool { a.code == b.code && a.message == b.message }

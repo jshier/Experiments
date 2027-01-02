@@ -41,9 +41,11 @@ final class QUICFront: Sendable {
     func sendMark(to client: UInt16) { relay.sendMark(to: client) }
 
     /// Passes on what the clients sent last, and ends both. The clients must be gone.
+    ///
+    /// - Parameter leavesPort: For another front on the same port. Otherwise nobody else gets it, and whoever asks there is refused.
     @discardableResult
-    func stop() -> [ScriptedQUICServer.Connection] {
-        relay.stop()
+    func stop(leavesPort: Bool = false) -> [ScriptedQUICServer.Connection] {
+        relay.stop(leavesPort: leavesPort)
         return server.stop()
     }
 }
@@ -57,7 +59,7 @@ private final class Relay: Sendable {
     private struct State {
         /// The client's port of each connection.
         var clientPorts: [UInt16] = []
-        var isRunning = true, isStopped = false
+        var isRunning = true, isStopped = false, hasLeftPort = false
         /// How many connections the server may say nothing more to: the first ones.
         var hushedCount = 0
     }
@@ -86,9 +88,9 @@ private final class Relay: Sendable {
     func sendMark(to client: UInt16) { Self.send([0], from: listener, to: client) }
     func sendLate(to client: UInt16) { Self.send([0x40] + [UInt8](repeating: 7, count: 40), from: listener, to: client) }
 
-    func stop() {
+    func stop(leavesPort: Bool = false) {
         guard !state.withLock({ state in
-            defer { state.isStopped = true }
+            defer { (state.isStopped, state.hasLeftPort) = (true, state.hasLeftPort || leavesPort) }
             return state.isStopped
         }) else { return }
         // (No packet is that short. What's sent on the loopback interface comes in order.)
@@ -97,8 +99,11 @@ private final class Relay: Sendable {
             close(last)
         }
         ended.wait { state.withLock { !$0.isRunning } }
-        close(listener)
+        // (Connected to where nobody is, the socket keeps the port, and whoever sends to it is refused: another test's server, of another process even, would answer.)
+        if leavesPort { close(listener) } else { _ = Self.name(9) { connect(listener, $0, $1) } }
     }
+
+    deinit { if !state.withLock(\.hasLeftPort) { close(listener) } }
 
     private static func socket() throws -> Int32 {
         let descriptor = Darwin.socket(AF_INET, SOCK_DGRAM, 0)

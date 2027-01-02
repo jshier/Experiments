@@ -1,3 +1,5 @@
+import BytesBase64
+import BytesCrypto
 import BytesSockets
 import BytesTestSupport
 import Darwin
@@ -23,6 +25,10 @@ final class ScriptedServer: Sendable {
         case send([UInt8])
         /// The same in writes of so many bytes.
         case sendInPieces([UInt8], Int)
+        /// Answers the last head read, which asks for a WebSocket, with a 101, and sends these frames along with it: in writes of so many bytes, if it's not all at once.
+        case openWebSocket([UInt8], pieces: Int = .max)
+        /// Reads a client's frame, noted as if it were a request's head: its opcode, and its payload unmasked.
+        case readFrame
         /// Reads the body, sending each piece back before reading the next.
         case echoBody
         /// Reads HTTP/2 frames (after the preface's head) up to the end of a request's stream.
@@ -33,12 +39,16 @@ final class ScriptedServer: Sendable {
         case readData(UInt32)
         /// The same up to a stream's RST_STREAM.
         case readReset(UInt32)
+        /// The same up to a PING, or the answer to one.
+        case readPing(isAnswer: Bool = false)
         /// Sends no more, and reads until the client goes.
         case close
         /// Ends the connection with a reset.
         case reset
         /// From now on nothing comes from it any more, no acknowledgement either: as a network that's gone. (What it sends goes to an interface that's down.)
         case goSilent
+        /// Goes on once the client's system has all that was sent, which takes a while on the loopback interface, too.
+        case untilArrived
         /// Reads until the client goes.
         case waitForClose
         /// Lets every step waiting for the gate, in any connection of the same ``Gates``, go on.
@@ -58,6 +68,8 @@ final class ScriptedServer: Sendable {
 
         /// Every gate, for a test that's over: a script the client never finished mustn't hold its threads.
         func openAll() { open(-1) }
+
+        func isOpen(_ gate: Int) -> Bool { opened.withLock { $0.contains(gate) } }
 
         func wait(_ gate: Int) { changed.wait { opened.withLock { $0.contains(gate) || $0.contains(-1) } } }
     }
@@ -127,16 +139,19 @@ final class ScriptedServer: Sendable {
                     received.replaceSubrange((used + 1)..<end, with: [UInt8(methods.count)] + methods)
                     read(2 + methods.count)
                 case let .send(bytes): send(bytes[...])
-                case let .sendInPieces(bytes, size):
-                    for start in stride(from: 0, to: bytes.count, by: size) {
-                        guard send(bytes[start..<min(start + size, bytes.count)]) else { break }
-                    }
+                case let .sendInPieces(bytes, size): sendInPieces(bytes, size)
+                case let .openWebSocket(frames, size):
+                    let key = RecordedHead(head).value("sec-websocket-key") ?? "", text = Array((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8)
+                    let answer = Base64.encodedString(HashAlgorithm.sha1.hash(text.span.bytes).bytes)
+                    sendInPieces([UInt8]("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(answer)\r\n\r\n".utf8) + frames, size)
+                case .readFrame: readFrame()
                 case .echoBody: readBody(echoing: true)
                 // (DATA or HEADERS, with END_STREAM.)
                 case let .readStream(stream): readFrames { $0 < 2 && $1 & 1 != 0 && $2 == stream }
                 case let .readWindowUpdate(stream): readFrames { type, _, number in type == 8 && number == stream }
                 case let .readData(stream): readFrames { type, _, number in type == 0 && number == stream }
                 case let .readReset(stream): readFrames { type, _, number in type == 3 && number == stream }
+                case let .readPing(isAnswer): readFrames { type, flags, _ in type == 6 && flags & 1 == (isAnswer ? 1 : 0) }
                 case .close:
                     shutdown(descriptor, SHUT_WR)
                     readToEnd()
@@ -146,6 +161,9 @@ final class ScriptedServer: Sendable {
                     setsockopt(descriptor, SOL_SOCKET, SO_LINGER, &linger, socklen_t(MemoryLayout<Darwin.linger>.size))
                     return
                 case .goSilent: SocketOptions.bind(descriptor, AF_INET, toInterface: if_nametoindex("gif0"))
+                case .untilArrived:
+                    var count: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
+                    while getsockopt(descriptor, SOL_SOCKET, SO_NWRITE, &count, &size) == 0, count > 0 { sched_yield() }
                 case .waitForClose:
                     readToEnd()
                     return
@@ -202,6 +220,24 @@ final class ScriptedServer: Sendable {
             let note = [UInt8]("BYTES \(digits)\r\n\r\n".utf8)
             received.replaceSubrange(used..<(used + count), with: note)
             used += note.count
+        }
+
+        private mutating func readFrame() {
+            while received.count - used < 2 { guard receive() else { return } }
+            let first = received[used], short = Int(received[used + 1] & 0x7F), mask = used + (short < 126 ? 2 : short == 126 ? 4 : 10)
+            while received.count < mask + 4 { guard receive() else { return } }
+            let count = short < 126 ? short : received[(used + 2)..<mask].reduce(0) { $0 << 8 | Int($1) }
+            while received.count < mask + 4 + count { guard receive() else { return } }
+            let payload = (0..<count).map { received[mask + 4 + $0] ^ received[mask + $0 & 3] }
+            let note = [UInt8]("FRAME \(first >> 7):\(first & 15) ".utf8) + (count > 1000 ? [UInt8]("\(count) bytes".utf8) : payload) + [0x0D, 0x0A, 0x0D, 0x0A]
+            received.replaceSubrange(used..<(mask + 4 + count), with: note)
+            used += note.count
+        }
+
+        private func sendInPieces(_ bytes: [UInt8], _ size: Int) {
+            for start in stride(from: 0, to: bytes.count, by: Swift.min(size, bytes.count)) {
+                guard send(bytes[start..<(start + Swift.min(size, bytes.count - start))]) else { break }
+            }
         }
 
         @discardableResult private mutating func readBody(echoing: Bool = false) -> Bool {

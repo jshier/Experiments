@@ -39,8 +39,9 @@ public struct KeptFile: Sendable {
         }
         let isThere = identity != nil && FileIO.identity(path) == identity
         if isThere, kept.changeCount == changeCount, now <= until { return false }
-        let (bytes, until) = kept.contents(now: now)
-        (self.until, changeCount) = (until, kept.changeCount)
+        // (Asked before: what changes in between, on another thread, is written the next time.)
+        let count = kept.changeCount, (bytes, end) = kept.contents(now: now)
+        (until, changeCount) = (end, count)
         if isThere, bytes == written { return false }
         identity = nil
         do { try FileIO.replace(path, with: bytes.span.bytes) } catch { return false }

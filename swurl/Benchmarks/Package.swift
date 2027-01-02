@@ -46,6 +46,21 @@ let package = Package(
             ],
             swiftSettings: settings
         ),
+        // What requests with credentials leave of them in memory: `mise run scan`.
+        .executableTarget(
+            name: "CredentialScan",
+            dependencies: [
+                "SwurlRequester",
+                .product(name: "SwurlCore", package: "swurl"),
+                .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesCrypto", package: "Bytes"),
+                .product(name: "BytesSecretScan", package: "Bytes"),
+                .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "HTTPBytes", package: "HTTPBytes"),
+                .product(name: "HTTP2", package: "HTTPBytes"),
+            ],
+            swiftSettings: settings
+        ),
         // What an app that asks one server gets, by protocol, connections, and sockets, and a network path with delay, loss, and a rate for it: `../choices`.
         .executableTarget(
             name: "ClientChoices",

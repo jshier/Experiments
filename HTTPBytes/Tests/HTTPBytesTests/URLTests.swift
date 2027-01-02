@@ -458,6 +458,37 @@ private struct CurlParts {
         #expect(url.description == description && description == "\(url)" && !String(reflecting: [url]).contains("cret"))
     }
 
+    /// Names with other bytes than ASCII's are someone else's to translate, who is asked about nothing else; what that gives is read like any host.
+    @Test func convertedHosts() {
+        /// `reference` from `http://a.test/b/c`, or by itself, with `answer` for the host; and what was asked for.
+        func read(_ text: String, answer: String?, resolves: Bool = false) -> (url: Result<String, HTTPURLError>, asked: [String]) {
+            var asked: [String] = []
+            let bytes = latin1(text), convert = { (host: RawSpan) -> [UInt8]? in
+                asked.append(latin1(host))
+                return answer.map(latin1)
+            }
+            do throws(HTTPURLError) {
+                let base = try parse("http://a.test/b/c"), url: HTTPURL
+                url = try resolves ? base.resolving(bytes.span.bytes, options: .redirect, asciiHost: convert) : HTTPURL(parsing: bytes.span.bytes, asciiHost: convert)
+                return (.success(latin1(url.bytes)), asked)
+            } catch { return (.failure(error), asked) }
+        }
+        let long = String(repeating: "x", count: 255)
+        for (text, answer, url) in [
+            ("\u{FC}.test", "xn--tda.test", .success("http://xn--tda.test/")), ("https://u:\u{FC}@%FC.test:81/\u{FC}?\u{FC}#\u{FC}", "xn--tda.test", .success("https://u:\u{FC}@xn--tda.test:81/\u{FC}?\u{FC}#\u{FC}")),
+            ("http://\u{FC}", "127.1", .success("http://127.0.0.1/")), ("http://\u{FC}", long, .success("http://\(long)/")),
+            ("http://\u{FC}/", nil, .failure(.internationalizedHost)), ("http://\u{FC}/", "\u{FC}", .failure(.internationalizedHost)), ("http://\u{FC}/", "a#b", .failure(.invalidHost)),
+            ("http://\u{FC}/", "a%62", .failure(.invalidHost)), ("http://\u{FC}/", "", .failure(.invalidHost)), ("http://\u{FC}/", ".", .failure(.invalidHost)),
+        ] as [(String, String?, Result<String, HTTPURLError>)] {
+            let found = read(text, answer: answer)
+            #expect(found.url == url && found.asked == [text.hasSuffix("test") || text.contains("%") ? "\u{FC}.test" : "\u{FC}"], "\(text)")
+        }
+        for text in ["http://a.test/\u{FC}", "http://u:\u{FC}@127.1", "http://a b/", "http://\u{FC} b/", ""] { #expect(read(text, answer: "b").asked.isEmpty, "\(text)") }
+        for (reference, url) in [("//\u{FC}.test/../d", "http://e.test/d"), ("https://\u{FC}/d e", "https://e.test/d%20e"), ("\u{FC}", "http://a.test/b/%FC")] {
+            #expect(read(reference, answer: "e.test", resolves: true).url == .success(url), "\(reference)")
+        }
+    }
+
     @Test func stringsThatAreNoURLs() {
         #expect(throws: HTTPURLError.empty) { _ = try HTTPURL("") }
         #expect(throws: HTTPURLError.missingScheme) { _ = try HTTPURL("example.com", defaultScheme: nil) }

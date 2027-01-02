@@ -17,8 +17,8 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
     /// Where the body goes.
     enum Destination {
         case standardOutput
-        /// `/dev/null`: nothing is written at all.
-        case nothing
+        /// `/dev/null`, by that name, or `--out-null`: nothing is written at all.
+        case nothing([UInt8]?)
         /// A file, made when there's something to put in it.
         case file([UInt8])
     }
@@ -33,6 +33,8 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         var failsOnError = false
         /// `-C`: the file is added to, and the server must answer with the rest.
         var resumeOffset = 0
+        /// `-C -` with something in the file: another try goes on where the last one ended, rather than from there.
+        var resumesTries = false
         /// `-J`: the server may name the file.
         var takesServerName = false
         var createsDirectories = false
@@ -58,9 +60,11 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         var asksForRange = false
         /// `--etag-save`.
         var savesETag = false
+        /// `ws:`, `wss:`: what's written are messages, and nothing else said of a response holds for them.
+        var isWebSocket = false
     }
 
-    let settings: Settings
+    private(set) var settings: Settings
     let messages: Messages
     private(set) var destination: Destination
     /// The open file, or -1.
@@ -140,17 +144,23 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
             if serverName == nil { serverName = Self.fileName(inDisposition: field.value) }
         case .location where settings.takesServerName:
             locationName = Self.fileName(inLocation: field.value)
-        case .lastModified where settings.keepsLastModified || settings.timeCondition != nil: lastModified = try? HTTPDate(parsing: field.value)
+        case .lastModified where settings.keepsLastModified || settings.timeCondition != nil: lastModified = Self.date(field.value)
         case .eTag where settings.savesETag: newETag = [UInt8](copying: field.value)
         case .retryAfter:
             retryAfter = HTTPToken.decimal(field.value) ?? 0
-            retryDate = retryAfter == 0 ? try? HTTPDate(parsing: field.value) : nil
+            retryDate = retryAfter == 0 ? Self.date(field.value) : nil
         case .contentRange:
             guard let range = try? HTTPContentRange(parsing: field.value) else { return }
             rangeStart = range.range?.lowerBound
             rangeTotal = range.completeLength
         default: break
         }
+    }
+
+    /// HTTP's date, or what else curl takes for one: some servers write their own.
+    private static func date(_ value: RawSpan) -> HTTPDate? {
+        if let date = try? HTTPDate(parsing: value) { return date }
+        return LooseDate.parse([UInt8](copying: value)).map { HTTPDate(secondsSince1970: Int64($0)) }
     }
 
     mutating func receiveHead(_ head: ResponseHead, bytes: RawSpan) throws(TransferError) -> BodyDisposition {
@@ -173,6 +183,11 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         if settings.takesServerName, status / 100 == 2 || status / 100 == 3, case .file = destination, descriptor < 0, let name = serverName ?? locationName {
             isServerNamed = true
             destination = .file(settings.directory + name)
+        }
+        if settings.isWebSocket {
+            // (As curl has it, which shows no such head with `-i` either.)
+            if head.status == .switchingProtocols { note("Received 101, Switching to WebSocket") }
+            return .deliver
         }
         if settings.showsHeaders, !isDiscarding {
             if settings.stylesHeaders { try writeStyled(bytes) } else { try collect(bytes) }
@@ -330,7 +345,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
             return
         }
         if settings.createsDirectories, !createDirectories(of: path) {
-            messages.error("Failed to create directory for '\(String(decoding: path, as: UTF8.self))': \(String(systemError: errno))")
+            messages.error("Failed to create directory for '\(CommandLineText.string(path))': \(String(systemError: errno))")
             throw .unwritable(ofByteCount: vectorByteCount)
         }
         // A server's choice of name never replaces a file, unless the user said so.
@@ -339,7 +354,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         } else if settings.clobbers == false || isServerNamed && settings.clobbers != true {
             descriptor = FileIO.open(path, O_WRONLY | O_CREAT | O_EXCL)
             var number = 1
-            while descriptor < 0, errno == EEXIST, settings.clobbers == false, number < 100 {
+            while descriptor < 0, errno == EEXIST, settings.clobbers == false {
                 let numbered = Self.numbered(path, number)
                 descriptor = FileIO.open(numbered, O_WRONLY | O_CREAT | O_EXCL)
                 if descriptor >= 0 { destination = .file(numbered) }
@@ -349,7 +364,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
             descriptor = FileIO.open(path, O_WRONLY | O_CREAT | O_TRUNC)
         }
         guard descriptor >= 0 else {
-            messages.warning("Failed to open the file \(String(decoding: path, as: UTF8.self)): \(String(systemError: errno))")
+            messages.warning("Failed to open the file \(CommandLineText.string(path)): \(String(systemError: errno))")
             throw .unwritable(ofByteCount: vectorByteCount)
         }
     }
@@ -357,16 +372,24 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
     // MARK: Ends
 
     /// The file's name, for `%{filename_effective}`.
-    var fileName: [UInt8]? { if case let .file(path) = destination { path } else { nil } }
+    var fileName: [UInt8]? {
+        switch destination {
+        case .standardOutput: nil
+        case let .nothing(name): name
+        case let .file(path): path
+        }
+    }
 
-    /// `--xattr`: says in the file's extended attributes where it's from.
+    /// `--xattr`: says in the file's extended attributes where it's from. Before it's closed; one that had nothing to open it for gets none, as with curl.
     func describeFile(_ url: HTTPURL, referer: [UInt8], type: [UInt8]) {
         guard descriptor > STDERR_FILENO, case let .file(path) = destination else { return }
-        let origin = (try? [UInt8](alignedByteCapacity: url.byteCountWithoutUserInfo, writing: { writer throws(BytesError) in try url.writeWithoutUserInfo(to: &writer) })) ?? []
+        var origin = (try? [UInt8](alignedByteCapacity: url.byteCountWithoutUserInfo, writing: { writer throws(BytesError) in try url.writeWithoutUserInfo(to: &writer) })) ?? []
+        // (`ws` for `http`, as it was given.)
+        if settings.isWebSocket { origin.replaceSubrange(..<4, with: "ws".utf8) }
         for (name, value) in [("user.creator", [UInt8]("curl".utf8)), ("user.xdg.referrer.url", referer), ("user.mime_type", type), ("user.xdg.origin.url", origin)] where !value.isEmpty {
             // Unsafe: `fsetxattr` reads the name and the value. Safe: the name ends in a zero, and it's told the value's size.
             guard value.withUnsafeBytes({ unsafe fsetxattr(descriptor, name, $0.baseAddress, $0.count, 0, 0) }) == 0 else {
-                messages.warning("Error setting extended attributes on '\(String(decoding: path, as: UTF8.self))': \(String(systemError: errno))")
+                messages.warning("Error setting extended attributes on '\(CommandLineText.string(path))': \(String(systemError: errno))")
                 return
             }
         }
@@ -384,7 +407,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
                 let descriptor = descriptor
                 // Unsafe: two times next to each other, as `futimes` takes them. Safe: a pair is that array.
                 let failed = withUnsafeBytes(of: &times) { unsafe futimes(descriptor, $0.baseAddress!.assumingMemoryBound(to: timeval.self)) } != 0
-                if failed { messages.warning("Failed to set filetime \(lastModified.secondsSince1970) on '\(String(decoding: path, as: UTF8.self))': \(String(systemError: errno))") }
+                if failed { messages.warning("Failed to set filetime \(lastModified.secondsSince1970) on '\(CommandLineText.string(path))': \(String(systemError: errno))") }
             }
             // What a network file system couldn't keep is told only now.
             let open = descriptor
@@ -397,18 +420,23 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
     func removeFile() {
         guard case let .file(path) = destination, descriptor >= 0, FileIO.isRegular(descriptor) else { return }
         _ = unsafe FileIO.withPath(path) { unsafe unlink($0) }
-        messages.note("Removed output file: \(String(decoding: path, as: UTF8.self))")
+        messages.note("Removed output file: \(CommandLineText.string(path))")
     }
 
-    /// Before another try: what this one wrote to a file goes.
+    /// Before another try: what this one wrote to a file goes, or is what the next goes on from.
     mutating func startOver() {
         guard case .file = destination, descriptor >= 0, writtenByteCount > 0 else { return }
         var information = stat()
         // Unsafe: `fstat` fills the structure. Safe: it's one of its own.
         guard unsafe fstat(descriptor, &information) == 0, information.st_mode & S_IFMT == S_IFREG else { return }
-        messages.note("Throwing away \(writtenByteCount) bytes")
-        _ = ftruncate(descriptor, off_t(settings.resumeOffset))
-        lseek(descriptor, 0, SEEK_END)
+        if settings.resumesTries {
+            // (Only what follows what's there is ever added to it: ``receiveHead(_:bytes:)``.)
+            settings.resumeOffset &+= writtenByteCount
+        } else {
+            messages.note("Throwing away \(writtenByteCount) bytes")
+            _ = ftruncate(descriptor, off_t(settings.resumeOffset))
+            lseek(descriptor, 0, SEEK_END)
+        }
         writtenByteCount = 0
         bodyByteCount = 0
     }
@@ -435,6 +463,8 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
                 continue
             }
             position += 9
+            while position < count, value.byte(at: position).isASCIIBlank { position += 1 }
+            guard position < count else { return nil }
             var end = UInt8(ascii: ";")
             if case let quote = value.byte(at: position), quote == UInt8(ascii: "\"") || quote == UInt8(ascii: "'") {
                 end = quote
@@ -524,6 +554,11 @@ extension Output {
 
     mutating func didSecure(_ summary: String) { note(summary) }
 
+    mutating func didReceiveCertificates(_ certificates: ServerCertificates) {
+        guard settings.trace != nil else { return }
+        for line in certificates.summary { note(line) }
+    }
+
     mutating func willSend(_ head: RawSpan) {
         hasShownBody = false
         settings.trace?.head(head, isSent: true)
@@ -547,7 +582,7 @@ extension Output {
     /// Readies the meter once there's a connection, or a second has passed: a refused one shows none.
     private mutating func startProgress(_ start: UInt64) {
         guard meter == nil, bar == nil else { return }
-        if settings.showsBar { bar = ProgressBar(resumeOffset: settings.resumeOffset) }
+        if settings.showsBar { bar = ProgressBar(columns: TerminalWidth.columns, resumeOffset: settings.resumeOffset) }
         if settings.showsMeter { meter = ProgressMeter(started: start, resumeOffset: settings.resumeOffset) }
     }
 

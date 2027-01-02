@@ -23,9 +23,9 @@ public enum DataOption: Sendable {
 /// A data option's file that can't be read.
 public struct DataFileError: Error, Sendable, Equatable {
     public var name: [UInt8]
-    var path: String { String(decoding: name, as: UTF8.self) }
+    var path: String { CommandLineText.string(name) }
     /// `Failed to open NAME`.
-    public var message: String { "Failed to open " + String(decoding: name, as: UTF8.self) }
+    public var message: String { "Failed to open " + CommandLineText.string(name) }
 }
 
 /// The bytes `-d` and its companions make: a body, or with `-G` a query.

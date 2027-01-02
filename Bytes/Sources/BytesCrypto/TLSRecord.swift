@@ -457,9 +457,9 @@ extension TLSRecordSealer: ResettableByteTransform {
 ///
 /// A record is a unit: it's opened only once all of it has arrived (its tag covers it all), straight into the
 /// output: ciphertext copied in, tag checked, decrypted in place. Plaintext is never released before its record
-/// is authenticated. Other content: a close_notify alert ends the stream (`.finished`); another alert throws; a
-/// KeyUpdate updates the keys (the opener must have the traffic secret); NewSessionTicket messages are skipped, or kept when asked to. Any
-/// failure throws ``BytesError/invalidValue`` or ``BytesError/mismatch``.
+/// is authenticated. Other content: a close_notify alert ends the stream (`.finished`); user_canceled, which says that one follows, is
+/// passed over; another alert throws; a KeyUpdate updates the keys (the opener must have the traffic secret); NewSessionTicket messages are
+/// skipped, or kept when asked to. Any failure throws ``BytesError/invalidValue`` or ``BytesError/mismatch``.
 ///
 /// A handshake message may span records (RFC 8446, 5.1): its first part is kept until the rest arrives, in a buffer
 /// allocated only then and capped at 256 KiB (a local limit, not the protocol's). Until it
@@ -486,6 +486,8 @@ public struct TLSRecordOpener: ~Copyable, Sendable {
     private static var maximumTicketCount: Int { 4 }
     /// Whether to drop the unprotected change_cipher_spec records TLS 1.3 tolerates during a handshake.
     package var allowsChangeCipherSpec = false
+    /// The user_canceled alerts so far.
+    private var warningCount: UInt8 = 0
 
     /// Creates an opener for one direction's keys. It can't follow a KeyUpdate: one throws.
     ///
@@ -682,8 +684,15 @@ extension TLSRecordOpener: ResettableByteTransform {
                         // An alert: exactly a level and a description.
                         guard opened.count == 2 else { throw TLSAlert.decodeError }
                         guard let received = TLSAlert(rawValue: span.bytes.byte(at: 1)) else { throw TLSAlert.illegalParameter }
-                        receivedAlert = true
-                        alert = received
+                        if received == .userCanceled {
+                            // RFC 8446, 6.1: whatever its level says, close_notify is to follow. (Java's sockets send both.) Until that has come nothing
+                            // has ended, and a server could send it for ever.
+                            warningCount &+= 1
+                            guard Int(warningCount) <= TLS12RecordOpener.maximumWarningCount else { throw TLSAlert.unexpectedMessage }
+                        } else {
+                            receivedAlert = true
+                            alert = received
+                        }
                     } else if opened.type == .handshake {
                         // (Through a local: SwiftFormat's isEmpty rule rewrites a tuple's `count > 0`.)
                         let handshakeLength = opened.count
@@ -694,7 +703,7 @@ extension TLSRecordOpener: ResettableByteTransform {
                 }
                 consumed = reader.byteOffset
                 produced &+= contentType == .applicationData ? count : 0
-                if contentType == .alert, let received = alert {
+                if contentType == .alert, receivedAlert, let received = alert {
                     if received == .closeNotify {
                         isClosed = true
                         return TransformProgress(consumed: consumed, produced: produced, status: .finished)

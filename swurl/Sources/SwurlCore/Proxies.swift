@@ -25,10 +25,17 @@ public struct ProxyOptions: Sendable {
     /// `-p`: a tunnel for `http` URLs too.
     public var tunnels = false
     /// `--proxy-header`: for the proxy alone. (The request's own never go to it when there's a tunnel.)
-    public var headers: [CustomHeader] = []
+    public var headers: [CustomHeader] = [] {
+        didSet { headersHaveCredentials = CustomHeader.haveCredentials(headers) }
+    }
+
+    /// As ``RequestOptions/headersHaveCredentials``.
+    private(set) var headersHaveCredentials = false
     public var credentials: Credentials?
     /// As ``RequestOptions/schemes``.
     public var schemes: AuthenticationSchemes
+    /// As ``RequestOptions/negotiation``.
+    public var negotiation = NegotiationOptions()
     /// How an `https` proxy is judged, and told who's there: nothing of the server's.
     public var tls = TLSOptions()
 
@@ -41,13 +48,14 @@ public struct ProxyOptions: Sendable {
 }
 
 extension ProxyOptions {
+    /// Who Negotiate is for, if it may be used.
+    var negotiationTarget: NegotiationTarget? { schemes.contains(.negotiate) ? NegotiationTarget(negotiation, url) : nil }
+
+    /// Whether there's anything to tell it of who's asking.
+    var asksWhoIsThere: Bool { credentials != nil || schemes.contains(.negotiate) }
+
     /// As ``RequestOptions/header(_:)``.
     func header(_ name: StaticString) -> CustomHeader? { CustomHeader.first(name, in: headers) }
-}
-
-extension TransferOptions {
-    /// Takes the proxies `url` goes through, if they depend on it, for a connection that's made once.
-    mutating func chooseProxies(for url: borrowing HTTPURL) { if let proxies { (socks, proxy) = proxies.proxies(for: url) } }
 }
 
 /// Which proxy a URL goes through. Asked for every hop: a redirect can lead to a host that's reached directly, or from one.
@@ -93,5 +101,16 @@ public struct ProxySettings: Sendable {
         guard let block = IPAddress(parsing: network.span.bytes) else { return nil }
         guard bits <= block.bitWidth, let address = IPAddress(parsing: host.span.bytes) else { return false }
         return address.isInBlock(block, prefixLength: bits)
+    }
+}
+
+extension Authentication {
+    /// Has a proxy be told who's asking.
+    ///
+    /// - Parameter isSameAsBefore: Whether it's the proxy that was told last, if any was: another knows nothing of its nonce.
+    func ask(_ proxy: ProxyOptions, isSameAsBefore: Bool) {
+        self.proxy.wanted = proxy.schemes
+        self.proxy.isOverridden = proxy.header("Proxy-Authorization") != nil
+        self.proxy.change(credentials: proxy.credentials, bearer: nil, target: proxy.negotiationTarget, isSameOrigin: isSameAsBefore)
     }
 }

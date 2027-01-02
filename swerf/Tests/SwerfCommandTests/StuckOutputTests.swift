@@ -37,4 +37,15 @@ struct StuckOutputTests {
         // (Hung, it would be stopped after 20 seconds.)
         #expect(server.finish().exitCode == 0)
     }
+
+    /// Started without standard output, it doesn't take what it opens, connections among it, for it.
+    @Test func `no output at all`() throws {
+        let port = try #require(Socket.freePort()), server = try Program("/bin/sh", ["-c", "exec '\(#require(Programs.swerf))' -s -B 127.0.0.1 -p \(port) <&- >&-"])
+        var connection: Socket?
+        while connection == nil { connection = Socket.connected(SOCK_STREAM, to: UInt16(port)) }
+        let kinds = OpenSockets.kinds(in: server.identifier)
+        #expect(kinds[STDIN_FILENO] == PROX_FDTYPE_VNODE && kinds[STDOUT_FILENO] == PROX_FDTYPE_VNODE && kinds.values.contains(PROX_FDTYPE_SOCKET))
+        server.send(SIGTERM)
+        #expect(server.finish().exitCode == 0)
+    }
 }

@@ -4,6 +4,7 @@
 #
 # usage: Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...
 #        Tools/check --changed | --since REV [--no-clients] [--list] [the same options]
+#        Tools/check --only asan,tsan [--workers N] [--jobs N] [--root DIR] [PACKAGE...]
 #
 #   PACKAGE      a package's directory in the repository (`HTTPBytes`): name the changed ones and their clients, or have them found:
 #   --changed    the packages with changes that aren't committed (new files too; Markdown alone changes nothing), and every package that
@@ -12,7 +13,8 @@
 #   --no-clients leaves out the packages that only use a changed one
 #   --list       says what would be checked and why (package, tests or thresholds, reason), and checks nothing
 #   --quick      leaves the thresholds out (they need a quiet machine and an optimized build)
-#   --only       only these parts, separated by commas
+#   --only       only these parts, separated by commas. Two run only when they're named: `asan` and `tsan`, the tests built with AddressSanitizer and
+#                ThreadSanitizer, those that Tools/sanitizers.tsv has (each package's, with why others aren't there); without a PACKAGE, all it has
 #   --workers N  test bundles at once (default: half the performance cores; each bundle runs its own tests in parallel)
 #   --jobs N     `swift build -j N` (default: SwiftPM's)
 #   --root DIR   the packages are in DIR: another clone of the repository (default: this one)
@@ -25,6 +27,9 @@
 # Each has an empty directory for its tests' files (EXPERIMENTS_TEST_DIRECTORY, where BytesTestSupport's TemporaryDirectory makes them): what
 # is still there afterwards is a failure, and is shown and removed.
 #
+# The sanitizers' tests are built in folders of their own (.build-asan, .build-tsan; minutes the first time), with SANITIZED defined, by which a test that takes
+# thousands of turns takes fewer. What a sanitizer reports fails its bundle, when its tests pass too. (Tools/lib/thread-sanitizer.txt: what isn't a race of ours.)
+#
 # Output, tab-separated, a line for each part as it ends: ok|FAIL, package, part, seconds, details. What a failed part said goes to
 # stderr, and everything to files in a directory, named at the end if anything failed, else removed. A threshold file no benchmark ran for is a failure (a stale one).
 # Exit: 0 when everything passed, 1 when anything failed, 2 for bad usage.
@@ -33,6 +38,7 @@
 #   Tools/check --changed --quick
 #   Tools/check --quick HTTPBytes swurl
 #   Tools/check --only thresholds Bytes HTTPBytes
+#   Tools/check --only tsan swurl
 source "$(dirname "$0")/lib/common.sh" || exit 2
 set +e
 
@@ -53,13 +59,24 @@ while [[ $# -gt 0 ]]; do
         *) packages+=("${1%/}"); shift ;;
     esac
 done
-[[ ${#packages[@]} -gt 0 || -n "$since" ]] || usage 2
+sanitizers='' listed='' # Whether nothing else is asked for, and whether the packages are all that the list has.
+[[ ! "$parts" =~ ^(asan|tsan)(,(asan|tsan))*$ ]] || sanitizers=yes
+[[ ${#packages[@]} -gt 0 || -n "$since" || -n "$sanitizers" ]] || usage 2
 [[ ${#packages[@]} -eq 0 || -z "$since" ]] || die "--changed and --since find the packages: name none"
 [[ -n "$since" || ( -z "$list" && $clients == yes ) ]] || die "--list and --no-clients go with --changed or --since"
-[[ "$parts" =~ ^(tests|gates|thresholds)(,(tests|gates|thresholds))*$ ]] || die "--only takes tests, gates, thresholds, not '$parts'"
+[[ "$parts" =~ ^(tests|gates|thresholds|asan|tsan)(,(tests|gates|thresholds|asan|tsan))*$ ]] || die "--only takes tests, gates, thresholds, asan, tsan, not '$parts'"
 root="$(cd "$root" 2> /dev/null && pwd)" || die "no directory for --root"
 # has_task PACKAGE: whether its mise.toml has a `test` task.
 has_task() { grep -q '^\[tasks\.test\]' "$root/$1/mise.toml" 2> /dev/null; }
+wants() { [[ ",$parts," == *",$1,"* ]]; }
+# What runs with a sanitizer: the other clone's list, if it has one.
+sanitized="$root/Tools/sanitizers.tsv"
+[[ -f "$sanitized" ]] || sanitized="$TOOLS_DIR/sanitizers.tsv"
+if [[ -n "$sanitizers" && -z "$since" && ${#packages[@]} -eq 0 ]]; then
+    while IFS= read -r package; do packages+=("$package"); done < <(PARTS=",$parts," perl -F'\t' -lane 'print $F[0] if !/^#/ && @F > 2 && index($ENV{PARTS}, ",$F[1],") >= 0 && !$seen{$F[0]}++' "$sanitized")
+    [[ ${#packages[@]} -gt 0 ]] || die "no packages for $parts in $sanitized"
+    listed=yes
+fi
 if [[ -n "$since" ]]; then
     git -C "$root" rev-parse --verify -q "$since^{commit}" > /dev/null || die "no commit '$since' in $root"
     mkdir -p "$TOOLS_CACHE/manifests"
@@ -92,7 +109,6 @@ done
 cores=$(sysctl -n hw.perflevel0.logicalcpu 2> /dev/null || sysctl -n hw.ncpu)
 [[ -n "$workers" ]] || workers=$(( cores / 2 ))
 [[ "$workers" -gt 0 ]] || workers=1
-wants() { [[ ",$parts," == *",$1,"* ]]; }
 
 output="$(mktemp -d "${TMPDIR:-/tmp}/check.XXXXXX")" || exit 2
 trap 'kill $(jobs -p) 2> /dev/null; exit 130' INT TERM HUP
@@ -102,6 +118,15 @@ export CHECK_OUTPUT="$output" CHECK_PLATFORM="$developer/Platforms/MacOSX.platfo
 CHECK_HELPER="$(dirname "$(xcrun --find swift)")/../libexec/swift/pm/swiftpm-testing-helper"
 export CHECK_HELPER
 [[ -x "$CHECK_HELPER" ]] || die "no swiftpm-testing-helper at $CHECK_HELPER"
+if wants asan || wants tsan; then
+    # A sanitizer's library has to be there before anything else is, and the program that runs the tests doesn't link it.
+    CHECK_ASAN="$(xcrun clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)" CHECK_TSAN="$(xcrun clang -print-file-name=libclang_rt.tsan_osx_dynamic.dylib)"
+    [[ -f "$CHECK_ASAN" && -f "$CHECK_TSAN" ]] || die "Xcode's toolchain has no sanitizers' libraries"
+    # (Swift Testing copies 9 bytes out of 8 to compare an optional number with a literal (Swift 6.4.4); what our code reads and writes is checked without `memcpy`'s own check.
+    # A trap stays one, for the tests that expect it of a process, which has the library too.)
+    CHECK_ASAN_OPTIONS="replace_intrin=0:handle_sigtrap=0:strip_env=0" CHECK_TSAN_OPTIONS="suppressions=$TOOLS_DIR/lib/thread-sanitizer.txt:handle_sigtrap=0:strip_env=0"
+    export CHECK_ASAN CHECK_TSAN CHECK_ASAN_OPTIONS CHECK_TSAN_OPTIONS
+fi
 
 # report RC PACKAGE PART SECONDS DETAILS LOG: a part's line; a failure's text, and a mark that something failed.
 report() {
@@ -110,7 +135,7 @@ report() {
     printf '%s\t%s\t%s\t%s\t%s\n' "$word" "$2" "$3" "$4" "$5"
     if [[ "$1" != 0 ]]; then
         # (Issues and errors with what follows them, else the end.)
-        LC_ALL=C perl -pe 's/\e\[[0-9;]*m//g' "$6" 2> /dev/null | LC_ALL=C grep -aE 'recorded an issue|error:|warning:|^FAIL|WORSE|worse|deviat|Fatal|Crash|signal' -A 3 | head -40 >&2
+        LC_ALL=C perl -pe 's/\e\[[0-9;]*m//g' "$6" 2> /dev/null | LC_ALL=C grep -aE 'recorded an issue|error:|warning:|Sanitizer:|^FAIL|WORSE|worse|deviat|Fatal|Crash|signal' -A 3 | head -40 >&2
         echo "  (all of it: $6)" >&2
     fi
 }
@@ -140,37 +165,65 @@ leftovers() {
     rm -rf "${1:?}"
     [[ "$count" == 0 ]]
 }
-# run_bundle ROOT|PACKAGE|BUNDLE: one test bundle, as `swift test` starts it, from the package's directory.
+# run_bundle ROOT|PACKAGE|BUNDLE|SANITIZER: one test bundle, as `swift test` starts it, from the package's directory; SANITIZER is what it's built with, `asan`, `tsan`, or nothing.
 run_bundle() {
-    local root package bundle again name log rc start=$SECONDS details files left TIMEFORMAT='%R %U %S'
-    IFS='|' read -r root package bundle again <<< "$1"
-    name="$(basename "$bundle" .xctest)"
-    log="$CHECK_OUTPUT/$package-$name$again.txt"
+    local root package bundle sanitizer again name title log rc start=$SECONDS details files left library='' reports TIMEFORMAT='%R %U %S'
+    IFS='|' read -r root package bundle sanitizer again <<< "$1"
+    name="$(basename "$bundle" .xctest)" title="$name${sanitizer:+-$sanitizer}"
+    log="$CHECK_OUTPUT/$package-$title$again.txt"
+    case "$sanitizer" in asan) library="$CHECK_ASAN" ;; tsan) library="$CHECK_TSAN" ;; esac
     cd "$root/$package" || return
     files="$(files_directory)" || return
     # (`time` writes to the shell's own stderr: the group's.)
-    { time EXPERIMENTS_TEST_DIRECTORY="$files" DYLD_FRAMEWORK_PATH="$CHECK_PLATFORM/Library/Frameworks" DYLD_LIBRARY_PATH="$CHECK_PLATFORM/usr/lib" "$CHECK_HELPER" \
-        --test-bundle-path "$bundle/Contents/MacOS/$name" "$bundle/Contents/MacOS/$name" --testing-library swift-testing > "$log" 2>&1 < /dev/null; } 2> "$log.time"
+    { time (
+        [[ -z "$sanitizer" ]] || export DYLD_INSERT_LIBRARIES="$library" ASAN_OPTIONS="$CHECK_ASAN_OPTIONS" TSAN_OPTIONS="$CHECK_TSAN_OPTIONS"
+        EXPERIMENTS_TEST_DIRECTORY="$files" DYLD_FRAMEWORK_PATH="$CHECK_PLATFORM/Library/Frameworks" DYLD_LIBRARY_PATH="$CHECK_PLATFORM/usr/lib" exec "$CHECK_HELPER" \
+            --test-bundle-path "$bundle/Contents/MacOS/$name" "$bundle/Contents/MacOS/$name" --testing-library swift-testing > "$log" 2>&1 < /dev/null
+    ); } 2> "$log.time"
     rc=$?
-    perl -lane 'printf "%s\t%s\t%.1f\t%.1f\n", @ARGV_, ($F[1] + $F[2]) / ($F[0] || 0.1), $F[0] if @F == 3; BEGIN { @ARGV_ = splice @ARGV, 0, 2 }' "$package" "$name" "$log.time" > "$log.weight"
+    perl -lane 'printf "%s\t%s\t%.1f\t%.1f\n", @ARGV_, ($F[1] + $F[2]) / ($F[0] || 0.1), $F[0] if @F == 3; BEGIN { @ARGV_ = splice @ARGV, 0, 2 }' "$package" "$title" "$log.time" > "$log.weight"
     details="$(LC_ALL=C grep -aoE 'Test run with .*' "$log" | tail -1)"
     # (69: the bundle has no test that runs.)
     [[ $rc != 69 ]] || { rc=0; details="no tests"; }
     [[ $rc != 0 || -n "$details" ]] || { rc=1; details="ended without a result"; }
     left="$(leftovers "$files" "$log")" || { rc=1; details="$left; $details"; }
+    reports="$(LC_ALL=C grep -acE '(WARNING|ERROR): (Thread|Address)Sanitizer' "$log")"
+    [[ "$reports" == 0 ]] || { rc=1; details="$reports reports of the sanitizer; $details"; }
     # Failed by time limits, and nothing else? (Swift Testing's says so in the issue's line, BytesTesting's in the one after it.)
-    if [[ $rc != 0 && -z "$left" && -z "$again" ]] && perl -ne '
+    if [[ $rc != 0 && -z "$left" && "$reports" == 0 && -z "$again" ]] && perl -ne '
         if ($open) { $limits += /Time limit was exceeded/; $issues++; $open = 0 }
         if (/recorded an issue/) { if (/Time limit was exceeded/) { $limits++; $issues++ } else { $open = 1 } }
         END { exit !($issues && !$open && $limits == $issues) }' "$log"; then
         echo "$1|-alone" > "$log.alone"
     fi
-    report "$rc" "$package" "$name$again" $((SECONDS - start)) "$details" "$log"
+    report "$rc" "$package" "$title$again" $((SECONDS - start)) "$details" "$log"
 }
 export -f report files_directory leftovers run_bundle
 
 read -r -a prebuilt <<< "$("$TOOLS_DIR/swift-syntax-prebuilt" flags 2> /dev/null)"
 bundles=() others=()
+# build_tests PACKAGE PART ARGUMENT...: builds its tests with these arguments for `swift build`, and reports it. Fails if there's nothing to run.
+build_tests() {
+    local package="$1" part="$2" log="$output/$1-$2.txt" start=$SECONDS rc details=''
+    shift 2
+    (cd "$root/$package" && swift build --build-tests ${jobs[@]+"${jobs[@]}"} ${prebuilt[@]+"${prebuilt[@]}"} "$@") > "$log" 2>&1 < /dev/null
+    rc=$?
+    # (A dependency's warnings aren't ours: one that was downloaded, or a package outside the repository.)
+    if ROOTS="$root:$(cd "$root" && pwd -P)" LC_ALL=C perl -ne '
+        BEGIN { @roots = split /:/, $ENV{ROOTS} }
+        s/\e\[[0-9;]*m//g;
+        next if !/(warning|error):/ || m{/\.build[^/]*/checkouts/} || /^[\s|]*[`|]- /;
+        next if m{^(/[^:]+):\d+:} && !grep { index($1, "$_/") == 0 } @roots;
+        $found = 1;
+        END { exit !$found }' "$log"; then
+        [[ $rc != 0 ]] || details="warnings"
+        rc=1
+    fi
+    report "$rc" "$package" "$part" $((SECONDS - start)) "$details" "$log"
+    [[ $rc == 0 || "$details" == warnings ]]
+}
+# test_targets PACKAGE: the manifest's. (A removed one leaves its bundle behind.)
+test_targets() { (cd "$root/$1" && swift package describe --type json 2> /dev/null | jq -r '.targets[] | select(.type == "test") | .name'); }
 if [[ -n "${tools:-}" ]] && wants tests; then
     log="$output/Tools-tests.txt" start=$SECONDS
     "$root/Tools/tests/run" ${toolchecks[@]+"${toolchecks[@]}"} > "$log" 2>&1 < /dev/null
@@ -194,35 +247,48 @@ if wants tests; then
             continue
         fi
         [[ -d "$root/$package/Tests" ]] || { note "$package has no tests"; continue; }
-        log="$output/$package-build.txt" start=$SECONDS
-        (cd "$root/$package" && swift build --build-tests ${jobs[@]+"${jobs[@]}"} ${prebuilt[@]+"${prebuilt[@]}"}) > "$log" 2>&1 < /dev/null
-        rc=$? details=''
-        # (A dependency's warnings aren't ours: one that was downloaded, or a package outside the repository.)
-        if ROOTS="$root:$(cd "$root" && pwd -P)" LC_ALL=C perl -ne '
-            BEGIN { @roots = split /:/, $ENV{ROOTS} }
-            s/\e\[[0-9;]*m//g;
-            next if !/(warning|error):/ || m{/\.build[^/]*/checkouts/} || /^[\s|]*[`|]- /;
-            next if m{^(/[^:]+):\d+:} && !grep { index($1, "$_/") == 0 } @roots;
-            $found = 1;
-            END { exit !$found }' "$log"; then
-            [[ $rc != 0 ]] || details="warnings"
-            rc=1
-        fi
-        report "$rc" "$package" build $((SECONDS - start)) "$details" "$log"
-        [[ $rc == 0 || "$details" == warnings ]] || continue
+        build_tests "$package" build || continue
         if has_task "$package"; then
             others+=("$package|mise run test")
         elif grep -rql '^import XCTest' "$root/$package/Tests"; then
             others+=("$package|swift test --skip-build")
         else
             binaries="$(cd "$root/$package" && swift build --show-bin-path)"
-            # Only the manifest's test targets: a removed one leaves its bundle behind.
             while IFS= read -r target; do
-                [[ -d "$binaries/$target.xctest" ]] && bundles+=("$root|$package|$binaries/$target.xctest")
-            done < <(cd "$root/$package" && swift package describe --type json 2> /dev/null | jq -r '.targets[] | select(.type == "test") | .name')
+                [[ -d "$binaries/$target.xctest" ]] && bundles+=("$root|$package|$binaries/$target.xctest|")
+            done < <(test_targets "$package")
         fi
     done
 fi
+for sanitizer in asan tsan; do
+    wants "$sanitizer" || continue
+    options=(--scratch-path ".build-$sanitizer" -Xswiftc -DSANITIZED)
+    case "$sanitizer" in
+        # (In release: Bytes' tests take half a minute in all, where in debug two bundles weren't done after five.)
+        asan) options+=(--sanitize address -c release) ;;
+        # (The compiler's own verifier refuses what it makes of BytesCompression for this sanitizer, which then runs: Swift 6.4.4.)
+        tsan) options+=(--sanitize thread -Xswiftc -Xfrontend -Xswiftc -disable-llvm-verify) ;;
+    esac
+    for package in ${packages[@]+"${packages[@]}"}; do
+        [[ "$measured" != *" $package "* ]] || continue
+        targets="$(PACKAGE="$package" PART="$sanitizer" perl -F'\t' -lane 'print $F[2] if !/^#/ && @F > 2 && $F[0] eq $ENV{PACKAGE} && $F[1] eq $ENV{PART}' "$sanitized")"
+        if [[ -z "$targets" ]]; then
+            [[ -n "$listed" ]] || note "$package: nothing for $sanitizer in $(basename "$sanitized")"
+            continue
+        fi
+        build_tests "$package" "build-$sanitizer" "${options[@]}" || continue
+        [[ "$targets" != '*' ]] || targets="$(test_targets "$package")"
+        binaries="$(cd "$root/$package" && swift build "${options[@]}" --show-bin-path)"
+        for target in $targets; do
+            if [[ -d "$binaries/$target.xctest" ]]; then
+                bundles+=("$root|$package|$binaries/$target.xctest|$sanitizer")
+            else
+                echo "error: $package has no tests $target" > "$output/$package-$target-$sanitizer.txt"
+                report 1 "$package" "$target-$sanitizer" 0 "no such tests" "$output/$package-$target-$sanitizer.txt"
+            fi
+        done
+    done
+done
 
 if wants gates; then
     for package in ${packages[@]+"${packages[@]}"}; do

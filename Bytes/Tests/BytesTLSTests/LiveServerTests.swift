@@ -1,13 +1,15 @@
 #if canImport(Darwin)
 import Bytes
 import BytesTLS
+import BytesTLSTestSupport
 import Darwin
 import Foundation
 import Testing
 
 // A check against real servers, on this machine only and not part of the suite: `TLS_LIVE=PORT[,PORT…] swift test --filter
 // LiveServerTests`, with something like `openssl s_server -www -accept PORT` listening on 127.0.0.1. TLS_LIVE_ALPN names the
-// protocols offered (http/1.1 by default), TLS_LIVE_MAX=1.2 offers no newer version.
+// protocols offered (http/1.1 by default), TLS_LIVE_MAX=1.2 offers no newer version. TLS_LIVE_KEYLOG is the file of the server's `-keylogfile`: this side's lines
+// must be in it.
 
 private let ports = (ProcessInfo.processInfo.environment["TLS_LIVE"] ?? "").split(separator: ",").compactMap { UInt16($0) }
 
@@ -45,6 +47,8 @@ private let ports = (ProcessInfo.processInfo.environment["TLS_LIVE"] ?? "").spli
         var configuration = TLSClientConfiguration(serverName: "localhost", applicationProtocols: protocols, maximumVersion: maximum), tickets: [TLSSessionTicket] = []
         configuration.requestsTickets = true
         if let ticket { check(configuration.resume(ticket, now: 1_000_000)) }
+        let logged = LoggedLines()
+        configuration.keyLog = logged.log
         var tls = TLSClientConnection(configuration)
         func send(_ bytes: [UInt8]) throws {
             guard !bytes.isEmpty else { return }
@@ -81,6 +85,11 @@ private let ports = (ProcessInfo.processInfo.environment["TLS_LIVE"] ?? "").spli
         }
         tls.close()
         _ = try? send(tls.written())
+        if let path = ProcessInfo.processInfo.environment["TLS_LIVE_KEYLOG"] {
+            let theirs = try Set(String(contentsOfFile: path, encoding: .utf8).split(separator: "\n").map { $0.lowercased() })
+            #expect(logged.lines.count == (tls.version == .tls1_2 ? 1 : 5) && logged.lines.allSatisfy { theirs.contains($0.lowercased()) })
+            print("port \(port): \(logged.lines.count) lines of the key log are the server's")
+        }
         return (tls.isResumed, tickets)
     }
 }

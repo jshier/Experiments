@@ -12,5 +12,5 @@ HTTP1	^HTTP1ChunkedDecoder\.next\(	none	^(?!HTTP1ChunkedDecoder\.nextByState)	A 
 HTTP2	^HTTP2ClientConnection\.next\(	none	allocObject|_swift_(retain|release)|etadata|swift_once|swift_beginAccess|unspecialized|slot\(of|receiveData	DATA's payload and plain fields without retains, exclusivity checks, or calls to find the stream
 HTTP3	^HTTP3ClientConnection\.takeData\(	none	.	More of a DATA frame without a call
 HTTP3	^HTTP3ClientConnection\.nextEvent\(	none	allocObject|_swift_(retain|release)|swift_once|swift_beginAccess|unspecialized	A stream's frames and fields without retains or exclusivity checks
-HTTPBytes	^HTTPURL\.init\(parsing	vector128	bl,blr	A URL as it stands: its delimiters found 64 bytes at a time
+HTTPBytes	^HTTPURL\.init\(parsing:defaultScheme:options:\)	vector128	bl,blr	A URL as it stands: its delimiters found 64 bytes at a time
 WebTransport	^WebTransportSession\.(didWrite|didRead|writableByteCount|mayOpenStream|openStream|accept|receiveDatagram)\(	none	allocObject|_swift_(retain|release)|swift_once|swift_beginAccess|unspecialized	Streams opened, accepted, written, and read, and datagrams taken, without retains, exclusivity checks, or allocations

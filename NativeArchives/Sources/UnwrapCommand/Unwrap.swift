@@ -1,6 +1,7 @@
 import ArchiveCommandLine
 import ArgumentParser
 import ArgumentParserMacros
+import FileBytes
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -48,6 +49,8 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
     /// split at `--` and the split bound around the parse and the run. Shadows argument-parser's own, whose parse
     /// wouldn't see the split.
     public static func main(_ arguments: [String]?) async {
+        // (One that's closed would be the archive, or a file that's written, to whoever has something to say.)
+        FileIO.openStandardDescriptors()
         // A closed standard output is an `EPIPE` to see, not a signal ending the process: the work is cancelled where
         // standard output is the product (`ArchiveRun`), and the tool exits quietly.
         signal(SIGPIPE, SIG_IGN)

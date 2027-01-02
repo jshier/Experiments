@@ -102,14 +102,12 @@ public enum HTTP2ConnectionPreface {
 ///
 /// ```swift
 /// var parser = HTTP2FrameParser()
-/// var consumed = 0
-/// switch try parser.next(in: unread, consumed: &consumed) {
+/// switch try parser.next(in: &unread) {
 /// case .headers(let stream, let block, let endStream, let endHeaders, _): …
 /// case .rejectedHeaders(let stream, let block, let endHeaders, let error): …   // decode the block, discard it, reset the stream
 /// case .data(let stream, let payload, let endStream, _): …
 /// …
 /// }
-/// unread = unread.extracting(droppingFirst: consumed)
 /// ```
 ///
 /// It checks each frame alone and the CONTINUATION sequence; stream states, flow-control windows, and which side may
@@ -127,7 +125,24 @@ public struct HTTP2FrameParser: Sendable {
         self.maximumFrameSize = maximumFrameSize
     }
 
-    /// The next frame in `bytes` (the unconsumed bytes).
+    /// The next frame in `bytes`, the unread ones. It's taken from them, also when a stream error is thrown (``HTTP2Error/stream(_:_:)``): reset that stream and go on. (After a
+    /// connection error, nothing follows.) Nothing is for ``HTTP2Frame/needsMore``.
+    @inlinable
+    @_lifetime(copy bytes)
+    public mutating func next(in bytes: inout RawSpan) throws(HTTP2Error) -> HTTP2Frame {
+        let given = bytes
+        var consumed = 0
+        do throws(HTTP2Error) {
+            let frame = try next(in: given, consumed: &consumed)
+            bytes = given.extracting(droppingFirst: consumed)
+            return frame
+        } catch {
+            bytes = given.extracting(droppingFirst: consumed)
+            throw error
+        }
+    }
+
+    /// The next frame in `bytes` (the unconsumed bytes), for whoever keeps count of them.
     ///
     /// - Parameter consumed: Set to the frame's size (header and payload), or 0 for ``HTTP2Frame/needsMore``. Also set
     ///   when a stream error is thrown (``HTTP2Error/stream(_:_:)``): reset that stream and go on after the frame.

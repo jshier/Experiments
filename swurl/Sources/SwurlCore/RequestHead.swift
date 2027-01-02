@@ -34,6 +34,8 @@ public struct RequestFraming: Sendable {
     public var isChunked = false
     /// The head has `Expect: 100-continue`.
     public var expectsContinue = false
+    /// ``RequestHeadWriter/hasCredentials``.
+    var hasCredentials = false
 }
 
 /// Writes a request's head as curl does: the same fields in the same order, the user's own lines as they were given.
@@ -50,7 +52,15 @@ public struct RequestHeadWriter {
     /// Whose bytes a body from a ``BodySource`` has, for all of the transfer's requests.
     var supplied: SuppliedBody?
     public var trust = HopTrust()
-    public var proxy: ProxyOptions?
+    public var proxy: ProxyOptions? {
+        didSet {
+            proxyTunnels = proxy?.tunnels ?? true
+            proxyHeadersHaveCredentials = proxy?.headersHaveCredentials ?? false
+        }
+    }
+
+    /// What every request asks of ``proxy``, kept beside it: a look into an optional of its size copies all of it, also when there's none.
+    private var proxyTunnels = true, proxyHeadersHaveCredentials = false
     /// The value of `Cookie`, or empty: the jar's and `-b`'s.
     public var cookies: [UInt8] = []
     /// `Alt-Used`: the alternative service that's asked, `host:port`, or empty.
@@ -58,6 +68,14 @@ public struct RequestHeadWriter {
     public var referer: [UInt8] = []
     /// Who's asking, if anyone needs to know.
     var authentication: Authentication?
+    /// The WebSocket that's asked for.
+    var webSocket: WebSocketExchange?
+    /// Whether what's written has credentials in it, ours or in a field of the user's, so that it's cleared once it's sent, and what it was sent from too. (Cookies
+    /// aren't looked at: they stay in the jar, and in HTTP/2's and HTTP/3's tables.)
+    var hasCredentials: Bool {
+        authentication != nil || signature != nil || options.headersHaveCredentials || proxyHeadersHaveCredentials
+    }
+
     /// `--aws-sigv4`.
     var signature: AWSSignature?
     /// The head is HTTP/2's or HTTP/3's: its fields are read from what's written here, without those of a connection or of HTTP/1's framing.
@@ -91,6 +109,8 @@ public struct RequestHeadWriter {
         case .head: "HEAD"
         case .post: "POST"
         case .put: "PUT"
+        // (It has one of its own, which comes first.)
+        case .other: "GET"
         }
     }
 
@@ -99,18 +119,18 @@ public struct RequestHeadWriter {
         // Enough for almost every request: one allocation.
         head.reserveCapacity(512 &+ url.bytes.byteCount &* 2)
         var framing = RequestFraming()
+        framing.hasCredentials = hasCredentials
         let isStreamed = streamVersion != nil
-        // (Asked for once: it looks into the proxy's options.)
         let isProxied = isProxied(url)
         let isHTTP1_1 = options.version != .http1_0 && !isStreamed
         if let authentication {
             var target: [UInt8] = []
             appendTarget(url, to: &target)
             let method = options.customMethod ?? [UInt8](copying: Self.method(options, kind).bytes)
-            authentication.prepare(method: method.span.bytes, target: target.span.bytes, reachesProxy: isProxied, hasBody: kind == .post || kind == .put)
-            // (All of it at once: a head that grew would leave the credentials where it was.)
-            head.reserveCapacity(512 &+ url.bytes.byteCount &* 2 &+ secretHeadByteCount(authentication, isProxied: isProxied))
+            authentication.prepare(method: method.span.bytes, target: target.span.bytes, reachesProxy: isProxied, hasBody: kind.hasBody(body))
         }
+        // (All of it at once: a head that grew would leave the credentials where it was.)
+        if framing.hasCredentials { head.reserveCapacity(512 &+ url.bytes.byteCount &* 2 &+ secretHeadByteCount(isProxied: isProxied)) }
         // (Without its body, the request only asks what the server wants to know.)
         let isProbe = authentication?.isProbe ?? false, bodyByteCount = isProbe ? 0 : body.byteCount
 
@@ -160,11 +180,12 @@ public struct RequestHeadWriter {
         if !referer.isEmpty, options.header("Referer") == nil { appendField("Referer: ", referer, to: &head) }
         if isProxied, options.header("Proxy-Connection") == nil, proxy!.header("Proxy-Connection") == nil { append("Proxy-Connection: Keep-Alive\r\n", to: &head) }
 
-        let hasBody = kind == .post || kind == .put
+        let hasBody = kind.hasBody(body)
         if isStreamed {
             // Frames, whatever the size.
         } else if let coding = options.header("Transfer-Encoding") {
-            if coding.kind == .field, hasBody {
+            // (Without a body of any kind, too: the server has been told to expect chunks, so it gets the last one.)
+            if coding.kind == .field {
                 let value = coding.line.span.bytes.extracting(droppingFirst: coding.nameByteCount &+ 1)
                 HTTPList.forEachElement(of: value) { if $0.equalsIgnoringASCIICase("chunked") { framing.isChunked = true } }
             }
@@ -172,6 +193,7 @@ public struct RequestHeadWriter {
             framing.isChunked = true
             append("Transfer-Encoding: chunked\r\n", to: &head)
         }
+        if webSocket != nil { appendUpgrade(to: &head) }
         if !alternative.isEmpty, options.header("Alt-Used") == nil { appendField("Alt-Used: ", alternative, to: &head) }
         if !cookies.isEmpty { appendField("Cookie: ", cookies, to: &head) }
         if !options.condition.isEmpty {
@@ -179,7 +201,12 @@ public struct RequestHeadWriter {
             append("\r\n", to: &head)
         }
         // (Those for the proxy, too, when it's the one that's asked.)
-        var hasConnection = false, hasSaidTransfer = false
+        var hasConnection = false
+        // (Of swurl's own fields these are only for the next on the way: `Connection` says so, once.)
+        var saysHop = asksTransfer || webSocket != nil
+        let isForm = if case .multipart = body { true } else { false }
+        // (Asked once: nearly every request sends all of them.)
+        let leavesSomeOut = isStreamed || omitsExpect || !trust.sendsSecrets || isProbe || isForm
         for header in isProxied ? options.headers + proxy!.headers : options.headers where header.kind != .removal {
             let name = header.line.span.bytes.extracting(first: header.nameByteCount)
             // Sent above, or below.
@@ -188,32 +215,46 @@ public struct RequestHeadWriter {
                 hasConnection = true
                 continue
             }
-            if isStreamed, name.equalsIgnoringASCIICase("transfer-encoding") { continue }
-            if !trust.sendsSecrets, name.equalsIgnoringASCIICase("authorization") || name.equalsIgnoringASCIICase("cookie") { continue }
-            if isProbe, name.equalsIgnoringASCIICase("content-length") { continue }
-            // A form's own field, with its boundary, takes this one's place.
-            if kind == .post, case .multipart = body, name.equalsIgnoringASCIICase("content-type") { continue }
+            if leavesSomeOut, isLeftOut(name, isProbe: isProbe, isForm: isForm) { continue }
             appendLine(header, to: &head)
         }
         if hasBody { appendBodyFields(&framing, bodyByteCount, isProbe: isProbe, isHTTP1_1: isHTTP1_1, to: &head) }
         for header in hasConnection ? options.headers : [] where header.kind != .removal {
             guard header.line.span.bytes.extracting(first: header.nameByteCount).equalsIgnoringASCIICase("connection") else { continue }
-            appendLine(header, to: &head)
-            guard asksTransfer, !hasSaidTransfer else { continue }
-            head.removeLast(2)
-            append(", TE\r\n", to: &head)
-            hasSaidTransfer = true
+            guard saysHop else {
+                appendLine(header, to: &head)
+                continue
+            }
+            // (Written anew, as curl does it.)
+            let value = header.line.span.bytes.extracting(droppingFirst: header.nameByteCount &+ 1).trimmingASCIIBlanks()
+            append("Connection: ", to: &head)
+            head.append(copying: value)
+            if value.byteCount > 0 { append(", ", to: &head) }
+            append(webSocket != nil ? "Upgrade\r\n" : "TE\r\n", to: &head)
+            saysHop = false
         }
-        if asksTransfer, !hasSaidTransfer { append("Connection: TE\r\n", to: &head) }
+        if saysHop { append(webSocket != nil ? "Connection: Upgrade\r\n" : "Connection: TE\r\n", to: &head) }
         append("\r\n", to: &head)
         return framing
     }
 
     // MARK: Parts
 
+    /// Whether one of the user's fields isn't for this request.
+    @inline(never)
+    private func isLeftOut(_ name: RawSpan, isProbe: Bool, isForm: Bool) -> Bool {
+        if streamVersion != nil, name.equalsIgnoringASCIICase("transfer-encoding") { return true }
+        if omitsExpect, name.equalsIgnoringASCIICase("expect") { return true }
+        if !trust.sendsSecrets, name.equalsIgnoringASCIICase("authorization") || name.equalsIgnoringASCIICase("cookie") { return true }
+        if isProbe, name.equalsIgnoringASCIICase("content-length") { return true }
+        // A form's own field, with its boundary, takes this one's place.
+        return isForm && name.equalsIgnoringASCIICase("content-type")
+    }
+
     /// How long a head with credentials may be, past what most need.
-    private func secretHeadByteCount(_ authentication: Authentication, isProxied: Bool) -> Int {
-        var count = authentication.server.value.count &+ authentication.proxy.value.count &+ cookies.count &+ referer.count &+ alternative.count
+    private func secretHeadByteCount(isProxied: Bool) -> Int {
+        var count = authentication.map { $0.server.value.count &+ $0.proxy.value.count } ?? 0
+        count &+= cookies.count &+ referer.count &+ alternative.count
         count &+= options.userAgent.count &+ options.range.count &+ options.condition.count &+ (options.customMethod?.count ?? 0) &+ (options.target?.count ?? 0)
         for header in options.headers { count &+= header.line.count &+ 3 }
         for header in isProxied ? proxy!.headers : [] { count &+= header.line.count &+ 3 }
@@ -232,16 +273,17 @@ public struct RequestHeadWriter {
         var target: [UInt8] = [], payload: [UInt8] = []
         appendTarget(url, to: &target)
         let mark = target.firstIndex(of: UInt8(ascii: "?")) ?? target.count
-        if kind == .post, case let .bytes(bytes) = body { payload = bytes }
-        let isInMemory = kind == .get || kind == .head || body.byteCount == 0 || !payload.isEmpty
+        if case let .bytes(bytes) = body { payload = bytes }
+        let isInMemory = !kind.hasBody(body) || body.byteCount == 0 || !payload.isEmpty
         return AWSSignature.Subject(
             method: options.customMethod ?? [UInt8](copying: Self.method(options, kind).bytes), path: [UInt8](target[..<mark]),
-            query: [UInt8](target[mark...].dropFirst()), hostLine: hostLine, headers: options.headers, payload: payload, hasOtherBody: !isInMemory
+            query: [UInt8](target[mark...].dropFirst()), hostLine: hostLine,
+            headers: omitsExpect ? options.headers.filter { !$0.line.span.bytes.extracting(first: $0.nameByteCount).equalsIgnoringASCIICase("expect") } : options.headers, payload: payload, hasOtherBody: !isInMemory
         )
     }
 
     /// Whether the proxy itself is asked for the URL; to https servers it's a tunnel, and they're asked as if it weren't there.
-    private func isProxied(_ url: borrowing HTTPURL) -> Bool { url.scheme == .http && !(proxy?.tunnels ?? true) }
+    private func isProxied(_ url: borrowing HTTPURL) -> Bool { url.scheme == .http && !proxyTunnels }
 
     private func appendBodyFields(_ framing: inout RequestFraming, _ byteCount: Int?, isProbe: Bool, isHTTP1_1: Bool, to head: inout [UInt8]) {
         if let count = byteCount, !framing.isChunked, isProbe || options.header("Content-Length") == nil {
@@ -249,20 +291,18 @@ public struct RequestHeadWriter {
             head.append(asciiDecimal: count)
             append("\r\n", to: &head)
         }
-        if kind == .post {
-            if case let .multipart(form) = body {
-                guard !isProbe else { return }
-                appendField("Content-Type: ", form.contentType, to: &head)
-            } else if options.contentType.utf8CodeUnitCount > 0, options.header("Content-Type") == nil {
-                append("Content-Type: ", to: &head)
-                append(options.contentType, to: &head)
-                append("\r\n", to: &head)
-            }
+        if case let .multipart(form) = body {
+            guard !isProbe else { return }
+            appendField("Content-Type: ", form.contentType, to: &head)
+        } else if let contentType = options.contentType, options.header("Content-Type") == nil {
+            append("Content-Type: ", to: &head)
+            head.append(copying: contentType.utf8Span.span.bytes)
+            append("\r\n", to: &head)
         }
         // (A body that's made on the way may be small, and would wait a second for a server that says nothing.)
         let unknownByteCount = supplied == nil ? Int.max : 0
         if let custom = options.header("Expect") {
-            guard custom.kind == .field else { return }
+            guard custom.kind == .field, !omitsExpect else { return }
             HTTPList.forEachElement(of: custom.line.span.bytes.extracting(droppingFirst: custom.nameByteCount &+ 1)) {
                 if $0.equalsIgnoringASCIICase("100-continue") { framing.expectsContinue = true }
             }
@@ -272,9 +312,19 @@ public struct RequestHeadWriter {
         }
     }
 
+    /// The handshake's own fields (RFC 6455 §4.1), but those the user gave.
+    @inline(never)
+    private func appendUpgrade(to head: inout [UInt8]) {
+        guard let webSocket else { return }
+        webSocket.begin(key: options.value(ofHeader: "Sec-WebSocket-Key"))
+        if options.header("Upgrade") == nil { append("Upgrade: websocket\r\n", to: &head) }
+        if options.header("Sec-WebSocket-Version") == nil { append("Sec-WebSocket-Version: 13\r\n", to: &head) }
+        if options.header("Sec-WebSocket-Key") == nil { appendField("Sec-WebSocket-Key: ", webSocket.key, to: &head) }
+    }
+
     private func appendRange(to head: inout [UInt8]) {
         switch kind {
-        case .get, .head:
+        case .get, .head, .other:
             guard options.header("Range") == nil else { return }
             append("Range: bytes=", to: &head)
             if options.resumeOffset > 0 {
@@ -322,9 +372,9 @@ public struct RequestHeadWriter {
 }
 
 public extension Credentials {
-    /// Those in a URL, decoded; `nil` if it has none.
+    /// Those in a URL, decoded; `nil` if it has none, or neither a name nor a password in them (`http://:@host/`).
     init?(in url: borrowing HTTPURL) {
-        guard let user = url.user, user.byteCount > 0 || url.password != nil else { return nil }
+        guard let user = url.user, user.byteCount > 0 || url.password?.byteCount ?? 0 > 0 else { return nil }
         var password: [UInt8] = []
         if let encoded = url.password { password = HTTPPercentEncoding.decodedLeniently(encoded) }
         self.init(user: HTTPPercentEncoding.decodedLeniently(user), password: SecretBytes(clearing: &password))

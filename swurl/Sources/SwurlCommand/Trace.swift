@@ -5,7 +5,7 @@ import SwurlCore
 /// What's shown of a transfer while it runs, as curl shows it: with `-v`, the heads and that there was data; with `--trace` and
 /// `--trace-ascii`, all of it, as numbers and as text.
 ///
-/// (`@unchecked`: what changes is one transfer's, which one thread makes: the numbers are only set in what ``numbered(_:)`` gives it.)
+/// (`@unchecked`: what changes is one transfer's, which one thread makes: the numbers only matter in what ``separate()`` gives it.)
 final class Trace: SentBodyObserver, @unchecked Sendable {
     enum Style { case plain, hexadecimal, ascii }
 
@@ -16,7 +16,7 @@ final class Trace: SentBodyObserver, @unchecked Sendable {
     let showsIDs: Bool
     private let descriptor: Int32
     /// Whose lines these are, from 0; the connection -1 until there's one.
-    private var transferNumber = -1
+    var transferNumber = -1
     var connectionNumber = -1
 
     init(_ style: Style, showsTime: Bool, showsIDs: Bool = false, descriptor: Int32) {
@@ -27,18 +27,13 @@ final class Trace: SentBodyObserver, @unchecked Sendable {
     }
 
     /// The one for a transfer: itself, unless its lines say whose they are.
-    func numbered(_ transfer: Int) -> Trace {
-        guard showsIDs else { return self }
-        let trace = Trace(style, showsTime: showsTime, showsIDs: true, descriptor: descriptor)
-        trace.transferNumber = transfer
-        return trace
-    }
+    func separate() -> Trace { showsIDs ? Trace(style, showsTime: showsTime, showsIDs: true, descriptor: descriptor) : self }
 
     /// `* …`
     func note(_ text: String) {
         var line = start()
         line.append(ascii: "* ")
-        line.append(contentsOf: text.utf8)
+        line.append(contentsOf: text.commandLineBytes)
         line.append(ascii: "\n")
         writeAll(descriptor, line)
     }

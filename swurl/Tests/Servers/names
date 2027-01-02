@@ -1,0 +1,62 @@
+#!/usr/bin/env node
+// A server for --doh-url (RFC 8484; brew's node) whose answers go by the name that's asked for, for the live tests (`mise run test`).
+// Usage: names DIRECTORY PORT. The directory has `key.pem` and `root.pem`, as Tests/Servers/secure-proxy made them. PORT speaks HTTP/2 and HTTP/1.1, PORT + 1 only HTTP/1.1.
+//
+//   both…        nothing until both kinds of address have been asked for
+//   once503…     503 the first time a kind is asked for, always503… every time; oncefail… and servfail… the same with DNS' own failure
+//   four503…     503 for IPv4's, six503… for IPv6's
+//   nx…          no such name; nodata… no addresses; garbage… no message
+//   hang…        nothing; only4… nothing about IPv6
+//   last…        an answer, and then the connection's end; mute… an answer, and nothing more on that connection
+//   slow…        an answer after 50 ms; oncehang… nothing the first time, then an answer
+//   otherwise    127.0.0.1, and no IPv6
+// `GET /NAME` says what was asked about a name: a line for each question, with its type and its connection's number.
+import fs from 'node:fs'
+import http2 from 'node:http2'
+import https from 'node:https'
+
+const [directory, port] = process.argv.slice(2)
+const options = { cert: fs.readFileSync(`${directory}/root.pem`), key: fs.readFileSync(`${directory}/key.pem`) }
+const questions = new Map(), waiting = new Map()
+let connectionCount = 0
+
+function answer(request, response) {
+  if (request.method === 'GET') return response.end((questions.get(request.url.slice(1)) ?? []).map(line => line + '\n').join(''))
+  const pieces = []
+  request.on('data', piece => pieces.push(piece))
+  request.on('end', () => {
+    const message = Buffer.concat(pieces), labels = []
+    let offset = 12
+    for (; message[offset]; offset += message[offset] + 1) labels.push(message.toString('latin1', offset + 1, offset + 1 + message[offset]))
+    const name = labels.join('.'), type = message.readUInt16BE(offset + 1), asked = questions.get(name) ?? []
+    questions.set(name, asked)
+    const session = request.stream?.session, connection = session?.socket ?? request.socket
+    if (connection.isMute) return
+    const isFirst = !asked.some(line => line.startsWith(`${type} `))
+    asked.push(`${type} ${connection.number ??= ++connectionCount}`)
+    const say = (code, addresses, status = 200) => {
+      const head = Buffer.from([0, 0, 0x81, 0x80 | code, 0, 1, 0, addresses, 0, 0, 0, 0])
+      const record = Buffer.from([0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1])
+      response.writeHead(status, { 'content-type': 'application/dns-message' })
+      if (name.startsWith('last')) response.on('finish', () => session ? session.close() : connection.end())
+      if (name.startsWith('mute')) connection.isMute = true
+      response.end(name.startsWith('garbage') ? 'garbage' : Buffer.concat([head, message.subarray(12, offset + 5), record.subarray(0, 16 * addresses)]))
+    }
+    const addresses = type === 1 ? 1 : 0
+    if (name.startsWith('oncehang') && isFirst) return
+    if (name.startsWith('hang') || name.startsWith('only4') && type !== 1) return
+    if (name.startsWith('both')) {
+      const other = waiting.get(name)
+      if (!other) return waiting.set(name, () => say(0, addresses))
+      other()
+      return say(0, addresses)
+    }
+    if (name.startsWith('always503') || name.startsWith('once503') && isFirst || name.startsWith(type === 1 ? 'four503' : 'six503')) return say(0, 0, 503)
+    if (name.startsWith('servfail') || name.startsWith('oncefail') && isFirst) return say(2, 0)
+    if (name.startsWith('nx')) return say(3, 0)
+    if (name.startsWith('slow')) return setTimeout(() => say(0, addresses), 50)
+    return say(0, name.startsWith('nodata') ? 0 : addresses)
+  })
+}
+
+https.createServer(options, answer).listen(Number(port) + 1, '127.0.0.1', () => http2.createSecureServer({ ...options, allowHTTP1: true }, answer).listen(Number(port), '127.0.0.1'))

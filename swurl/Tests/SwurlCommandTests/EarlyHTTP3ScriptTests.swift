@@ -52,8 +52,10 @@ import Testing
         var options = ScriptedQUICServer.Options()
         (options.streamWindow, options.laterStreamWindow) = (1000, 999)
         let (exitCode, _, seen) = try run(options)
-        #expect(exitCode != 0 && seen.count == 2)
-        #expect(seen.last?.closeCode == 0x0A)
+        // (The client says at each level that it closes, and the server may have forgotten the connection when it hears the last of that: another to it, without a request.)
+        let asked = seen.filter(\.isRequestComplete)
+        #expect(exitCode != 0 && asked.count == 2)
+        #expect(asked.last?.closeCode == 0x0A)
     }
 
     /// A body waits for the handshake.

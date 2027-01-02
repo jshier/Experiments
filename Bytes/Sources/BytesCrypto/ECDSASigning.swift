@@ -132,7 +132,7 @@ extension ECPrivateKeyCore {
     /// per byte made 32 calls into the generator).
     static var freshAdditionalData: InlineArray<32, UInt8> {
         var bytes = InlineArray<32, UInt8>(repeating: 0)
-        var generator = SystemRandomNumberGenerator()
+        var generator = SystemGenerator()
         randomFill(&bytes, count: 32, using: &generator)
         return bytes
     }

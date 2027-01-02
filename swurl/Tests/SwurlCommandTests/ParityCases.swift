@@ -558,7 +558,7 @@ extension Parity {
     private static let brotli = hex("214c000468656c6c6f2c2068656c6c6f2c2068656c6c6f0a03")
     private static let zstd = hex("28b52ffd24147500004068656c6c6f2c200a0100e28a1121699d87")
 
-    private static func hex(_ text: String) -> [UInt8] {
+    static func hex(_ text: String) -> [UInt8] {
         let digits = text.utf8.map { $0 < 0x3A ? $0 - 0x30 : $0 - 0x57 }
         return stride(from: 0, to: digits.count, by: 2).map { digits[$0] << 4 | digits[$0 + 1] }
     }
@@ -587,6 +587,8 @@ extension Parity {
         Parity("gzip twice, two fields", "\(shown) --compressed {0}/", coded("gzip\r\nContent-Encoding: gzip", gzipTwice)),
         Parity("two gzip members", "\(shown) --compressed {0}/", coded("gzip", gzip + gzip)),
         Parity("gzip and something after", "\(shown) --compressed {0}/", coded("gzip", gzip + bytes("junk"))),
+        Parity("deflate and something after", "\(shown) --compressed {0}/", coded("deflate", zlib + bytes("junk"))),
+        Parity("Brotli and something after", "\(shown) --compressed {0}/", coded("br", brotli + bytes("junk"))),
         Parity("six codings", "\(shown) --compressed {0}/", coded("gzip, gzip, gzip, gzip, gzip, gzip", gzip)),
         Parity("gzip cut short", "\(shown) --compressed {0}/", coded("gzip", Array(gzip.prefix(15)))),
         Parity("gzip without its trailer", "\(shown) --compressed {0}/", coded("gzip", Array(gzip.dropLast(8)))),

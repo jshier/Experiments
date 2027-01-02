@@ -41,6 +41,7 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesCommandLine", package: "Bytes"),
                 .product(name: "BytesSockets", package: "Bytes"),
+                .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "ArgumentParserMacros", package: "swift-argument-parser"),
             ],

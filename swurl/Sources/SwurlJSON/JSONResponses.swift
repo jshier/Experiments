@@ -67,8 +67,8 @@ public struct JSONResponseError: Error, CustomStringConvertible {
 }
 
 public extension RequestOptions {
-    /// Has a value sent as the request's body, as JSON: `Content-Type: application/json`, unless ``headers`` say something else. A request that would have none is a POST then; for a PATCH, say, there's
-    /// ``customMethod``.
+    /// Has a value sent as the request's body, as JSON: `Content-Type: application/json`, unless ``headers`` say something else. A GET or a HEAD is a POST then:
+    /// another ``method`` is set before it, or one of those two after.
     ///
     /// ```swift
     /// var options = TransferOptions.api()

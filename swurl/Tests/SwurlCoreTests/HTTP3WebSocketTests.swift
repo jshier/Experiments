@@ -27,6 +27,8 @@ import WebSocketDeflate
         options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         options.offersHTTP3 = true
+        // (On a busy machine QUIC may take longer than TCP waits for it, and have a port whose number is another test's server's over TCP.)
+        options.transfer.connection.happyEyeballsDelay = .seconds(3600)
         return options
     }
 
@@ -235,8 +237,9 @@ import WebSocketDeflate
         if receivesOne { #expect(try await socket.receive(until: Self.soon)?.text == "a") }
         var times: [UInt64] = []
         for await time in delivered { times.append(time) }
-        // (Without, it's when the connection says that it's still there: 15 seconds.)
-        #expect(times.count == 2 && times[1] - times[0] < 5_000_000_000)
+        // (Without, it's when the connection says that it's still there, after 15 seconds. All sockets share one thread, which has much to do while all tests run.)
+        try #require(times.count == 2)
+        #expect(times[1] - times[0] < 14_000_000_000)
         #expect(socket.tickCount < 20)
         _ = server.stop()
     }

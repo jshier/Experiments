@@ -9,6 +9,8 @@ package enum VerificationKey: Sendable, Equatable {
     case p384(P384.PublicKey)
     case p521(P521.PublicKey)
     case rsa(RSA.PublicKey)
+    /// One of more than 4,096 bits.
+    case largeRSA(RSA.LargePublicKey)
     case ed25519(Ed25519.PublicKey)
 
     /// How a signature is made.
@@ -31,7 +33,8 @@ package enum VerificationKey: Sendable, Equatable {
                 case .secp521r1: self = try .p521(P521.PublicKey(x963Representation: certificate.publicKey))
                 default: return nil
                 }
-            case .rsaEncryption, .rsassaPSS: self = try .rsa(RSA.PublicKey(certificate: certificate))
+            case .rsaEncryption, .rsassaPSS:
+                do throws(BytesError) { self = try .rsa(RSA.PublicKey(certificate: certificate)) } catch { self = try .largeRSA(RSA.LargePublicKey(certificate: certificate)) }
             case .ed25519: self = try .ed25519(Ed25519.PublicKey(certificate: certificate))
             default: return nil
             }
@@ -60,6 +63,10 @@ package enum VerificationKey: Sendable, Equatable {
         case let (.rsa(key), .rsaPKCS1(digestAlgorithm)):
             return key.isValidSignature(signature, for: message, digestAlgorithm: digestAlgorithm)
         case let (.rsa(key), .rsaPSS(parameters)):
+            return key.isValidPSSSignature(signature, for: message, parameters: parameters)
+        case let (.largeRSA(key), .rsaPKCS1(digestAlgorithm)):
+            return key.isValidSignature(signature, for: message, digestAlgorithm: digestAlgorithm)
+        case let (.largeRSA(key), .rsaPSS(parameters)):
             return key.isValidPSSSignature(signature, for: message, parameters: parameters)
         case let (.ed25519(key), .ed25519):
             return key.isValidSignature(signature, for: message)

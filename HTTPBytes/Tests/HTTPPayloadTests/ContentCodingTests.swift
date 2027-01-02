@@ -182,7 +182,7 @@ import Testing
         let coded = try Self.encode(Self.body, .gzip)
         #expect(throws: HTTPPayloadError.tooLarge) { _ = try Self.decode(coded, contentEncoding: "gzip", step: 65_536, limit: 100_000) }
         #expect(throws: HTTPPayloadError.unsupportedCoding) { _ = try HTTPContentDecoder(contentEncoding: Array("compress".utf8).span.bytes) }
-        #expect(throws: HTTPPayloadError.tooManyCodings) { _ = try HTTPContentDecoder(contentEncoding: Array("gzip, br, gzip".utf8).span.bytes) }
+        #expect(throws: HTTPPayloadError.tooManyCodings) { _ = try HTTPContentDecoder(contentEncoding: Array("gzip, br, gzip, identity, gzip, zstd, br".utf8).span.bytes) }
         #expect(throws: HTTPPayloadError.malformed) { _ = try Self.decode(Array(coded.prefix(coded.count / 2)), contentEncoding: "gzip", step: 4_096) }
         var corrupted = coded
         corrupted[corrupted.count / 2] ^= 0xFF

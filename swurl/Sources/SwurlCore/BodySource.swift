@@ -2,6 +2,7 @@ internal import Bytes
 internal import BytesSockets
 internal import Darwin
 internal import HTTPBytes
+internal import Synchronization
 
 /// A request's body that's made on the way: ``RequestBody/source(_:byteCount:)``. Bytes from tasks are an ``AsyncBody``'s.
 ///
@@ -44,10 +45,10 @@ public struct BodySourceFailure: Error {
 }
 
 /// Has a request ask its body's source again. It can be called on any thread, at any time, and does nothing once the request is over.
-public final class BodyWaker: @unchecked Sendable {
+public final class BodyWaker: Sendable {
     private let wakes: BodyWakes?
-    // (`@unchecked`: only used with the lock of `wakes`.)
-    fileprivate var isWoken = false
+    /// Whether it's on its way already. (Changed with the lock of `wakes` only.)
+    fileprivate let isWoken = Atomic(false)
 
     init(_ wakes: BodyWakes?) { self.wakes = wakes }
 
@@ -59,40 +60,33 @@ public final class BodyWaker: @unchecked Sendable {
 
 /// The bodies that have more, on their way from whoever makes them to the thread that sends them. It outlives that thread's queue, which nobody touches once
 /// it's closed.
-final class BodyWakes: @unchecked Sendable {
-    // (`@unchecked`: what changes is only used with the lock.)
-    private let lock = ThreadLock()
-    private var woken: [BodyWaker] = [], isClosed = false
+final class BodyWakes: Sendable {
+    private let state = Mutex<(woken: [BodyWaker], isClosed: Bool)>(([], false))
     private let waker: EventQueue.Waker
 
     init(waking waker: EventQueue.Waker) { self.waker = waker }
 
     fileprivate func add(_ body: BodyWaker) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !isClosed, !body.isWoken else { return }
-        body.isWoken = true
-        woken.append(body)
-        // (With the lock: the queue is there until ``close()`` has it.)
-        waker.wake()
+        state.withLock { state in
+            guard !state.isClosed, !body.isWoken.exchange(true, ordering: .relaxed) else { return }
+            state.woken.append(body)
+            // (With the lock: the queue is there until ``close()`` has it.)
+            waker.wake()
+        }
     }
 
     /// Those that were woken since the last time.
     func take() -> [BodyWaker] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !woken.isEmpty else { return [] }
-        for body in woken { body.isWoken = false }
-        defer { woken = [] }
-        return woken
+        state.withLock { state in
+            guard !state.woken.isEmpty else { return [] }
+            for body in state.woken { body.isWoken.store(false, ordering: .relaxed) }
+            defer { state.woken = [] }
+            return state.woken
+        }
     }
 
     /// Before the queue goes.
-    func close() {
-        lock.lock()
-        defer { lock.unlock() }
-        (isClosed, woken) = (true, [])
-    }
+    func close() { state.withLock { $0 = ([], true) } }
 }
 
 /// A ``BodySource`` as one transfer uses it, over all of its requests: what it promises is checked here.
@@ -171,11 +165,13 @@ final class SuppliedBody {
 
     /// After what was sent of it: lets go of the source, too, if the answer is one that asks for nothing again. (Whoever writes the body hears so before the
     /// answer has been read.)
-    func didStop(answeredWith status: Int, _ options: borrowing TransferOptions) {
+    ///
+    /// - Parameter authenticates: Whether the request was made in somebody's name, who may have to be asked for once more.
+    func didStop(answeredWith status: Int, _ options: borrowing TransferOptions, authenticates: Bool) {
         guard status >= 200 else { return }
         let mayBeAskedFor = switch status {
         case 300..<400: options.redirects.follows
-        case 401, 407: options.authentication != nil
+        case 401, 407: authenticates
         default: status == 417 || status == 425
         }
         if !mayBeAskedFor { end() }

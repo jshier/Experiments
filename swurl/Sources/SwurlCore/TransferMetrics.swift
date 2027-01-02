@@ -13,8 +13,10 @@
 public struct TransferMetrics: Sendable {
     // MARK: Time
 
-    /// From the request's start to the response's end, redirects included; `nil` until that has come.
+    /// From when the request was asked for to the response's end, redirects included; `nil` until that has come.
     public var total: Duration?
+    /// Until it was its turn: as many were under way as there may be (``AsyncClientLimits/maximumCount``).
+    public var queued: Duration
     /// What was spent on the requests before the last one.
     public var redirecting: Duration
     /// Until the host's name had an address. (Waiting for a connection that somebody else gave back or was making is in here if one had to be made after all.)
@@ -51,7 +53,8 @@ public struct TransferMetrics: Sendable {
         func time(_ from: UInt64, _ to: UInt64) -> Duration { .nanoseconds(to > from ? Int64(clamping: to &- from) : 0) }
         // (Before that it's an earlier request's end that's there, if any.)
         total = !isOver || info.ended == 0 ? nil : time(info.started, info.ended)
-        redirecting = time(info.started, info.requestStarted)
+        queued = time(info.started, info.begun)
+        redirecting = time(info.begun, info.requestStarted)
         isConnectionReused = info.isConnectionReused
         if info.isConnectionReused || info.connected == 0 {
             (nameLookup, connecting, securing) = (nil, nil, nil)

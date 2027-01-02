@@ -94,6 +94,8 @@ let package = Package(
         .library(name: "BytesTLS", targets: ["BytesTLS"]),
         .library(name: "BytesQUIC", targets: ["BytesQUIC"]),
         .library(name: "BytesAsync", targets: ["BytesAsync"]),
+        // Of that only how a task waits for another: what sockets need, whose programs pay for every symbol at their launch.
+        .library(name: "BytesWaiting", targets: ["BytesWaiting"]),
         .library(name: "BytesMacros", targets: ["BytesMacros"]),
         // `@JSONRecord`: structs and enums that read themselves from JSON and write themselves as it.
         .library(name: "BytesJSONMacros", targets: ["BytesJSONMacros"]),
@@ -110,15 +112,21 @@ let package = Package(
         .library(name: "BytesJSONFoundation", targets: ["BytesJSONFoundation"]),
         // Sockets on macOS: addresses, `kqueue`, batches of datagrams, deadlines, threads.
         .library(name: "BytesSockets", targets: ["BytesSockets"]),
+        // Tasks that wait for sockets, and loops that run tasks.
+        .library(name: "BytesSocketsAsync", targets: ["BytesSocketsAsync"]),
         // Command lines read as `getopt_long` reads them, for tools that replace one written with it (swerf, swing).
         .library(name: "BytesCommandLine", targets: ["BytesCommandLine"]),
         // Passwords asked for at the terminal (`unwrap`, swerf).
         .library(name: "BytesTerminal", targets: ["BytesTerminal"]),
         // Test and benchmark support (above).
         .library(name: "BytesTestSupport", targets: ["BytesTestSupport"]),
+        // What a secret leaves in memory, for a program that looks for a package's own.
+        .library(name: "BytesSecretScan", targets: ["BytesSecretScan"]),
         .library(name: "BytesTesting", targets: ["BytesTesting"]),
         // `ScriptedQUICServer`, for clients' tests.
         .library(name: "BytesQUICTestSupport", targets: ["BytesQUICTestSupport"]),
+        // TLS and QUIC servers that a fuzzer writes (Fuzzing).
+        .library(name: "BytesFuzzing", targets: ["BytesFuzzing"]),
         // For Bytes' own benchmarks only (Benchmarks/Package.swift).
         .library(name: "BytesBenchmarkFixtures", targets: ["BytesBenchmarkFixtures"]),
     ],
@@ -176,11 +184,12 @@ let package = Package(
             dependencies: ["Bytes", "BytesTestSupport", "BytesTesting"],
             swiftSettings: strictSettings + portableSwiftSettings
         ),
+        .target(name: "BytesWaiting", swiftSettings: strictSettings),
         // The asynchronous parts: `ByteBuffer.receive`, lending spans to tasks, and asynchronous pipeline stages. (The
         // parallel codecs' `async` entry points moved with BytesCompression, to its BytesCompressionAsync.)
         .target(
             name: "BytesAsync",
-            dependencies: ["Bytes"],
+            dependencies: ["Bytes", "BytesWaiting"],
             // Extern: `sched_getaffinity`, which glibc's module doesn't show (`SystemResources`).
             swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("Extern")]
         ),
@@ -227,7 +236,10 @@ let package = Package(
         .target(name: "BytesJSONFoundation", dependencies: ["Bytes", "BytesBase64", "BytesJSON"], swiftSettings: strictSettings),
         .testTarget(name: "BytesJSONFoundationTests", dependencies: ["BytesJSON", "BytesJSONFoundation"], swiftSettings: commonSettings),
         // What programs with sockets of their own share (swurl, swerf). macOS only: `kqueue`, `sendmsg_x`.
-        .target(name: "BytesSockets", dependencies: ["Bytes"], swiftSettings: strictSettings),
+        // Extern: `select` for more than 1,024 descriptors, a symbol of another name (`waitUntilReadable`).
+        .target(name: "BytesSockets", dependencies: ["Bytes"], swiftSettings: strictSettings + [.enableExperimentalFeature("Extern")]),
+        // (Apart: a class of a module that's linked is never dropped, and a tool that waits by a thread of its own would launch with all of this.)
+        .target(name: "BytesSocketsAsync", dependencies: ["Bytes", "BytesSockets", "BytesWaiting"], swiftSettings: strictSettings),
         .target(name: "BytesCommandLine", swiftSettings: strictSettings),
         .testTarget(name: "BytesCommandLineTests", dependencies: ["BytesCommandLine"], swiftSettings: commonSettings),
         .testTarget(name: "BytesTestSupportTests", dependencies: ["BytesTestSupport"], swiftSettings: commonSettings),
@@ -240,7 +252,7 @@ let package = Package(
         ),
         .testTarget(
             name: "BytesSocketsTests",
-            dependencies: ["Bytes", "BytesSockets", "BytesTestSupport", "BytesTesting"],
+            dependencies: ["Bytes", "BytesSockets", "BytesSocketsAsync", "BytesTestSupport", "BytesTesting"],
             swiftSettings: commonSettings
         ),
         .testTarget(
@@ -318,6 +330,12 @@ let package = Package(
             ],
             swiftSettings: commonSettings + portableSwiftSettings
         ),
+        // What Tools/fuzz makes targets of: the same servers, whose messages, packets, and records are a fuzzer's.
+        .target(
+            name: "BytesFuzzing",
+            dependencies: ["Bytes", "BytesCrypto", "BytesTLS", "BytesQUIC", "BytesQUICTestSupport", "BytesTLSTestSupport", "BytesTestSupport"],
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
         // (The codecs' tests and benchmarks, and the reference libraries they compare with, moved with BytesCompression
         // to ../BytesCompression.)
         // Bytes' own benchmarks are a package of their own (Benchmarks/Package.swift), so that nothing here resolves or builds package-benchmark. What they
@@ -341,11 +359,12 @@ let package = Package(
             path: "Benchmarks/CryptoTiming",
             swiftSettings: commonSettings + portableSwiftSettings
         ),
-        // Searches its own memory for what an operation left of its secrets.
+        // Searches its own memory for what an operation left of its secrets: the search, for a program's own operations, and the program for Bytes'.
+        .target(name: "BytesSecretScan", dependencies: ["Bytes", "BytesCommandLine"], path: "Benchmarks/BytesSecretScan", swiftSettings: commonSettings),
         .executableTarget(
             name: "SecretScan",
             dependencies: [
-                "Bytes", "BytesCommandLine", "BytesCrypto", "BytesQUIC", "BytesQUICTestSupport", "BytesTestSupport", "BytesTLS", "BytesTLSTestSupport",
+                "Bytes", "BytesSecretScan", "BytesCrypto", "BytesQUIC", "BytesQUICTestSupport", "BytesTestSupport", "BytesTLS", "BytesTLSTestSupport",
             ],
             path: "Benchmarks/SecretScan",
             swiftSettings: commonSettings + portableSwiftSettings
@@ -363,10 +382,10 @@ let package = Package(
 #if os(Linux)
 // kqueue and macOS' batch calls (above): on Linux there's nothing of it to build, and `swift test` builds every target.
 // SecretScan reads its process's memory through Mach.
-package.targets.removeAll { ["BytesSockets", "BytesSocketsTests", "SecretScan"].contains($0.name) }
+package.targets.removeAll { ["BytesSockets", "BytesSocketsAsync", "BytesSocketsTests", "BytesSecretScan", "SecretScan"].contains($0.name) }
 // The TLS and QUIC helpers' only clients are swurl and Bytes' benchmarks, macOS only too: as products, their dependency on swift-crypto (below) would be
 // resolved by every package that uses anything of Bytes.
-package.products.removeAll { ["BytesSockets", "BytesQUICTestSupport", "BytesBenchmarkFixtures"].contains($0.name) }
+package.products.removeAll { ["BytesSockets", "BytesSocketsAsync", "BytesSecretScan", "BytesFuzzing", "BytesQUICTestSupport", "BytesBenchmarkFixtures"].contains($0.name) }
 package.targets.first { $0.name == "BytesTLSTestSupport" }!.dependencies += [
     .product(name: "Crypto", package: "swift-crypto"), .product(name: "CryptoExtras", package: "swift-crypto"),
 ]

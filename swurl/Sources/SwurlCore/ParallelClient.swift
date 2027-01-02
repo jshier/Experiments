@@ -8,7 +8,7 @@ internal import HTTPBytes
 
 /// Makes many transfers side by side (`-Z`): several requests on an HTTP/2 or HTTP/3 connection, a connection for each otherwise.
 ///
-/// One thread moves everything, waiting for all sockets at once. Connections are made by helpers (``ConnectionMaker``); redirects, cookies, heads, and what may be asked again are ``Client``'s.
+/// One thread moves everything, waiting for all sockets at once. Connections are made by helpers (`ConnectionMaker`); redirects, cookies, heads, and what may be asked again are ``Client``'s.
 /// For one thread at a time.
 ///
 /// What a turn brings is used first; then transfers that ended make room for others, whose requests leave together.
@@ -42,7 +42,7 @@ public final class ParallelClient {
     /// Transfers started by the last ``run(_:)``, tries counted one by one.
     public private(set) var startedCount = 0
     /// The one that's started when there's room.
-    private var upcoming: ParallelTransfer?
+    private(set) var upcoming: ParallelTransfer?
     private var isStopped = false
     private var nextTick: UInt64 = 0
     /// Whether any has a time limit, which is looked at after every turn.
@@ -106,15 +106,15 @@ public final class ParallelClient {
         self.client = client
         self.limits = limits
         self.clock = clock
-        maker = ConnectionMaker(waking: queue.waker, client.context)
+        maker = ConnectionMaker(waking: queue.waker, client.context, bodyWindow: limits.bodyWindow)
         self.queue = queue
     }
 
     deinit {
         // (A line has the queue woken, which is closed now.)
         for connection in quicConnections { connection.connection.line?.waitInThread() }
-        // (Those made for a request went with it. A handshake may take minutes, and its thread and socket with it.)
-        for job in jobs where job.isForNobody { job.abort?.abort() }
+        // (A handshake may take minutes, and its thread and socket with it. A command's can't be ended, and go with the process.)
+        for job in jobs { job.abort?.abort() }
         wakes?.close()
         maker.close()
     }
@@ -213,7 +213,6 @@ public final class ParallelClient {
                 try supplied.attach(to: wakes)
             }
         } catch { return end(transfer, .failed(.transfer(error))) }
-        if limits.bodyWindow > 0 { transfer.course.setBodyWindow(limits.bodyWindow) }
         if !transfer.course.deadline.isNone { hasDeadlines = true }
         if transfer.pacing != nil {
             if transfer.isPaced { hasPacing = true }
@@ -264,7 +263,8 @@ public final class ParallelClient {
                 if case let .awaitingContinue(time) = transfer.sending { deadline = deadline.earlier(Deadline(time: time)) }
             }
         }
-        if isWoken || limits.bodyWindow > 0 && !released.isEmpty { deadline = Deadline(time: 0) }
+        if limits.bodyWindow > 0 || limits.hasSupplyTimes { deadline = deadline.earlier(Deadline(time: released.isEmpty ? supply.wakeTime : 0)) }
+        if isWoken { deadline = Deadline(time: 0) }
         let count = queue.wait(until: deadline)
         for index in 0..<count {
             switch queue.event(at: index) {
@@ -298,6 +298,7 @@ public final class ParallelClient {
             guard !isStopped else { return }
             if let wakes { didWake(wakes.take()) }
         }
+        if limits.bodyWindow > 0 || limits.hasSupplyTimes, supply.wakeTime != .max, supply.wakeTime <= now() { supply.isTime() }
         if hasDeadlines || expectingCount > 0 { checkTimes() }
         if hasPacing { checkSpeeds() }
         if slownessTime != .max { checkSlowness() }
@@ -316,6 +317,9 @@ public final class ParallelClient {
     /// Something came from a connection's server.
     func didHear(on connection: ParallelConnection) {
         connection.hasHeard = true
+        // (None may be looked at any more: whoever was asked for a sign as often as is allowed, and has everything, isn't. But now there's something new to go by, and what
+        // this end answers may never arrive. Over HTTP/1.1 it answers nothing.)
+        if silenceTime == .max, let silence = limits.silence, connection.connection.isMultiplexed { silenceTime = now() &+ silence.shortestInterval }
         if connection.isInDoubt { endDoubt(of: connection) }
     }
 
@@ -482,6 +486,7 @@ public final class ParallelClient {
                 // A server that takes only so many requests on a connection refuses the streams after them, which says nothing against those: they aren't counted.
                 // (A connection's first is, and so are those refused by one that goes on: there's an end to it.)
                 let isCounted = transfer.isFirstStream || connection?.connection.isSpent != true, resends = transfer.resends
+                if case .unprocessed = failure { transfer.info.wasLeftUndone() }
                 leave(transfer, connection, keeps: false, isWhole: false)
                 // (Cookies that came before the failure are kept all the same.)
                 if transfer.reader.finalStatus > 0 { storeCookies(of: transfer) }
@@ -557,9 +562,11 @@ public final class ParallelClient {
         }
     }
 
-    private func storeCookies(of transfer: ParallelTransfer) {
+    /// Once for each response: by its end somebody may have taken them out of the jar again, or another answer have set others.
+    func storeCookies(of transfer: ParallelTransfer) {
         guard client.jar != nil, !transfer.reader.cookies.isEmpty else { return }
-        client.storeCookies(transfer.reader.cookies, from: transfer.course.current, transfer.course.options, transfer.course.writer.trust)
+        defer { transfer.reader.cookies.removeAll(keepingCapacity: true) }
+        client.storeCookies(transfer.reader.cookies, from: transfer.course.current, transfer.course.options, transfer.course.hop, transfer.course.writer.trust)
     }
 
     /// Ends a transfer's sending, wherever it is: before it leaves its connection, whatever comes then.
@@ -671,7 +678,7 @@ public final class ParallelClient {
 
     /// Transfers that wait for a place, and have the same way to one: when the first finds none, neither do the others.
     private struct WaitingGroup {
-        let route: Route, isAlone: Bool, mayBeShared: Bool
+        let route: Route, terms: ConnectionOptions.Terms, isAlone: Bool, mayBeShared: Bool
         var transfers: [ParallelTransfer]
         /// Whether it waits for fewer connections to be made, not only for its host.
         var awaitsHelpers: Bool
@@ -732,11 +739,11 @@ public final class ParallelClient {
     }
 
     private func wait(_ transfer: ParallelTransfer, for obstacle: Obstacle) {
-        let route = transfer.course.route, isAlone = transfer.course.isAlone, mayBeShared = transfer.course.mayBeShared
-        if let index = waitingForHost.firstIndex(where: { $0.isAlone == isAlone && $0.mayBeShared == mayBeShared && $0.route == route }) {
+        let route = transfer.course.route, isAlone = transfer.course.isAlone, mayBeShared = transfer.course.mayBeShared, terms = transfer.course.options.connection.terms
+        if let index = waitingForHost.firstIndex(where: { $0.isAlone == isAlone && $0.mayBeShared == mayBeShared && $0.terms == terms && $0.route == route }) {
             waitingForHost[index].transfers.append(transfer)
         } else {
-            waitingForHost.append(WaitingGroup(route: route, isAlone: isAlone, mayBeShared: mayBeShared, transfers: [transfer], awaitsHelpers: obstacle == .fullHelpers))
+            waitingForHost.append(WaitingGroup(route: route, terms: terms, isAlone: isAlone, mayBeShared: mayBeShared, transfers: [transfer], awaitsHelpers: obstacle == .fullHelpers))
         }
     }
 
@@ -746,11 +753,11 @@ public final class ParallelClient {
     private func place(_ transfer: ParallelTransfer) -> Obstacle? {
         guard transfer.outcome == nil else { return nil }
         // Direct ones, nearly all, need no route made to find their connection.
-        let route = transfer.course.isDirect ? nil : transfer.course.route
+        let route = transfer.course.hop.isDirect ? nil : transfer.course.route
         /// One whose server allows no more streams just now.
         var full: ParallelConnection?
         for connection in connections where connection.hasRoom && (!transfer.course.isAlone || connection.isIdle) || connection.connection.http3 != nil {
-            guard transfer.course.isServed(by: connection.connection.route, route) else { continue }
+            guard transfer.course.isServed(by: connection.connection, route) else { continue }
             if let http3 = connection.connection.http3 {
                 // (One that has waited may be over.)
                 if connection.isIdle, connection.servedCount > 0, !http3.session.isUpToDate { receiveHTTP3(on: connection) }
@@ -776,9 +783,9 @@ public final class ParallelClient {
 
     /// Has a connection made, or waits for one: another's that may be shared, or, with as many as a host may have, any.
     private func connect(_ transfer: ParallelTransfer, _ route: Route) -> Obstacle? {
-        let mayShare = transfer.course.mayBeShared && !unsharedRoutes.contains(route)
+        let mayShare = transfer.course.mayBeShared && !unsharedRoutes.contains(route), terms = transfer.course.options.connection.terms
         // (One that's made for nobody is anybody's: the first who comes has it for sure, whatever the protocol.)
-        if !limits.connectsImmediately, let job = jobs.first(where: { !$0.isUnwanted && (mayShare || $0.isForNobody && $0.waiting.isEmpty) && $0.route == route }) {
+        if !limits.connectsImmediately, let job = jobs.first(where: { !$0.isUnwanted && (mayShare || $0.isForNobody && $0.waiting.isEmpty) && $0.route == route && terms.areMet(by: $0.options.connection.terms) }) {
             job.waiting.append(transfer)
             return nil
         }
@@ -904,7 +911,7 @@ public final class ParallelClient {
         if !isItsOwn {
             transfer.info.resolved = now()
             transfer.info.connected = transfer.info.resolved
-            Client.describeEnds(of: connection.connection, transfer.course.options, &transfer.info)
+            Client.describeEnds(of: connection.connection, transfer.course.options, transfer.course.hop, &transfer.info)
             transfer.target.didConnect(transfer.info, isReused: true)
         }
         transfer.connection = connection
@@ -931,7 +938,7 @@ public final class ParallelClient {
             guard !connection.isSecuring else { return transfer.info.expectedUpload = 0 }
             sendRequest(of: transfer, framing, on: connection)
         }
-        if transfer.course.writer.authentication != nil { client.clearHead(on: connection.connection) }
+        if transfer.course.writer.hasCredentials { client.clearHead(on: connection.connection) }
         // (A server may have spoken first, and the socket have nothing more to tell.)
         if connection.connection.tunnel != nil, !connection.isLost, connection.connection.hasUnreadSecurely { receive(on: connection) }
     }
@@ -1175,8 +1182,7 @@ public final class ParallelClient {
             watchSource(of: body)
             return false
         }
-        let descriptor = body.upload.sourceDescriptor
-        if waitUntilReady(descriptor, for: Int16(POLLIN), Deadline(time: 0)) != 0 { return true }
+        if waitUntilReady(body.upload.descriptorToWaitFor(), for: Int16(POLLIN), Deadline(time: 0)) != 0 { return true }
         watchSource(of: body)
         return false
     }
@@ -1197,8 +1203,9 @@ public final class ParallelClient {
     func watchSource(of body: OutgoingBody) {
         guard !body.isSourceWatched else { return }
         guard body.upload.supplied == nil else { return sources.add(body, -1) }
-        sources.add(body, body.upload.sourceDescriptor)
-        queue.watchReadingOnce(body.upload.sourceDescriptor)
+        let descriptor = body.upload.descriptorToWaitFor()
+        sources.add(body, descriptor)
+        queue.watchReadingOnce(descriptor)
     }
 
     private func didBecomeReadable(source descriptor: Int32) {

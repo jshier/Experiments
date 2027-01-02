@@ -28,7 +28,7 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
     /// A table of `count` entries, uninitialized: write each entry before reading it, or fill the table first.
     ///
     /// - Precondition: `count` is a power of two.
-    @export(implementation)
+    @unsafe @export(implementation)
     public init(uninitializedCount count: Int) {
         precondition(count > 0 && count & (count &- 1) == 0, "A masked table's count is a power of two")
         mask = count &- 1
@@ -46,8 +46,8 @@ public struct MaskedTable<Element: BitwiseCopyable>: ~Copyable {
     /// - Precondition: `count` is a power of two.
     @export(implementation)
     public init(count: Int, repeating value: Element) {
-        self.init(uninitializedCount: count)
-        // Unsafe: initializing the fresh allocation. Safe: it holds `count` entries.
+        // Unsafe: an uninitialized table, and initializing its allocation. Safe: that's done at once, and it holds `count` entries.
+        unsafe self.init(uninitializedCount: count)
         unsafe base.initialize(repeating: value, count: count)
     }
 

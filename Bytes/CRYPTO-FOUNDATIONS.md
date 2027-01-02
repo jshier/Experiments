@@ -3037,7 +3037,8 @@ on the exponent's bits and on comparisons, and BytesCrypto's does. Signing uses 
 (section 9). BytesCrypto signs and decrypts with moduli of 2048 to 4096 bits (encryption is
 [§7.10](#710-rsa-encryption-and-padding-oracles)). To verify, it accepts moduli of 1024 to 4096 bits
 (`RSA.PublicKey.minimumModulusBitCount`, `maximumModulusBitCount`) and odd exponents from 3 to 2⁶⁴ − 1
-(`RSA.PublicKey.init(modulus:publicExponent:)`).
+(`RSA.PublicKey.init(modulus:publicExponent:)`). For a certificate's key it goes on to 8192 bits
+(`RSA.LargePublicKey`).
 
 **Why e = 65537.** Verification costs one squaring per bit of e below its top bit, plus one multiplication per 1 bit
 below the top bit (square-and-multiply, [§2.1](#21-modular-arithmetic-groups-and-fields)). 65537 = 2¹⁶ + 1 has two 1

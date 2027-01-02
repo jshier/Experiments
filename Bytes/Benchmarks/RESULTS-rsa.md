@@ -1,5 +1,11 @@
 # RSA signature verification in BytesCrypto (2026-11-19)
 
+**2027-01-01, keys of up to 8,192 bits**: `RSA.LargePublicKey` (`RSALargeKey.swift`) verifies certificates' and servers'
+signatures with moduli of 4,097 to 8,192 bits, always on 128 limbs of `RSAModulus`. A signature takes 0.14 ms and 2.7 M
+instructions, whatever the size (e = 65537; `isSigned(by:)`, M3 Ultra, one run on a busy machine). It allocates: the
+modulus, the signature, and what it works in. The other keys aren't any larger for it, and take what they took: with
+2,048 bits 181 K instructions by PKCS #1 and 191 K by PSS, before and after.
+
 PKCS #1 v1.5 RSA verification in Swift, for NativeAEA's `.xip` expansion: a XAR archive's table of contents carries a
 2048-bit RSA signature of its SHA-1 checksum, and a certificate chain "Software Update" → "Apple Software Update
 Certification Authority" → "Apple Root CA" signed with sha256WithRSAEncryption. Apple M3 Ultra, Xcode 27.3's Swift 6.4.

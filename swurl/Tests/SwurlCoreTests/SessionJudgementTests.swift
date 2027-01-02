@@ -42,12 +42,21 @@ struct SessionJudgementTests {
         return response.info.resumedSessionCount == 1
     }
 
+    /// One for which each look at its clock is a second after the last: roots and lists are asked about once a second.
+    private static func context(unixTime: @escaping @Sendable () -> Int = { Int(Timestamp.now.seconds) }) -> ConnectionContext {
+        let time = Mutex<UInt64>(1 << 40)
+        return ConnectionContext(keepsSecrets: true, unixTime: unixTime, sessionTime: { time.withLock { time in
+            time += 1_000_000_000
+            return time
+        } })
+    }
+
     /// The list comes to name the server's certificate between two connections of one client.
     @Test(arguments: Way.allCases) func listReplaced(_ way: Way) throws {
         let directory = try TemporaryDirectory(), list = directory.url.appending(path: "lists.crl")
         defer { directory.remove() }
         func replaceList(by name: String) throws { try Data(contentsOf: JudgedServers.folder!.appending(path: name)).write(to: list, options: .atomic) }
-        var client = Client()
+        var client = Client(context: Self.context())
         let configure = { (options: inout TransferOptions) in options.tls.revocationFile = Array(list.path.utf8) }
         try replaceList(by: "before.crl")
         for index in 0..<2 { #expect(try resumes(&client, "revoked", way, configure) == (index > 0)) }
@@ -75,7 +84,9 @@ struct SessionJudgementTests {
         let directory = try TemporaryDirectory(), list = directory.url.appending(path: "lists.crl")
         defer { directory.remove() }
         func replaceList(by name: String) throws { try Data(contentsOf: JudgedServers.folder!.appending(path: name)).write(to: list, options: .atomic) }
-        var client = Client()
+        // (The server looks at how old a session says it is: a clock that only jumps once.)
+        let ahead = Mutex<UInt64>(0)
+        var client = Client(context: ConnectionContext(keepsSecrets: true, sessionTime: { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + ahead.withLock { $0 } }))
         func fetch() throws -> TransferInfo {
             client.closeIdleConnections()
             return try Firewalk.fetch("/", at: JudgedServers.port!, on: "revoked.localhost", using: &client) { options in
@@ -88,6 +99,7 @@ struct SessionJudgementTests {
         try replaceList(by: "before.crl")
         #expect(try fetch().earlyDataByteCount == 0)
         #expect(try fetch().earlyDataByteCount > 0)
+        ahead.withLock { $0 = 1_000_000_000 }
         try replaceList(by: "all.crl")
         let error = #expect(throws: TransferError.self) { _ = try fetch() }
         #expect(error?.code == .peerVerificationFailed && error?.message.contains("revoked") == true)
@@ -99,7 +111,7 @@ struct SessionJudgementTests {
         let directory = try TemporaryDirectory(), roots = directory.url.appending(path: "roots.pem")
         defer { directory.remove() }
         func replaceRoots(by name: String) throws { try Data(contentsOf: JudgedServers.folder!.appending(path: name)).write(to: roots, options: .atomic) }
-        var client = Client()
+        var client = Client(context: Self.context())
         let configure = { (options: inout TransferOptions) in options.tls.rootFiles = [Array(roots.path.utf8)] }
         try replaceRoots(by: "root.pem")
         for index in 0..<2 { #expect(try resumes(&client, "good", way, configure) == (index > 0)) }
@@ -152,7 +164,7 @@ struct SessionJudgementTests {
         defer { directory.remove() }
         func replaceRoots(by name: String) throws { try Data(contentsOf: JudgedServers.folder!.appending(path: name)).write(to: roots, options: .atomic) }
         let calendar = Calendar()
-        var client = Client(context: ConnectionContext(keepsSecrets: true) {
+        var client = Client(context: Self.context {
             calendar.countQuestion()
             return calendar.time
         })

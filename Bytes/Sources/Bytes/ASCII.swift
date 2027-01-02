@@ -97,7 +97,8 @@ public extension ByteGroup {
     init(ascii text: StaticString) {
         precondition(text.hasPointerRepresentation && text.utf8CodeUnitCount == Self.byteCount,
                      "An ASCII literal must have exactly as many characters as the group has bytes")
-        self = Self._ascii(text, from: 0)
+        // Unsafe: reads the literal's UTF-8 unchecked. Safe: it has as many bytes as this (above).
+        self = unsafe Self._ascii(text, from: 0)
     }
 
     /// The group written as its ASCII text: `let crlf: Byte2 = "\r\n"`, `case "IHDR":` in a switch over a
@@ -116,7 +117,7 @@ extension ByteGroup {
     ///
     /// - Precondition: `text` has a pointer representation and at least `offset + byteCount` code units (the
     ///   caller checks); each byte is below 0x80.
-    @export(implementation) @inline(__always)
+    @unsafe @export(implementation) @inline(__always)
     static func _ascii(_ text: StaticString, from offset: Int) -> Self {
         var value: Integer = 0
         for index in 0..<byteCount {
@@ -161,36 +162,36 @@ public extension GenericBytesWriter {
         guard text.hasPointerRepresentation else { return try write(Byte(ascii: text.unicodeScalar)) }
         let count = text.utf8CodeUnitCount
         var offset = 0
+        // (Unsafe, here and below: reads the literal's UTF-8 unchecked. Safe: what's read is never more than the `count - offset` bytes that are left.)
         if count > 16 {
             // Whole 16-byte groups first, each with room (checked once, so nothing is written on failure).
             guard remainingByteCount >= count else { throw .insufficientCapacity }
             while count &- offset > 16 {
-                try write(Byte16._ascii(text, from: offset))
+                try unsafe write(Byte16._ascii(text, from: offset))
                 offset &+= 16
             }
         }
         switch count &- offset {
         case 0: break
         case 1:
-            // Unsafe: reads the literal's UTF-8. Safe: `offset` is below its count (this case).
             let byte = unsafe text.utf8Start[offset]
             precondition(byte < 0x80, "An ASCII literal must be ASCII")
             try write(Byte(_unchecked: byte))
-        case 2: try write(Byte2._ascii(text, from: offset))
-        case 3: try write(Byte3._ascii(text, from: offset))
-        case 4: try write(Byte4._ascii(text, from: offset))
-        case 5: try write(Byte5._ascii(text, from: offset))
-        case 6: try write(Byte6._ascii(text, from: offset))
-        case 7: try write(Byte7._ascii(text, from: offset))
-        case 8: try write(Byte8._ascii(text, from: offset))
-        case 9: try write(Byte9._ascii(text, from: offset))
-        case 10: try write(Byte10._ascii(text, from: offset))
-        case 11: try write(Byte11._ascii(text, from: offset))
-        case 12: try write(Byte12._ascii(text, from: offset))
-        case 13: try write(Byte13._ascii(text, from: offset))
-        case 14: try write(Byte14._ascii(text, from: offset))
-        case 15: try write(Byte15._ascii(text, from: offset))
-        default: try write(Byte16._ascii(text, from: offset))
+        case 2: try unsafe write(Byte2._ascii(text, from: offset))
+        case 3: try unsafe write(Byte3._ascii(text, from: offset))
+        case 4: try unsafe write(Byte4._ascii(text, from: offset))
+        case 5: try unsafe write(Byte5._ascii(text, from: offset))
+        case 6: try unsafe write(Byte6._ascii(text, from: offset))
+        case 7: try unsafe write(Byte7._ascii(text, from: offset))
+        case 8: try unsafe write(Byte8._ascii(text, from: offset))
+        case 9: try unsafe write(Byte9._ascii(text, from: offset))
+        case 10: try unsafe write(Byte10._ascii(text, from: offset))
+        case 11: try unsafe write(Byte11._ascii(text, from: offset))
+        case 12: try unsafe write(Byte12._ascii(text, from: offset))
+        case 13: try unsafe write(Byte13._ascii(text, from: offset))
+        case 14: try unsafe write(Byte14._ascii(text, from: offset))
+        case 15: try unsafe write(Byte15._ascii(text, from: offset))
+        default: try unsafe write(Byte16._ascii(text, from: offset))
         }
     }
 }
@@ -208,7 +209,8 @@ public extension GenericBytesReader {
     mutating func expect(_ text: StaticString) throws(BytesError) {
         guard text.hasPointerRepresentation else { return try expect(Byte(ascii: text.unicodeScalar)) }
         let count = text.utf8CodeUnitCount
-        if count <= 16 { return try _expectASCII(text, from: 0, count: count) }
+        // (Unsafe, here and below: reads the literal's UTF-8 unchecked. Safe: what's read is never more than the `count - offset` bytes that are left.)
+        if count <= 16 { return try unsafe _expectASCII(text, from: 0, count: count) }
         // Longer text: whole 16-byte groups, then the rest, back to the start on a mismatch (groups consume
         // whole bytes, so the byte offset is all that moves).
         guard remainingByteCount >= count else { throw .insufficientData }
@@ -216,10 +218,10 @@ public extension GenericBytesReader {
         do throws(BytesError) {
             var offset = 0
             while count &- offset > 16 {
-                try expect(Byte16._ascii(text, from: offset))
+                try unsafe expect(Byte16._ascii(text, from: offset))
                 offset &+= 16
             }
-            try _expectASCII(text, from: offset, count: count &- offset)
+            try unsafe _expectASCII(text, from: offset, count: count &- offset)
         } catch {
             _byteOffset = start
             throw error
@@ -230,30 +232,30 @@ public extension GenericBytesReader {
     ///
     /// - Precondition: `text` has a pointer representation and at least `offset + count` code units (the caller
     ///   checks); each byte is below 0x80.
-    @export(implementation) @inline(__always)
+    @unsafe @export(implementation) @inline(__always)
     mutating func _expectASCII(_ text: StaticString, from offset: Int, count: Int) throws(BytesError) {
+        // (Unsafe, throughout: reads the literal's UTF-8 unchecked. Safe: `count` bytes from `offset` on, which the caller checked are there.)
         switch count {
         case 0: break
         case 1:
-            // Unsafe: reads the literal's UTF-8. Safe: the caller checked it has `offset + 1` code units.
             let byte = unsafe text.utf8Start[offset]
             precondition(byte < 0x80, "An ASCII literal must be ASCII")
             try expect(Byte(_unchecked: byte))
-        case 2: try expect(Byte2._ascii(text, from: offset))
-        case 3: try expect(Byte3._ascii(text, from: offset))
-        case 4: try expect(Byte4._ascii(text, from: offset))
-        case 5: try expect(Byte5._ascii(text, from: offset))
-        case 6: try expect(Byte6._ascii(text, from: offset))
-        case 7: try expect(Byte7._ascii(text, from: offset))
-        case 8: try expect(Byte8._ascii(text, from: offset))
-        case 9: try expect(Byte9._ascii(text, from: offset))
-        case 10: try expect(Byte10._ascii(text, from: offset))
-        case 11: try expect(Byte11._ascii(text, from: offset))
-        case 12: try expect(Byte12._ascii(text, from: offset))
-        case 13: try expect(Byte13._ascii(text, from: offset))
-        case 14: try expect(Byte14._ascii(text, from: offset))
-        case 15: try expect(Byte15._ascii(text, from: offset))
-        default: try expect(Byte16._ascii(text, from: offset))
+        case 2: try unsafe expect(Byte2._ascii(text, from: offset))
+        case 3: try unsafe expect(Byte3._ascii(text, from: offset))
+        case 4: try unsafe expect(Byte4._ascii(text, from: offset))
+        case 5: try unsafe expect(Byte5._ascii(text, from: offset))
+        case 6: try unsafe expect(Byte6._ascii(text, from: offset))
+        case 7: try unsafe expect(Byte7._ascii(text, from: offset))
+        case 8: try unsafe expect(Byte8._ascii(text, from: offset))
+        case 9: try unsafe expect(Byte9._ascii(text, from: offset))
+        case 10: try unsafe expect(Byte10._ascii(text, from: offset))
+        case 11: try unsafe expect(Byte11._ascii(text, from: offset))
+        case 12: try unsafe expect(Byte12._ascii(text, from: offset))
+        case 13: try unsafe expect(Byte13._ascii(text, from: offset))
+        case 14: try unsafe expect(Byte14._ascii(text, from: offset))
+        case 15: try unsafe expect(Byte15._ascii(text, from: offset))
+        default: try unsafe expect(Byte16._ascii(text, from: offset))
         }
     }
 }

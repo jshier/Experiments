@@ -186,7 +186,20 @@ public struct HTTP3CapsuleReader: ~Copyable {
     /// Whether the bytes so far end where a capsule does. A stream that ends elsewhere is malformed.
     public var isBetweenCapsules: Bool { type == nil && header.count == 0 && failure == nil }
 
-    /// The next capsule in `bytes`. Call it until it gives ``HTTP3CapsuleEvent/needsMore``, each time with the bytes past those consumed.
+    /// The next capsule in `bytes`. What's done with is taken from them: call it until it gives ``HTTP3CapsuleEvent/needsMore``, which takes all there are.
+    ///
+    /// - Parameter maximumByteCount: The longest value of a type that's wanted; `nil` for a type to skip.
+    /// - Throws: ``HTTP3CapsuleError``, by a capsule's length alone, before any of it is kept; and again at every later call.
+    @_lifetime(copy bytes, &self)
+    public mutating func next(in bytes: inout RawSpan, maximumByteCount: (HTTP3CapsuleType) -> Int?) throws(HTTP3CapsuleError) -> HTTP3CapsuleEvent {
+        let given = bytes
+        var consumed = 0
+        let event = try next(in: given, consumed: &consumed, maximumByteCount: maximumByteCount)
+        bytes = given.extracting(droppingFirst: consumed)
+        return event
+    }
+
+    /// The next capsule in `bytes`, for whoever keeps count of them. Call it until it gives ``HTTP3CapsuleEvent/needsMore``, each time with the bytes past those consumed.
     ///
     /// - Parameters:
     ///   - consumed: Set to how many bytes are done with, once the event has been used. Also for ``HTTP3CapsuleEvent/needsMore``, which takes all of them.

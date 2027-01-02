@@ -30,8 +30,6 @@ public struct CookieJar: Sendable, KeptContents {
 
     /// `-j`: cookies without an expiry are left out when files are read.
     public var dropsSessionCookies: Bool
-    /// Requests go through a proxy: `localhost` isn't this machine then, and gets no `Secure` cookies without encryption.
-    public var usesProxy = false
 
     /// Names, values, domains, and paths of `cookies`.
     private var storage: [UInt8] = []
@@ -120,11 +118,12 @@ public struct CookieJar: Sendable, KeptContents {
     ///   - host: The host requested, or the one of `-H Host:`.
     ///   - path: The path requested: the cookie's when it has none is this one up to its last `/`.
     ///   - isSecure: The response came encrypted; `localhost`, `127.0.0.1`, and `::1` count as if it had.
+    ///   - isProxied: It came through a proxy: `localhost` isn't this machine then, and what was sent there wasn't kept from anybody on the way.
     /// - Returns: Whether it was stored.
     @discardableResult
-    public mutating func receive(setCookie: RawSpan, host: RawSpan, path: RawSpan, isSecure: Bool, now: Int) -> Bool {
+    public mutating func receive(setCookie: RawSpan, host: RawSpan, path: RawSpan, isSecure: Bool, isProxied: Bool, now: Int) -> Bool {
         let host = HTTPHost.withoutBrackets(host)
-        let isTrusted = isSecure || !usesProxy && Self.isThisMachine(host)
+        let isTrusted = isSecure || !isProxied && Self.isThisMachine(host)
         return receive(setCookie: setCookie, host: host, path: path, isTrusted: isTrusted, isLive: true, now: now)
     }
 
@@ -279,16 +278,19 @@ public struct CookieJar: Sendable, KeptContents {
     /// the longest domain, the longest name, and the newest; then `extra` (`-b NAME=VALUE`), unless the line has reached
     /// its limit.
     ///
+    /// - Parameters:
+    ///   - isSecure: The request goes encrypted; to `localhost`, `127.0.0.1`, and `::1` it counts as if it did.
+    ///   - isProxied: It goes through a proxy: `localhost` isn't this machine then, and gets no `Secure` cookies without encryption.
     /// - Returns: `false`, with nothing appended, when there's nothing to send.
     @discardableResult
     public func write(
-        for host: RawSpan, path: RawSpan, isSecure: Bool, now: Int, appending extra: [UInt8] = [], to output: inout [UInt8]
+        for host: RawSpan, path: RawSpan, isSecure: Bool, isProxied: Bool, now: Int, appending extra: [UInt8] = [], to output: inout [UInt8]
     ) -> Bool {
         let start = output.count
         var isFull = false
         if !cookies.isEmpty {
             let host = HTTPHost.withoutBrackets(host)
-            isFull = !writeMatches(host: host, path: path, isSecure: isSecure || !usesProxy && Self.isThisMachine(host), now: now, to: &output)
+            isFull = !writeMatches(host: host, path: path, isSecure: isSecure || !isProxied && Self.isThisMachine(host), now: now, to: &output)
         }
         if !isFull, !extra.isEmpty {
             if output.count > start { output.append(ascii: "; ") }

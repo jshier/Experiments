@@ -12,9 +12,9 @@ func frame(_ type: UInt8, flags: UInt8 = 0, stream: UInt32 = 0, _ payload: [UInt
 
 /// What a frame was, as plain values.
 func describe(_ parser: inout HTTP2FrameParser, _ bytes: [UInt8]) throws(HTTP2Error) -> (String, Int) {
-    var consumed = 0
+    var unread = bytes.span.bytes
     let description: String
-    switch try parser.next(in: bytes.span.bytes, consumed: &consumed) {
+    switch try parser.next(in: &unread) {
     case let .data(stream, payload, endStream, total): description = "DATA \(stream.rawValue) \(payload.byteCount) \(endStream) \(total)"
     case let .headers(stream, block, endStream, endHeaders, priority):
         description = "HEADERS \(stream.rawValue) \(block.byteCount) \(endStream) \(endHeaders) \(priority.map { "\($0.dependency.rawValue)/\($0.weight)/\($0.exclusive)" } ?? "-")"
@@ -37,7 +37,7 @@ func describe(_ parser: inout HTTP2FrameParser, _ bytes: [UInt8]) throws(HTTP2Er
     case let .unknown(type, _, stream, payload): description = "UNKNOWN \(type.rawValue) \(stream.rawValue) \(payload.byteCount)"
     case .needsMore: description = "MORE"
     }
-    return (description, consumed)
+    return (description, bytes.count - unread.byteCount)
 }
 
 func describe(_ bytes: [UInt8]) throws(HTTP2Error) -> String {
@@ -46,6 +46,23 @@ func describe(_ bytes: [UInt8]) throws(HTTP2Error) -> String {
 }
 
 @Suite struct FrameTests {
+    /// A frame that's wrong for its stream only is taken from the span, so that the next call gives what follows; of one that ends the connection nothing is, if it's refused by its size.
+    @Test func takenFromTheSpan() throws {
+        let bytes = frame(8, stream: 1, [0, 0, 0, 0]) + frame(6, stream: 0, [1, 2, 3, 4, 5, 6, 7, 8]) + [0, 0x40, 1, 0, 0, 0, 0, 0, 1]
+        var parser = HTTP2FrameParser(), unread = bytes.span.bytes
+        do {
+            _ = try parser.next(in: &unread)
+            Issue.record("a window update of nothing")
+        } catch { #expect(error == .stream(HTTP2StreamID(1), .protocolError)) }
+        guard case .ping = try parser.next(in: &unread) else { Issue.record("PING follows"); return }
+        do {
+            _ = try parser.next(in: &unread)
+            Issue.record("too large a frame")
+        } catch { #expect(error == .connection(.frameSizeError)) }
+        let left = unread.byteCount
+        #expect(left == 9)
+    }
+
     @Test func everyFrameType() throws {
         #expect(try describe(frame(0, flags: 1, stream: 1, [1, 2, 3])) == "DATA 1 3 true 3")
         #expect(try describe(frame(0, flags: 0x8, stream: 1, [2, 9, 9, 0, 0])) == "DATA 1 2 false 5")

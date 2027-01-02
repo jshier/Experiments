@@ -1,3 +1,5 @@
+internal import HTTPBytes
+
 /// The schemes that may be used: `--proto` and `--proto-redir`.
 public struct URLSchemes: Sendable {
     /// Those curl knows. All but two are refused later anyway, but can be named.
@@ -9,6 +11,7 @@ public struct URLSchemes: Sendable {
     public enum Failure: Error { case unknown(String), empty }
 
     var allowsHTTP = true, allowsHTTPS = true
+    private var allowsWS = true, allowsWSS = true
 
     public init() {}
 
@@ -36,7 +39,14 @@ public struct URLSchemes: Sendable {
         guard !names.isEmpty else { throw .empty }
         allowsHTTP = names.contains("http")
         allowsHTTPS = names.contains("https")
+        allowsWS = names.contains("ws")
+        allowsWSS = names.contains("wss")
     }
+
+    /// - Parameter isWebSocket: The URL was a `ws:` or `wss:` one.
+    func allows(_ scheme: HTTPURL.Scheme, isWebSocket: Bool) -> Bool { isWebSocket ? scheme == .https ? allowsWSS : allowsWS : scheme == .https ? allowsHTTPS : allowsHTTP }
+
+    static func name(_ scheme: HTTPURL.Scheme, isWebSocket: Bool) -> String { isWebSocket ? scheme == .https ? "wss" : "ws" : scheme == .https ? "https" : "http" }
 
     /// Whether `name` is a scheme curl knows.
     public static func isKnown(_ name: String) -> Bool { known.contains(name.lowercased()) }

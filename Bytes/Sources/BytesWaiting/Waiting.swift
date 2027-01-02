@@ -1,6 +1,6 @@
 public import Synchronization
 
-// How BytesAsync's primitives (and their clients' own) make a task wait. Every wait suspends the task on a continuation
+// How BytesAsync's primitives, BytesSockets, and their clients make a task wait. Every wait suspends the task on a continuation
 // (the standard library's noncopyable `Continuation<T, Never>`) that another task resumes, outside the lock that queued
 // it, exactly once:
 //
@@ -84,9 +84,9 @@ public struct WaiterQueue<Element: ~Copyable>: ~Copyable {
         reserved = max(1, capacity)
     }
 
-    /// An empty queue for results (what ``removeAll()`` returns when nothing waits).
+    /// An empty queue for results (what ``removeAll()`` returns when nothing waits), or for one who mostly waits alone.
     @export(implementation)
-    init() {
+    public init() {
         self.init(capacity: 1)
     }
 

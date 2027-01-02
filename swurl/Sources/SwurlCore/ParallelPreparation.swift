@@ -7,11 +7,10 @@ extension ParallelClient {
     /// Has a connection made that a request to `url` would take, unless there's one, or there's no room: neither for one more to its host, nor among those being made.
     func prepareConnection(to url: HTTPURL, _ options: TransferOptions) {
         guard let nobody = nobody(for: url, options) else { return }
-        nobody.course.setBodyWindow(limits.bodyWindow)
         let route = nobody.course.route
-        guard hasHelper, !jobs.contains(where: { !$0.isUnwanted && $0.route == route }) else { return }
+        guard hasHelper, !jobs.contains(where: { !$0.isUnwanted && $0.route == route && options.connection.terms.areMet(by: $0.options.connection.terms) }) else { return }
         // (Over HTTP/1.1 a connection that's in use is no use to another request.)
-        guard !connections.contains(where: { $0.hasRoom && nobody.course.isServed(by: $0.connection.route, route) }), limits.maximumConnectionsPerHost == 0 || connectionCount(to: route) < limits.maximumConnectionsPerHost else { return }
+        guard !connections.contains(where: { $0.hasRoom && nobody.course.isServed(by: $0.connection, route) }), limits.maximumConnectionsPerHost == 0 || connectionCount(to: route) < limits.maximumConnectionsPerHost else { return }
         startJob(for: nobody)
     }
 

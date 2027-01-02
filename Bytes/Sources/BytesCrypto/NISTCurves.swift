@@ -162,7 +162,7 @@ public enum P256 {
 
         /// A random key, the stack left as it is: for a caller that clears it.
         static var randomCore: ECPrivateKeyCore<P256Curve> {
-            var generator = SystemRandomNumberGenerator()
+            var generator = SystemGenerator()
             return ECPrivateKeyCore(using: &generator)
         }
 
@@ -467,7 +467,7 @@ public enum P384 {
 
         /// A random key, the stack left as it is: for a caller that clears it.
         static var randomCore: ECPrivateKeyCore<P384Curve> {
-            var generator = SystemRandomNumberGenerator()
+            var generator = SystemGenerator()
             return ECPrivateKeyCore(using: &generator)
         }
 

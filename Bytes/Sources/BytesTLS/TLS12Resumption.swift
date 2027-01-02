@@ -36,11 +36,12 @@ extension TLSClientConfiguration {
 
 extension TLSClientHandshake {
     /// ServerHello repeated the ID that came with the session offered: the server goes on with it.
-    mutating func resume12(_ session: TLSSessionTicket) throws(TLSAlert) {
+    mutating func resume12(_ session: TLSSessionTicket) throws(TLSFailure) {
         // RFC 5246, 7.4.1.3, and RFC 7627, 5.3: the suite is the session's, and so is the extended master secret.
         guard var tls12, tls12.suite == session.tls12?.suite else { throw .illegalParameter }
         guard tls12.hasExtendedMasterSecret else { throw .handshakeFailure }
         secrets.value.masterSecret12 = session.key.withBytes { TLS12MasterSecret($0, suite: tls12.suite) }
+        logMasterSecret12()
         secrets.value.setKeys12(serverRandom: tls12.serverRandom, clientRandom: clientRandom)
         tls12.messages = nil
         work.value.tls12 = tls12
@@ -51,7 +52,7 @@ extension TLSClientHandshake {
     }
 
     /// A NewSessionTicket's body, which comes before the server's ChangeCipherSpec (RFC 5077, 3.3): an empty one if the server has changed its mind.
-    mutating func handleTicket12(_ body: RawSpan) throws(TLSAlert) {
+    mutating func handleTicket12(_ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         let lifetime = try reader.uint32(), ticket = try reader.vector(Byte2.self)
         try reader.expectEnd()
@@ -60,12 +61,12 @@ extension TLSClientHandshake {
     }
 
     /// The server's Finished; and this side's, if the server's is the first.
-    mutating func handleFinished12(_ message: RawSpan, _ body: RawSpan) throws(TLSAlert) {
+    mutating func handleFinished12(_ message: RawSpan, _ body: RawSpan) throws(TLSFailure) {
         guard secrets.value.masterSecret12 != nil, var transcript else { throw .internalError }
         guard body.byteCount == 12 else { throw .decodeError }
         let hash = transcript.hash
         let expected = secrets.value.masterSecret12!.verifyData(isClient: false, transcriptHash: hash.bytes)
-        guard constantTimeEquals(body, expected.span.bytes) else { throw .decryptError }
+        guard constantTimeEquals(body, expected.span.bytes) else { throw .finished }
         if isResumed {
             transcript.add(message)
             let hash = transcript.hash

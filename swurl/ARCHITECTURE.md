@@ -15,6 +15,7 @@ Decisions and their reasons. Numbers: `RESULTS.md`.
 | `-w`'s times (`strftime`) and JSON strings | Bytes: BytesCommandLine (`CTime`), Bytes (`append(jsonEscaping:)`) |
 | Connections, resolving, exchanges, redirects, cookies' jar, forms | `SwurlCore` |
 | Options, output, `-w`, messages, retries, exit codes | `SwurlCommand` |
+| What a fuzzer runs of them | `SwurlFuzzing` |
 
 **Protocols have no I/O; one driver each moves bytes.** Their tests cut input at every byte without a server, and the same handshake
 serves TCP and QUIC.
@@ -36,12 +37,25 @@ serves TCP and QUIC.
   or HTTP/2, only their own messages). Bytes that came early would answer the next request. A request that dies on a kept
   connection before any answer is made again, but never with a body that can't be read again (65): a second `-T -` would
   upload nothing and succeed.
-- **`Route` is what makes connections interchangeable**: address, port, this machine's end (`--interface`), proxies and who they were told
-  is asking, tunnel, and with TLS the name that was verified and by what (`TLSOptions`, whole: a new option of TLS is part of it by being
-  there). Two names at one address (`--connect-to`) don't share a TLS connection, nor do `-k` and a checked one, nor two users one
-  tunnel. It matters more since `--next`: commands with different options share a `Client`.
+- **`Route` is what makes connections interchangeable**: address, port, what else the user said of where it leads (`ConnectionOptions.Way`: `--interface` and `--local-port`, `--haproxy-protocol`, `--unix-socket`), proxies and who they were told
+  is asking, tunnel, and with TLS the name that was verified and by what (`TLSOptions`). Both structures are in it, and are compared, whole: a new member counts by being there, and `ChosenConnectionTests` fails until it's tried, too. Two names at one
+  address (`--connect-to`) don't share a TLS connection, nor do `-k` and a checked one, nor two users one tunnel. It matters more since `--next`: commands with different options share a `Client`. Which connection will do is decided in one
+  place for both clients (`Hop.isServed`): of several the one used last.
+- **A token of Negotiate's is the user's** (`Negotiation`, GSS.framework by `dlopen` at the first need, as `SystemTrust` has Security): made anew for each request, kept as `SecretBytes`, only for the origin asked first (`HopTrust.isFirstOrigin`, whatever `--location-trusted`
+  says: with `--delegation` it's theirs to act with) and for the user's own proxy, and for neither by an address. Some servers take it for the whole connection's, so nothing else goes on that (`Connection.isNegotiated`; a tunnel's is part of its route). Why there's none is told with `-v`.
+- **`-4`, `-6`, and `--ip-tos` are the connection's, not its `Route`'s** (`ConnectionOptions.Terms`, `Connection.terms`): what was asked for when it was made. curl's rule for a family: a request that names one takes only a connection made for the same, and one that names none takes any. Another
+  `--ip-tos` takes another connection, or its packets would ask for what another command wanted (curl does that: libcurl never hears of the option). Sessions and a host's limits don't care, so neither is part of what makes routes equal. (Of several that fit curl takes the oldest, swurl
+  the one used last.)
+- **The jar is the client's, and who uses it the transfer's** (`TransferOptions.usesCookies`): a command after `--next` that asked for no cookies neither sends nor keeps any. Whether `localhost` is this machine is a question of the hop (`isProxied`), which every call of the jar has to answer: behind any proxy, SOCKS
+  too, it isn't, and gets no `Secure` cookie without TLS.
+- **Names are resolved in one place** (`Client.resolve`), those a SOCKS proxy is to be given as addresses, too: `Resolver.addresses(lookUp:)` has no default, as what asks the system may say a name that `--doh-url` was to keep from it.
+- **A named pipe as a body is waited for by a thread** (BytesSocketsAsync's `NamedPipeWatch`): neither `poll` nor `kevent` hears of its end. The thread only waits, and reads nothing: a request that's redirected or made again before its body was asked for still has all of it. It's made when something has to wait (`Upload.descriptorToWaitFor()`).
+- **What the user's own head announces is kept**: with `Transfer-Encoding: chunked` and no body the last chunk goes, or the next request on the connection would be read as a chunk; such a request isn't sent early. An `Expect` that was refused (417) isn't sent again, the user's own neither.
 - **`TransferCourse` decides where a transfer goes**, without I/O: the URL, then wherever each response leads, and what changes on the way:
   method, body, credentials, proxy. `Client` only makes the request it says is next.
+- **`TransferOptions` are what the user chose, and a `Hop` is what's decided for one request**: proxies, versions, what TLS offers, where the connection leads instead (`--connect-to`, an alternative service). The options stay as they are for the whole transfer, and each
+  request has a hop of its own, made from them, so nothing has to be put back after one. (It had to be, for a while: what was forgotten, or asked of the wrong one, were bugs.) Who needs one of these takes the hop, which has no usual value to hide behind. What is known of who's asking
+  (`Authentication`, a proxy's nonce among it) is the transfer's and goes along. A connection that's being made goes by its `Route` for TLS.
 - **Every hop is compared with the first URL's origin** for credentials, `-b` strings, and a custom `Host`; proxies and `no_proxy` are
   decided for every hop.
 - **`Authentication` has two parties, the server and the proxy**, each with what the user allows, what was offered, and what was picked. A
@@ -63,6 +77,15 @@ serves TCP and QUIC.
 - **Pacing** (`--limit-rate`, `-Y`/`-y`) is asked in the same places as the progress meter, so a transfer without either has neither's cost.
 - **macOS is asked about trust only when BytesTLS's own check finds no way to a root** (`SystemTrust`), and only when no roots are named or with `--ca-native`, without fetching anything. Security is
   loaded by `dlopen` then, so that no other launch loads it. A pin (`--pinnedpubkey`) is looked at last, and even with `-k`.
+- **What a server's key may be used for is judged as OpenSSL does, and so curl** (BytesTLS' `ServerKeyUsage.asOpenSSL`): by the handshake over TCP and QUIC not at all, and by the verifier, which has to be told the same (`TrustedRoots.judge`), only
+  that it's for signatures, encrypting keys, or agreeing on them. Strictly it would have to be for signatures (RFC 8446 §4.4.2.2), and old RSA certificates for `keyEncipherment` alone would be refused, which curl takes with and without `-k`.
+  What that costs: if some server still decrypts with that key, and says too much about what it makes of a ciphertext (ROBOT), then whoever asks it in time can sign as the server. BytesTLS' own default is the strict one.
+- **What a server showed of itself is gathered for those who ask** (`ServerCertificates`; `TransferOptions.wantsCertificates`: `-v`, and `-w` with `%{certs}`, `%{num_certs}`, `%{ssl_verify_result}`, or `%{json}`), where the chain is judged (`Client.verify`), and told once TLS
+  is up or has failed by it (`showCertificates`), since a chain that's refused is the one people want to see. The path to the root comes with a chain from `AcceptedChains` too, which keeps BytesTLS' `VerifiedChain`: numbers into the chain and the store that are there anyway. With `-k` the
+  chain is checked after all, without roots and for the number alone, as OpenSSL does. In a session that's gone on with nothing was sent: no certificates are counted, and the server's own is the one from then.
+- **The key log is the context's** (`ConnectionContext(keyLog:)`), not an option of TLS: those are compared, and decide which connections and sessions are alike. The library never looks for `SSLKEYLOGFILE`: whoever can set a variable
+  for a program would have all its secrets. The command does, as curl, and then it's whoever runs it that asks (`KeyLogFile`: opened with the first line, made for its owner alone, a `write` a line).
+- **Why TLS failed is a sentence and not an alert's name**: BytesTLS' `TLSFailure` for what this side found, `TLSAlert.sentence` (Descriptions.swift) for what the server says, with the alert's name after it for who looks it up, over TCP and QUIC alike. Exit codes are curl's.
 - **Deadlines are absolute** and looked at after every receive, not only when waiting: a server that never stops sending
   never makes anyone wait. Records without data are counted.
 - **HTTP/2 goes through the same `ResponseReader`** as events (`StreamedResponse.swift`): status, fields, data, end. Limits,
@@ -106,12 +129,18 @@ serves TCP and QUIC.
   with the lock held, so the queue is still there; the loop says `ParallelNext.wait` when it has none, and is asked again when it's woken (`didWake`). What a task and the loop share is one
   `AsyncRequest`, the commands' argument and the transfer's handler: it's in no table, so nothing can be named after it's gone. Tasks are woken together once the loop has nothing left to do (`willWait`).
   The thread has the loop, not the client: the client's `deinit` leaves *stop*.
-- **That thread runs tasks too, if they ask for it** (`AsyncClient.executor`, a `TaskExecutor`; BytesSockets' `LoopJobs`): right before the loop waits, `willWait` wakes the tasks and does their work, and if they left commands the loop takes them without a wait
+- **What an `AsyncClient` adds for programs is text, and checked** (`RequestOptions.setHeader`, `setBearerToken`, `check()`): what would be another header is refused before the request is made, by the calls of the library only; the command sends what its user typed (`customMethod`,
+  raw lines in `headers`). Any other method than the four is a `RequestKind.other`: it has a body if there's one, with its length, and only a 303 makes a GET of it. One `hasBody` decides what the head says and what's sent.
+- **Cookies are the loop's** (`Client.jar`), and reached by a visit to its thread (`withCookies`), so nobody needs a lock for them. Those of a streamed response are stored before its task has the head, not at the body's end.
+- **An error says whether the request may have arrived** (`mayHaveReachedServer`), over all its hops and tries: each try counts from when its head is ready to go, and only the server's own word takes one back (`.unprocessed`: a refused stream, a GOAWAY below its number), and not for early
+  data, whose refusal anybody on the way can say. It's stored as the exception (`wasNeverSent`), so an error made anywhere else says "maybe".
+- **What a reader has read past what it gave stays with the body** (`BodyReader.rest`): lines first and then the rest loses nothing. `ResponseBody.cancel()` touches only what's behind the request's lock, as another task may be decoding.
+- **That thread runs tasks too, if they ask for it** (`AsyncClient.executor`, a `TaskExecutor`; BytesSocketsAsync's `LoopJobs`): right before the loop waits, `willWait` wakes the tasks and does their work, and if they left commands the loop takes them without a wait
   (`hasPassedOver`), but never twice in a row, and tasks have 200 µs at a time: neither those without an end nor those that work for long between two waits keep it from its sockets. A small request then takes the four system calls of a client without tasks, and no thread's waking: half the cycles of a task elsewhere. Jobs are never lost: those left before the thread is there wait, and
   those after its end go to the threads tasks have without it. It's asked for, not the default, since whatever such a task computes holds up every other request.
 - **A connection that has died without a word** is doubted, and what may go elsewhere does (`ParallelLimits.silence`: `AsyncClient` has it, the command waits as curl does). `SilenceWatch` decides, a value that's told the time and what's known of the connection; `ParallelSilence.swift` acts.
   - *In doubt*: something is awaited, something that was sent is unacknowledged, and nothing more was acknowledged in the longer of 500 ms and three round trips with four times what they vary by, in which TCP sent twice again (`TCP_CONNECTION_INFO`, BytesSockets' `TransmissionState`), or QUIC's time was up twice in a row.
-    A server that thinks isn't doubted: its system acknowledges. So a connection where all is acknowledged isn't looked at again, but pinged after 5 s without a word, and 10 and 20 s later (three times at most: servers close on those that ask too often), over HTTP/2 and QUIC. HTTP/1.1 has no ping: a path that died after the request had
+    A server that thinks isn't doubted: its system acknowledges. So a connection where all is acknowledged isn't looked at again, but pinged after 5 s without a word, and 10 and 20 s later (three times at most: servers close on those that ask too often), over HTTP/2 and QUIC. Once the server has spoken all of that begins again. HTTP/1.1 has no ping: a path that died after the request had
     arrived isn't noticed there. Over HTTP/3 it's the server's program that acknowledges, not its system: one that stalls altogether, for a debugger or a full disk, is doubted, and safe requests go to another connection of the same server.
   - It gets no new requests then, and doesn't count for its host. One other is made at a time, with pauses from 0.5 to 8 s, by a job that no request owns (`connectForNobody`), so its failure ends none. Once there's another, requests that may be made twice (`Client.isSafe`), have no body and no answer yet go there; the rest
     stay until the server speaks or 15 s are over (`.timedOut`, never repeated). If the server speaks, who had waited for the other connection is placed again too (`didRecover`): that one's handshake may hang.
@@ -121,6 +150,10 @@ serves TCP and QUIC.
 - **For one backend** (`TransferOptions.api`): one connection for everything, so HTTP/2, or HTTP/3 where the backend has it, for the round trip less. `.own` for the UDP socket: one connection has nothing to share, and a datagram from a socket that isn't connected costs 7.6 µs, not 3.6. (Load balancers that choose by addresses send all of a shared socket's connections to one place.) The table is in RESULTS.md, 2026-12-29.
 - **A least speed is looked at once a second** (`checkSlowness`), a highest one in every turn of the loop (`isPaced`): `api` has the first for every request. Where silence is watched, an upload's speed is that at which it arrives (`Arrival`: TCP's acknowledged bytes up to the request's last, or the QUIC stream's), not that at which
   the system or QUIC takes it: either may hold all of a small one, and be minutes sending it. The command counts as curl does.
+- **A request's time begins when it's asked for** (`AsyncRequest.created`), not when it gets its turn among `maximumCount`: the loop ends those whose time is over in its list (`ParallelSupply.wakeTime`), and `TransferMetrics.queued` says how long it waited.
+- **A cancelled task gets nothing more**, though there may be something to read or room to write (`ResponseBody`, `AsyncBody`, WebSockets, WebTransport): with a fast server it would never have to wait, and never hear of it. `close()` is the exception: it waits in a shield, as it's mostly called by tasks that were cancelled, and what was
+  sent before has to get there. **Tasks are resumed without a lock**: cancelling one holds its own lock while the handler runs, and resuming it takes that, so a handler that wants ours would wait for ever. Lists of them are BytesWaiting's `WaiterQueue`s of the standard library's `Continuation`s, which can't be copied: they leave the lock as a value, and the compiler sees to it that each is resumed once.
+- **What threads share is in a `Mutex`**, state and all, so that the compiler checks it. `ThreadLock` is for what a closure can't say: `AsyncWebTransport` and `AsyncWebSocket` (locked in one function, unlocked in another, or only if it's free), `SharedSocket` and its lines (one lock for both), and `HandshakeAbort` (a connection that its maker goes on using). Each of the `@unchecked` types says why it is.
 - **A cancelled request ends where it is** (`ParallelClient.cancel`): it's taken from whatever list it waits in, its stream is reset, or its connection closed; a response that's all there stands,
   but nothing follows it. A connection being made that nobody else waits for is aborted (`HandshakeAbort`), and doesn't count for its host any more, though its thread does until it's done: `getaddrinfo` can't be ended.
   What cancelling does, by where the request is:
@@ -153,8 +186,8 @@ serves TCP and QUIC.
 - **What connections leave for others is a `ConnectionContext`'s**: sessions and address tokens (`SessionStore`), roots and lists with the chains they vouched for (`SharedTrust`), client certificates with
   their keys. A `Client` has one of its own; WebSockets and WebTransport have the process's (`.shared`) unless their options name another. Connections themselves, and their numbers, are each client's. The process's
   keeps nothing that proves who the client is: no key, and no session of a route with a client certificate or a proxy's credentials (`Route.hasSecrets`), as a session is as good as those. It does make connections to
-  one server linkable by it. What's made from files is made once, outside the common lock, for up to 8 sets each (`FileTable`), and again once one of its files is another, by its change time too (`FileIO.Version`), or a pipe is gone or replaced: a `stat` a file and connection (some 26,000
-  instructions; twice that for `/etc/ssl/cert.pem`, behind a link), so a `--capath` of 140 roots costs a resumed connection 3.6 M, against 25 M for reading them again.
+  one server linkable by it. What's made from files is made once, outside the common lock, for up to 8 sets each (`FileTable`), and again once one of its files is another, by its change time too (`FileIO.Version`), or a pipe is gone or replaced: a `stat` a file (some 26,000
+  instructions; twice that for `/etc/ssl/cert.pem`, behind a link), for roots and lists once a second at most, as 140 roots of a `--capath` cost each resumed connection 3.6 M; for the client's own certificates with every connection.
 - **A QUIC connection has a UDP socket of its own, hands it on, or shares one** (`ConnectionOptions.datagramSockets`: `.own`, the default, `.handedOn`, `.sharedPerServer`, `.sharedByAll`; `SocketStore` and `SharedSocketStore`, a `ConnectionContext`'s): making, connecting, and closing one takes 8 µs, and took 4 ms in a kernel that was out of sorts (`RESULTS.md`, 2026-12-28). With `.handedOn` one that ended well hands its own
   over in `Connection.deinit`, the last that has it, and `QUICAttempt` asks for it: after a whole handshake, ended by this side (or by the server without an error, or once it was told that the session is over, as quinn's does), with no error of the socket's and the goodbye sent (`QUICSession.leavesSocket`). Whoever gives a connection up for another
   reason (no answer in time, cancelled, a failed exchange) clears `Connection.socketKeeper`, and it's closed. At most 4, for the same route, address, and traffic class, for 5 s by the context's clock: nothing runs by itself, so an old one is closed when
@@ -183,10 +216,16 @@ serves TCP and QUIC.
   ACK of a 1-RTT packet, never of a 0-RTT one.
 - **A refusal counts against a request only if it says something of it** (`ParallelClient.settle`): behind a farewell (GOAWAY) only the connection's first stream's does, so a server that takes one
   request a connection is asked until all are done, and one that takes none only so often.
-- **`--alt-svc` is one hop's `--connect-to`** (`AlternativeServices`, `TransferCourse.chooseAlternative`): the name that's checked, `Host`, and what credentials are compared with stay
+- **`--alt-svc` is one hop's `--connect-to`** (`AlternativeServices`, `Hop.target`): the name that's checked, `Host`, and what credentials are compared with stay
   the URL's. Only what a server says over TLS is believed.
-- **`--doh-url` is a `Client` of its own** (`SecureNameService`), whose options come from the transfer's one by one: not its credentials, headers, proxy, or `-k`. The server's
-  own name is the system's to find. Answers are kept for a minute, as curl keeps them.
+- **`--doh-url` is one `ParallelClient` for all threads that make connections** (`SecureNameService`, the `ConnectionMaker`'s, or a blocking `Client`'s own), on a thread of its own that the first question starts and that goes after 15 s without any: ten names at once are two
+  questions each on one connection, and who asks for a name that somebody waits for waits along. Each waits by their own deadline on a queue of their own, which the service and an abort both wake, so neither needs the other's lock. What nobody waits for any more is given up, a
+  question that a dying connection took along is asked once more. Its options come from the transfer's one by one: not its credentials, headers, proxy, times, `-4`, `-6`, or `-k`; those that there are tell one service's answers from another's. Once there are addresses of one kind, the other has 50 ms more (RFC 8305). The server's
+  own name is the system's to find. Both kinds of address are asked for at once: two streams of one connection, or two connections over HTTP/1.1. Good answers are kept for a minute, as curl keeps
+  them, that there's no such name too; anything else is this request's failure, and only if the other kind has no address either.
+- **A name in another script is made DNS' own where a URL is read** (`InternationalName`, `HTTPURL(inAnyScript:)`), and the URL has that form from then on: for `Host`, SNI, certificates, cookies,
+  and what's shown. macOS's ICU does it, as curl has it do, loaded for the first such name (`dlopen`): nobody else pays for it. HTTPBytes asks by a closure, and reads the answer as any host.
+- **Nothing more is asked on a connection whose chunk sizes are written loosely** (`5 \r\n`, `HTTP1ChunkedDecoder.allowsLooseSizeLines`): the body is taken, but whoever writes them so may mean another end.
 - **`--haproxy-protocol`'s line goes before the server's TLS**, after a proxy's tunnel (`ClientAnnouncement`), and is part of the route: a connection announced as one client isn't
   another's.
 - **QUIC moves datagrams in batches** (`DatagramBatch`): `recvmsg_x` and `sendmsg_x`, macOS's own, with one call for each where they aren't there. Batches grow with what comes, and the
@@ -216,9 +255,12 @@ serves TCP and QUIC.
 
 ## WebSockets and WebTransport (`SwurlCore/WebSockets`, `SwurlCore/WebTransport`)
 
-The protocols are HTTPBytes' `WebSocket`, `WebSocketDeflate`, and `WebTransport`, without I/O; here are the connections. The command uses neither, and carries 174 KB of their code nonetheless (Swift's records of types keep it from the linker): 0.7 M of the 45 M instructions `--version` takes,
+The protocols are HTTPBytes' `WebSocket`, `WebSocketDeflate`, and `WebTransport`, without I/O; here are the connections. Of these the command uses `WebSocketExchange` alone, and carries 174 KB of the others' code nonetheless (Swift's records of types keep it from the linker): 0.7 M of the 45 M instructions `--version` takes,
 and no time that shows, so there's no module of their own.
 
+- **`ws:` as a transfer** (`TransferOptions.isWebSocket`, the command's): not `WebSocketClient`, which gives a message when it's whole, but the engine's own request and response, so that `-v`, `-w`, `-u`, cookies, proxies, retries, and `-Z`
+  hold for it. `TransferCourse` makes the request one over HTTP/1.1 on a connection of its own; `RequestHeadWriter` adds the handshake's fields. `WebSocketExchange` has the reader stop after the 101 (`HandshakeHead`, around the transfer's handler), checks the
+  answer to the key, and gives the handler each message's bytes as they come, from where they were received. `-T`'s body goes out by `Upload`, a message for each read, with the answers to pings and the Close between them. The URL is an `http:` one in the engine.
 - **Four ways to wait, one protocol**: `WebSocketClient` waits on the calling thread; `AsyncWebSocket` is for tasks; `WebSocketLoop` has any number of connections on one thread, clients and servers. `WebTransportClient` and `AsyncWebTransport` are the first two for WebTransport.
 - **A WebSocket's bytes come out of what looks like a socket** (`Connection`): TCP; TLS; a stream of HTTP/2 (RFC 8441, `ProxyTunnel`, which began as a proxy's tunnel); a stream of HTTP/3 (RFC 9220, `HTTP3Tunnel`). The last two aren't offered unless asked for: with one
   WebSocket to a connection they gain nothing on a clean network, and a server that doesn't take them costs a second connection. A stream has room only once something is received (`isWaitingForWindow`), and QUIC has things to do when nothing comes (`wakeTime`), so all waiting goes
@@ -226,7 +268,8 @@ and no time that shows, so there's no module of their own.
 - **Sending and receiving end apart from each other**: a send that fails is the end of sending (`giveUpSending`), and receiving goes on to what has come, the Close and its reason among it, until nothing is left. Over HTTP/3 the connection's end waits in the same way for what's unread (`ending`).
 - **Over HTTP/3 a server is answered whether or not anybody receives** (`lookLater`): 10 ms after a message was taken, or something came that nobody waits for, the shared thread looks, a hundred times a second at most and never while nothing comes. The blocking client answers only
   while it's called.
-- **Tasks do the work themselves** (`AsyncWebSocket`): whoever sends frames and sends under a lock, and returns; whoever receives reads and parses. One thread for the process (`SocketReadiness`, BytesSockets) waits for all sockets.
+- **Tasks do the work themselves** (`AsyncWebSocket`): whoever sends frames and sends under a lock, and returns; whoever receives reads and parses. One thread for the process (`SocketReadiness`, BytesSocketsAsync) waits for all sockets.
+  **It waits for no WebSocket's lock**, since all others would wait with it: a closure may take its time with a message, and a large one its time to be encrypted. What it came for (`dueCalls`) is done by whoever has the lock, on letting go of it.
 - **A body that's made on the way** (`BodySource`; `AsyncBody` for tasks) is one transfer's, over all its requests: its `SuppliedBody` attaches the source before the first request, checks what it
   promises, starts it over (`rewind`) only if something was read, and says `didEnd` once, whatever became of the transfer, one that was never made of an `AsyncClient`'s request included (`AsyncRequest.refuse`): as soon as an answer comes that asks for nothing again, so that whoever
   writes doesn't wait for one that nobody has read. The last bytes of a known size are held back until the source has said that they are: with them the server has a whole request. Too few, too many,
@@ -261,13 +304,13 @@ and no time that shows, so there's no module of their own.
 ## Left out on purpose
 
 - **TLS**: the CBC suites (MAC-then-encrypt; they'd have forward secrecy with ECDHE), RSA key exchange and finite-field Diffie-Hellman, CCM, X448, ECH, compressed certificates, ML-DSA.
-- **Authentication**: NTLM, Negotiate, Kerberos, SRP.
+- **Authentication**: NTLM, SRP, GSSAPI with SOCKS5; of Negotiate, binding a token to TLS' channel (which a server that insists on "extended protection" wants).
 - **curl's options**: `--crlf`, `--tcp-fastopen`, `--mptcp`, `--vlan-priority`, `--ech`, `--ssl-sessions`, `--dns-*` (curl has them with c-ares only), `--proxy-http3`, and the protocols that aren't HTTP. `~/.curlrc` isn't read unless it's named (`-K`).
 - **Trust**: macOS is asked when no roots are named (the user's decision, 2026-12-24): `/etc/ssl/cert.pem` lacks some newer ones (Sectigo E46, GlobalSign R46), and of 60 well-known sites three were refused.
 - **All waiting requests as early data** (`AsyncClient`): it would save 20 responses one round trip of four, and each of the many would need a result, a deadline, a cancellation, and a 425 of its own on a connection that another thread works on. As it is, early data takes the one request the connection was made for: 20 at once take 84.4 ms with it and 84.6 without.
 - **Noticing a change of networks at once** (the system's path updates): a connection in doubt is noticed soon enough to begin with.
 
-Not built: host names beyond ASCII (no IDNA anywhere here), a public suffix list for cookies, several WebTransport sessions on one connection, a `shutdown()` for `AsyncClient` (its `deinit` ends it; tests have a hook).
+Not built: a public suffix list for cookies, several WebTransport sessions on one connection, a `shutdown()` for `AsyncClient` (its `deinit` ends it; tests have a hook).
 
 ## The command (`SwurlCommand`)
 
@@ -281,11 +324,24 @@ Not built: host names beyond ASCII (no IDNA anywhere here), a public suffix list
 - **Options are read in one pass, in order** (`ArgumentReader`), from the command line and from `-K`'s files alike, since a variable or a
   file may change what comes after it. `--next` starts another list; curl's global options go into all of them. Each list becomes a
   `Session` with its own options, over the `Client` of the one before.
+- **Arguments are bytes** (`CommandLineText`): the parser has them as `String`s in which a byte that isn't UTF-8 is a private character, and whoever uses a value takes `commandLineBytes`, never `utf8`. So do messages, `-K` files, and variables. `ParityRawCases` has each kind of option.
+- **What no command line can hold marks what the reader found out**: `-O` is an `-o` whose value begins with a zero, and so does a URL from a file of them (`--url @FILE`), which is taken without globs and
+  saved as by `-O` unless an `-o` is left for it.
+- **Help is the parser's text, chosen** (`Help`): a category's page is those blocks of the parser's page whose options the table names, and a test wants every option in it. `--help` is settled by the
+  arguments' reader, as in curl at the place where it stands; the parser never sees it.
+- **Options that do nothing for HTTP in curl either** (`Arguments.idleNames`, `idleValueNames`) are taken silently: a file of options is often shared. Those that would matter (`--tlsuser`, SOCKS5's GSSAPI) are refused.
+- **`--fail-with-body` is a failure from the moment the response has come** (`Session.refusal(_:)`), so everything that follows from one (`--retry`, `--remove-on-error`, no `--xattr`, no `-R`) needs no case of its own.
+- **A try that goes on** (`--retry` with `-C -` and a file that had something in it): `Output.startOver()` moves the offset instead of cutting the file, and the next request asks from there. Only what a 206
+  from the right place brought was ever added to the file. Each try has a number of its own (`%{xfer_id}`, `--trace-ids`), as in curl.
+- **`WriteOutContext` has no defaults**: two values nobody had set were shown as if they were so.
+- **Descriptors 0 to 2 are open before anything else happens** (`FileIO.openStandardDescriptors()`): started without them, the first socket would be standard error.
 - **Files that options name are read up to 64 MB** (variables 1 GB): `-K /dev/zero` has no end.
 - Secrets are written over in the process's arguments before a file of options is read, which can take any time, and else after parsing.
   Which those are is one list, `Arguments.secretNames`, and it's curl's: a password in a URL, `--key`, and `-H` lines stay in sight in both.
 - **What a client keeps for a long time has no credentials in it** (`SwurlCore`): passwords and tokens are `SecretBytes`, an `Authentication` clears the fields it made, a request's head and
-  the buffers it was sent from are cleared after the request, a proxy's URL loses its name and password, and HTTP/2 and HTTP/3 never index `Authorization`. The command's own
+  the buffers it was sent from are cleared after the request (also when the credentials are in an `Authorization` or `Proxy-Authorization` line of the caller's: `RequestHeadWriter.hasCredentials`),
+  a proxy's URL loses its name and password, and HTTP/2 and HTTP/3 never index `Authorization`. `mise run scan` looks through the process's memory for what's left, in sixteen ways of sending some.
+  Cookies aren't cleared: they stay in the jar, and in the tables of HTTP/2 and HTTP/3. The command's own
   option strings aren't cleared: it ends with `_exit`.
 - **`--trace` is an observer of the same calls as `-v`** (`Trace`): it's given the bytes, and asks for nothing that a transfer without it would do. A chunked upload's frames are shown
   apart from their data; curl shows a chunk whole.
@@ -296,12 +352,14 @@ Not built: host names beyond ASCII (no IDNA anywhere here), a public suffix list
 
 ## Tests
 
-- `ParityTests`: about 1,000 command lines through swurl and brew's curl against `ScriptedServer`, comparing requests, output,
-  messages, files, connections, and exit codes, in about three seconds. Where swurl differs on purpose is in `ParityExceptions`,
+- `ParityTests`: about 1,800 command lines through swurl and brew's curl against `ScriptedServer`, comparing requests, output,
+  messages, files with their extended attributes, connections, and exit codes, in about ten seconds. `SWURL_PARITY_PROGRAM` names another swurl: an older one, to see a fix's cases fail. Where swurl differs on purpose is in `ParityExceptions`,
   with the reason; an exception that no longer differs fails. Timed cases need `BULK_TESTS=1`.
+- `Parity.negotiated`: against a Kerberos realm of its own (`Tests/Servers/kerberos`: macOS's KDC on loopback, without root), by the ticket in a token. `Parity.webSockets`, `WebSocketTransferTests`: `ws:`.
 - `HTTP2ScriptTests`, `HTTP3ScriptTests`: servers that misbehave, frame by frame (HTTP/3's on `ScriptedQUICServer`, from Bytes).
 - `SecureParityTests` also runs its lines through an `https://` proxy, and asks for names over HTTPS (`Tests/Servers/secure-proxy`, brew's nginx).
 - `SecureParityTests`, `HTTP3FallbackTests`, `LiveTests`, `UploadTests`: against a running Firewalk, and over HTTP/3 a Caddy in front of it (`mise run test` starts both).
+- `RevocationParityTests`, `CertificateParityTests`: revocation lists, and what's said of certificates, key usages, and the key log, beside curl, on servers with such certificates (`Tests/Servers/revocation`, brew's nginx).
 - `ProtocolRaceTests`: who wins between QUIC and TCP, and when, by an invented clock.
 - `SilenceWatchTests`: when a connection is doubted, by an invented clock. `SilentConnectionTests`: what becomes of its requests; the network goes away under a scripted server (`.goSilent`: its socket is bound to an interface that's down).
 - `SlowQUICTests`: what's remembered of UDP (two of them need node and openssl). `ArrivalTests`: an upload's speed; `UploadSpeedBulkTests` the same in real time (`BULK_TESTS=1`). `PreparedConnectionTests`: connections made ahead, and how many there are in the end.
@@ -311,5 +369,7 @@ Not built: host names beyond ASCII (no IDNA anywhere here), a public suffix list
   `SWURL_HTTP3_WEBSOCKET_PORT`; `mise run test` doesn't start that one). Autobahn's suite is `../WebSocketComparison/conformance`.
 - WebTransport: `WebTransportTests` and `AsyncWebTransportTests`, on `ScriptedQUICServer`; real servers are in `../WebTransportComparison`.
 - `ResponseReaderTests`: the engine, every response in pieces of several sizes.
+- **Hostile text** (cookies, HSTS, `Alt-Svc`, a name server's answers, `.netrc`, `-K`) is `Tools/fuzz`'s too: `SwurlFuzzing`, a target that only Fuzzing uses, writes what was read and reads it again.
+- `Tools/check --only tsan swurl` runs `SwurlCoreTests` with ThreadSanitizer: after a change to a lock, a thread, or who has a socket.
 - **Loopback only**, so that a test never waits for a firewall's prompt.
 - `./internet` (`mise run internet`) isn't a test: it asks real servers by every protocol, as curl does, and says what differs.

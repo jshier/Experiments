@@ -87,7 +87,8 @@ public struct LocalEnd: Sendable, Equatable {
         if let address = SocketAddress(numeric: name, port: 0) { return address.family == peer.family ? address : nil }
         var options = ConnectionOptions()
         options.family = peer.family == AF_INET6 ? .v6 : .v4
-        return try? Resolver.addresses(of: name, port: 0, options: options, deadline: .none).first
+        // (A name of this machine's own.)
+        return try? Resolver.addresses(of: name, port: 0, options: options, deadline: .none, lookUp: nil).first
     }
 
     /// An interface's address of `peer`'s family, one of the same reach (link-local or not) for IPv6; and whether there's such an interface.

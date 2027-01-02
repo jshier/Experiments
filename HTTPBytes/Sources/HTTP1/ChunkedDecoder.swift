@@ -1,7 +1,7 @@
 public import Bytes
 public import HTTPBytes
 
-/// What ``HTTP1ChunkedDecoder/next(in:consumed:)`` found.
+/// What ``HTTP1ChunkedDecoder/next(in:)`` found.
 public enum HTTP1ChunkEvent: ~Escapable {
     /// Body bytes: a slice of the input, never copied.
     case data(RawSpan)
@@ -18,20 +18,17 @@ public enum HTTP1ChunkEvent: ~Escapable {
 ///
 /// ```swift
 /// var decoder = HTTP1ChunkedDecoder()
-/// var consumed = 0
 /// loop: while true {
-///     switch try decoder.next(in: unread, consumed: &consumed) {
+///     switch try decoder.next(in: &unread) {
 ///     case .data(let bytes): consume(bytes)
 ///     case .trailer(let field): …
-///     case .end: break loop
-///     case .needsMore: unread = await more(after: unread, dropping: consumed); continue loop
+///     case .end: break loop                         // what's left of `unread` comes after the body
+///     case .needsMore: unread = await more(after: unread)
 ///     }
-///     unread = unread.extracting(droppingFirst: consumed)
 /// }
 /// ```
 ///
-/// Each call takes the body bytes not yet consumed, and reports how many of them its event used: drop them before the
-/// next call. Chunk-size lines (hexadecimal size, then extensions, which are checked for control characters and their
+/// Each call takes the bytes that its event used from those not yet read (``next(in:consumed:)`` says how many they are instead). Chunk-size lines (hexadecimal size, then extensions, which are checked for control characters and their
 /// length limit, and ignored) and the CR LF after each chunk's data are consumed along with the data event that
 /// follows them, so a call returns data whenever there is some.
 @frozen
@@ -65,19 +62,40 @@ public struct HTTP1ChunkedDecoder: Sendable {
     @usableFromInline var lastSize = 0
     @usableFromInline var lastDigitCount = 0
 
+    /// Whether a size may have anything after it on its line, from a blank or a `;` on, that isn't a control character: blanks that old servers pad
+    /// it with (`1a  \r\n`), extensions that aren't any (`1a;\r\n`). For clients: what a server lets pass, the proxy before it may have read
+    /// otherwise. (``hasLooseSizeLines`` says when it mattered.)
+    public var allowsLooseSizeLines: Bool
+    /// Whether a size line was read that RFC 9112 doesn't allow: nothing more should come on that connection.
+    public var hasLooseSizeLines: Bool { sawLooseSizeLine }
+    @usableFromInline var sawLooseSizeLine = false
+
     @frozen @usableFromInline
     enum Phase: Sendable { case size, data, dataEnd, trailers, done }
 
     @inlinable
     public init(maximumExtensionByteCount: Int = 4096, maximumTotalExtensionByteCount: Int = 16_384, allowsBareLineFeed: Bool = false,
-                maximumTrailerCount: Int = 64) {
+                allowsLooseSizeLines: Bool = false, maximumTrailerCount: Int = 64) {
         self.maximumExtensionByteCount = maximumExtensionByteCount
         self.maximumTotalExtensionByteCount = maximumTotalExtensionByteCount
         self.allowsBareLineFeed = allowsBareLineFeed
+        self.allowsLooseSizeLines = allowsLooseSizeLines
         self.maximumTrailerCount = maximumTrailerCount
     }
 
-    /// The next event in `bytes`, the body's bytes not yet consumed.
+    /// The next event in `bytes`, the body's unread bytes. What it used is taken from them: nothing for ``HTTP1ChunkEvent/needsMore``, which wants these bytes again with more after
+    /// them, nor if it throws.
+    @inlinable @inline(__always)
+    @_lifetime(copy bytes)
+    public mutating func next(in bytes: inout RawSpan) throws(HTTP1Error) -> HTTP1ChunkEvent {
+        let given = bytes
+        var consumed = 0
+        let event = try next(in: given, consumed: &consumed)
+        bytes = given.extracting(droppingFirst: consumed)
+        return event
+    }
+
+    /// The next event in `bytes`, the body's bytes not yet consumed, for whoever keeps count of them.
     ///
     /// - Parameters:
     ///   - bytes: The unconsumed bytes.
@@ -88,9 +106,10 @@ public struct HTTP1ChunkedDecoder: Sendable {
         // The usual way from one chunk's data to the next's, at once: CR LF, one to seven digits, CR LF, and data. Whatever
         // isn't that (or ends too soon to tell) goes through the states, which decide everything exactly.
         let count = bytes.byteCount
-        if _fastPath(count >= 24), phase == .dataEnd ? bytes.word(0, as: UInt16.self) == .crlf : phase == .size {
+        // (Unsafe, here and in this block: unchecked reads, and slices. Safe: none goes past the 24 bytes that are there, and data ends at `count` at the latest.)
+        if _fastPath(count >= 24), unsafe phase == .dataEnd ? bytes.word(0, as: UInt16.self) == .crlf : phase == .size {
             let start = phase == .dataEnd ? 2 : 0
-            let word = bytes.word(start, as: UInt64.self)
+            let word = unsafe bytes.word(start, as: UInt64.self)
             var size = lastSize, digitCount = lastDigitCount
             if (word ^ lastLine) & lastMask != 0 {
                 (size, digitCount) = Self.lineSize(word)
@@ -101,19 +120,19 @@ public struct HTTP1ChunkedDecoder: Sendable {
                 }
             }
             // At most 2 + 7 + 2 of the 24 bytes, so some of the data is there.
-            if _fastPath(size > 0 && bytes.byte(start &+ digitCount &+ 1) == .lf) {
+            if unsafe _fastPath(size > 0 && bytes.byte(start &+ digitCount &+ 1) == .lf) {
                 let position = start &+ digitCount &+ 2
                 // (Two ways, not the smaller: what follows a whole chunk then doesn't wait for the count.)
                 if _fastPath(size <= count &- position) {
                     remaining = 0
                     phase = .dataEnd
                     consumed = position &+ size
-                    return .data(bytes.slice(position, position &+ size))
+                    return unsafe .data(bytes.slice(position, position &+ size))
                 }
                 remaining = size &- (count &- position)
                 phase = .data
                 consumed = count
-                return .data(bytes.slice(position, count))
+                return unsafe .data(bytes.slice(position, count))
             }
         }
         // (Its own variable: one that's passed `inout` is kept in memory, and the way above would wait for it there.)
@@ -227,11 +246,12 @@ public struct HTTP1ChunkedDecoder: Sendable {
                 consumed = position &+ take
                 return .data(bytes.extracting(position..<position &+ take))
             case .dataEnd:
+                // (Unsafe: unchecked reads. Safe: the two bytes are there, or `position` is compared with `count` first.)
                 guard position &+ 2 <= count else {
-                    if position < count, bytes.byte(position) != .cr, !(allowsBareLineFeed && bytes.byte(position) == .lf) {
+                    if position < count, unsafe bytes.byte(position) != .cr, unsafe !(allowsBareLineFeed && bytes.byte(position) == .lf) {
                         throw .invalidChunkEnd
                     }
-                    if allowsBareLineFeed, position < count, bytes.byte(position) == .lf {
+                    if allowsBareLineFeed, position < count, unsafe bytes.byte(position) == .lf {
                         position &+= 1
                         phase = .size
                         continue
@@ -239,9 +259,9 @@ public struct HTTP1ChunkedDecoder: Sendable {
                     consumed = position
                     return .needsMore
                 }
-                if bytes.byte(position) == .cr, bytes.byte(position &+ 1) == .lf {
+                if unsafe bytes.byte(position) == .cr, unsafe bytes.byte(position &+ 1) == .lf {
                     position &+= 2
-                } else if allowsBareLineFeed, bytes.byte(position) == .lf {
+                } else if allowsBareLineFeed, unsafe bytes.byte(position) == .lf {
                     position &+= 1
                 } else {
                     throw .invalidChunkEnd
@@ -285,7 +305,7 @@ public struct HTTP1ChunkedDecoder: Sendable {
 
     /// A chunk-size line at `start`: its size and the offset after it, or `nil` if it isn't all there.
     @inlinable
-    func sizeLine(_ bytes: RawSpan, at start: Int) throws(HTTP1Error) -> (Int, Int)? {
+    mutating func sizeLine(_ bytes: RawSpan, at start: Int) throws(HTTP1Error) -> (Int, Int)? {
         let count = bytes.byteCount
         // 15 hexadecimal digits at most: no overflow, and no chunk anyone can send is larger. A 16th is left unread and
         // fails below as an extension that doesn't start with `;`.
@@ -301,15 +321,24 @@ public struct HTTP1ChunkedDecoder: Sendable {
         var position = start &+ digits.byteOffset
         guard position < count else { return nil }
         // Extensions or the line end.
-        let first = bytes.byte(position)
+        // (Unsafe, here and below: unchecked reads. Safe: each offset is compared with `count` first, and what the two functions give is below it.)
+        let first = unsafe bytes.byte(position)
         if first != .cr && first != .lf {
-            guard let end = try Self.extensionsEnd(bytes, from: position, limit: maximumExtensionByteCount) else { return nil }
+            let end: Int?
+            do throws(HTTP1Error) {
+                end = try Self.extensionsEnd(bytes, from: position, limit: maximumExtensionByteCount)
+            } catch {
+                guard allowsLooseSizeLines, error == .invalidChunkSize else { throw error }
+                end = try Self.looseLineEnd(bytes, from: position, limit: maximumExtensionByteCount)
+                sawLooseSizeLine = true
+            }
+            guard let end else { return nil }
             position = end
         }
-        switch bytes.byte(position) {
+        switch unsafe bytes.byte(position) {
         case .cr:
             guard position &+ 1 < count else { return nil }
-            guard bytes.byte(position &+ 1) == .lf else { throw .invalidChunkSize }
+            guard unsafe bytes.byte(position &+ 1) == .lf else { throw .invalidChunkSize }
             return (size, position &+ 2)
         case .lf:
             guard allowsBareLineFeed else { throw .invalidChunkSize }
@@ -325,16 +354,17 @@ public struct HTTP1ChunkedDecoder: Sendable {
     /// the bytes end first; at most `limit` bytes. Out of line: extensions are rare, and this keeps the decode loop small.
     @usableFromInline
     static func extensionsEnd(_ bytes: RawSpan, from start: Int, limit: Int) throws(HTTP1Error) -> Int? {
-        let end = Swift.min(bytes.byteCount, start &+ limit &+ 1)
+        // (Unsafe, in all of this: unchecked reads. Safe: each offset is compared with `end` first, which is in the bytes.)
+        let end = limit < bytes.byteCount &- start ? start &+ limit &+ 1 : bytes.byteCount
         var position = start
         @inline(__always) func skipWhitespace() {
-            while position < end, case let byte = bytes.byte(position), byte == .space || byte == .tab {
+            while position < end, case let byte = unsafe bytes.byte(position), byte == .space || byte == .tab {
                 position &+= 1
             }
         }
         @inline(__always) func token() -> Int {
             let first = position
-            while position < end, isTokenByte(bytes.byte(position)) {
+            while position < end, unsafe isTokenByte(bytes.byte(position)) {
                 position &+= 1
             }
             return position &- first
@@ -343,7 +373,7 @@ public struct HTTP1ChunkedDecoder: Sendable {
             let beforeWhitespace = position
             skipWhitespace()
             guard position < end else { break }
-            let byte = bytes.byte(position)
+            let byte = unsafe bytes.byte(position)
             if byte == .cr || byte == .lf {
                 // The line's end, but not after whitespace that no `;` followed.
                 guard position == beforeWhitespace else { throw .invalidChunkSize }
@@ -358,23 +388,23 @@ public struct HTTP1ChunkedDecoder: Sendable {
             let afterName = position
             skipWhitespace()
             guard position < end else { break }
-            guard bytes.byte(position) == 0x3D else {
+            guard unsafe bytes.byte(position) == 0x3D else {
                 position = afterName
                 continue
             }
             position &+= 1
             skipWhitespace()
             guard position < end else { break }
-            if bytes.byte(position) == 0x22 {
+            if unsafe bytes.byte(position) == 0x22 {
                 // quoted-string: qdtext (tab, space, 0x21, 0x23–0x5B, 0x5D–0x7E, 0x80–0xFF) or a backslash pair.
                 position &+= 1
                 var closed = false
                 while position < end {
-                    let character = bytes.byte(position)
+                    let character = unsafe bytes.byte(position)
                     if character == 0x22 { position &+= 1; closed = true; break }
                     if character == 0x5C {
                         guard position &+ 1 < end else { position = end; break }
-                        let escaped = bytes.byte(position &+ 1)
+                        let escaped = unsafe bytes.byte(position &+ 1)
                         guard escaped == .tab || escaped >= 0x20 && escaped != 0x7F else { throw .invalidChunkSize }
                         position &+= 2
                         continue
@@ -388,6 +418,24 @@ public struct HTTP1ChunkedDecoder: Sendable {
             }
         }
         // The bytes ran out (or the limit): more may come, unless the limit was reached.
+        guard end &- start <= limit else { throw .chunkExtensionsTooLong }
+        return nil
+    }
+
+    /// The offset of the CR (or LF) ending a size line, whatever else is on it from `start` on, where the digits end: a blank or a `;`
+    /// does that, and nothing does if it's another digit or a letter. No control characters, which another reader may take for
+    /// the line's end. `nil` and the limit as for ``extensionsEnd(_:from:limit:)``.
+    @usableFromInline
+    static func looseLineEnd(_ bytes: RawSpan, from start: Int, limit: Int) throws(HTTP1Error) -> Int? {
+        // (Unsafe: unchecked reads. Safe: whoever calls this has seen that there's a byte at `start`, and the others are before `end`.)
+        let first = unsafe bytes.byte(start)
+        guard first == .space || first == .tab || first == 0x3B else { throw .invalidChunkSize }
+        let end = limit < bytes.byteCount &- start ? start &+ limit &+ 1 : bytes.byteCount
+        for position in start..<end {
+            let byte = unsafe bytes.byte(position)
+            if byte == .cr || byte == .lf { return position }
+            guard byte == .tab || byte >= 0x20 && byte != 0x7F else { throw .invalidChunkSize }
+        }
         guard end &- start <= limit else { throw .chunkExtensionsTooLong }
         return nil
     }

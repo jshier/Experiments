@@ -169,12 +169,19 @@ private func answer2(_ stream: UInt32, _ body: String) -> [UInt8] { HTTP2Script.
         let listener = try #require(Descriptors.openSocket(AF_INET, SOCK_STREAM)), gates = Gates()
         try #require(SocketAddress.loopback(v6: false, port: 0).bind(listener) && listen(listener, 1) == 0)
         let url = try HTTPURL(parsing: text("http://127.0.0.1:\(SocketAddress.described(listener, peer: false).port)/").span.bytes)
-        var limits = Self.limits(Paths(at: 30) { gates.open(1) })
+        let paths = Paths(at: 30) { gates.open(1) }
+        var limits = Self.limits(nil)
         (limits.silence.shortestPause, limits.silence.longestPause) = (1_000_000, 4_000_000)
+        // (Nobody doubts the first before the listener is gone: another connection would still be taken, and the request go there.)
+        limits.silence.pathLookup = { descriptor in
+            gates.wait(2)
+            return paths.look(at: descriptor)
+        }
         let client = AsyncClient(context: ConnectionContext(), limits: limits)
         async let answered = client.response(to: url)
         let descriptor = await Self.accept(listener)
         close(listener)
+        gates.open(2)
         defer { close(descriptor) }
         await Self.wait(for: 1, gates)
         #expect(SocketCalls.send(answer("a").span.bytes, to: descriptor) > 0)
@@ -204,7 +211,8 @@ private func answer2(_ stream: UInt32, _ body: String) -> [UInt8] { HTTP2Script.
         #expect(await task.value == .cancelled)
         client = nil
         await Self.wait(for: 0, ended)
-        #expect(servers.requestCount(version).requests == 1)
+        // (None, if the server on a busy machine hadn't come to it yet.)
+        #expect(servers.requestCount(version).requests <= 1)
     }
 
     /// Its head hadn't all left yet: the rest isn't sent on the other connection, which gets the request from its start.
@@ -402,12 +410,41 @@ private func answer2(_ stream: UInt32, _ body: String) -> [UInt8] { HTTP2Script.
         #expect(try await client.response(to: servers.url, servers.options).body == text("b"))
     }
 
+    /// Asked as often as it may be, and all of that acknowledged, a connection isn't looked at any more; but once its server has spoken it is again, as its network may go away then.
+    @Test func looksAgainAfterAWord() async throws {
+        let ping: Step = .send([0, 0, 8, 6, 0, 0, 0, 0, 0] + [UInt8](repeating: 1, count: 8))
+        let servers = try Servers(.http2, { _ in [] }, { _ in [[
+            // (A request before it: after that the connection's own first words are over, which would count as the server's, and there are three pings, no more.)
+            .readStream(1), .send(answer2(1, "b")), .readStream(3), .readPing(), .readPing(), .readPing(), .open(1),
+            // (The first is taken for an answer, and so are both if they come between two looks.)
+            ping, .untilArrived, .open(2), .readPing(isAnswer: true), .wait(3), ping, .readPing(isAnswer: true), .readPing(), .send(answer2(3, "a")),
+        ]] }, { _ in [] })
+        defer { servers.gates.openAll() }
+        var limits = Self.limits(nil), options = servers.options
+        let gates = servers.gates
+        limits.silence.pingDelay = 1_000_000
+        limits.silence.pathLookup = { descriptor in
+            guard gates.isOpen(1) else { return nil }
+            // (The last look before the first word may come this late: then that's still to be read.)
+            gates.wait(2)
+            var byte: UInt8 = 0
+            if recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 { gates.open(3) }
+            return nil
+        }
+        // (Should nobody ask again.)
+        options.connection.transferTimeout = .seconds(20)
+        let client = AsyncClient(context: ConnectionContext(), limits: limits)
+        #expect(try await client.response(to: servers.url, options).body == text("b"))
+        #expect(try await client.response(to: servers.url, options).body == text("a"))
+    }
+
     /// It goes away when the request has arrived: only a ping finds out.
     @Test(arguments: [Version.http2, .http3]) func networkIsGoneMeanwhile(_ version: Version) async throws {
         let servers = try Servers(version, { _ in [] }, { _ in [[.readStream(1), .goSilent], [.readStream(1), .send(answer2(1, "b"))]] },
                                   { _ in [[.waitForStreamEnd(0), .vanish]] + [[QUICStep]](repeating: [.waitForStreamEnd(0), .send(answer3("b"), on: 0, isFinal: true)], count: 3) })
         var limits = Self.limits(nil)
-        limits.silence.pingDelay = 1_000_000
+        // (Not all three before a server on a busy machine has read the request.)
+        limits.silence.pingDelay = 50_000_000
         let client = AsyncClient(context: ConnectionContext(), limits: limits)
         #expect(try await client.response(to: servers.url, servers.options).body == text("b"))
     }

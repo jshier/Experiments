@@ -978,7 +978,9 @@ makes no mallocs in Bytes and BoringSSL, 3 in swift-crypto, 2 in CryptoKit, and 
 **What it is.** RSA is the older public-key system: a private key signs, and anybody with the public key can check the
 signature. Certificates and signed archives still use it. `RSA` has keys, signature verification and signing (PKCS #1
 v1.5 and RSASSA-PSS, two ways to pad a digest to the key's length), and encryption and decryption (OAEP and PKCS #1
-v1.5), all from RFC 8017, with moduli of 1,024 to 4,096 bits, public exponents odd, at least 3, and below 2⁶⁴.
+v1.5), all from RFC 8017, with moduli of 1,024 to 4,096 bits, public exponents odd, at least 3, and below 2⁶⁴. The
+signatures of certificates and of TLS servers are also verified with larger keys, of up to 8,192 bits, by a type of its
+own that keeps its modulus on the heap.
 Verification handles only public values, so it runs in variable time, and it allocates nothing. PKCS #1 v1.5
 verification builds the encoding the signature should decrypt to and compares it byte for byte, so no malformed variant
 of the padding can pass. A key that came as `id-RSASSA-PSS` verifies PSS signatures only, with its own parameters.

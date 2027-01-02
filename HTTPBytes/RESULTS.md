@@ -6,6 +6,50 @@ M1 Max (8 performance and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3
 HTTP/3 traffic as HTTP/1 heads: 401 requests, 580 B average; 383 responses, 953 B average). References: picohttpparser
 (dd573d8) and llhttp (release 9.4.4), built -O3 with NDEBUG from `Tools/test-data fetch picohttpparser llhttp`.
 
+## 2027-01-02: keys given more than once, server-sent events, text out of fields (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+Times of one build each of the old code and the new, the least of three runs; other builds ran beside them.
+
+| Members, keys all different | Dictionary written | Parameters written | `Content-Disposition` checked |
+|---|---:|---:|---:|
+| 16 (nothing changed) | 2.56 → 2.57 µs | 1.83 → 1.96 µs | 2.44 → 2.39 µs |
+| 17 | 2.88 → **0.87 µs** | 1.93 → **0.79 µs** | 2.46 → 2.96 µs |
+| 100 | 91 → **4.7 µs** | 70 → **4.2 µs** | 92 → **5.6 µs** |
+| 1,000 | 8.2 ms → **43 µs** | 7.5 ms → **40 µs** | 9.3 ms → **33 µs** |
+| 8,000 (47 KB) | 557 ms → **0.37 ms** | 399 ms → **0.33 ms** | 594 ms → **0.26 ms** |
+
+- **Every key was compared with every other**, by reading the field again. From 17 members on, one pass notes where the keys are, and they're sorted (`RepeatedKeys`): n log n. Up to 16 it's as before, without memory (a dictionary of
+  seven: 17,599 → 17,662 instructions, the same cycles). No limit: RFC 9651 wants 1,024 members to be taken at least. Sorted rather than hashed, as a peer can choose keys with one hash. The old way is in the tests, and gives the same for 1,000 random fields, damaged ones and too little room among them.
+- **`ServerSentEventParser`** (`text/event-stream`): 3,500 to 3,570 instructions and 628 cycles for an event of 250 bytes, 4,555 to 4,624 if it comes in pieces of 100 (by the build and the process), one allocation each (its text). It takes bytes from a span and gives one event, rather than taking all and keeping a queue: what wasn't read stays with whoever has the
+  body, and an event that's too large is an error after those before it, however the stream was cut. `Tools/fuzz event-stream`, whole against pieces and against the specification by its letter: 1.8 million runs, nothing.
+- **`next(in: &bytes)`** beside each `next(in:consumed:)` takes what was used from the span, which can't be forgotten. Both stay public: a chunk of 100 bytes costs 42 instructions and 5.3 cycles by the count, 51 and 6.2 by the span, a DATA frame 105 and 107;
+  and whoever reads from a buffer that moves its bytes (swurl) has to let go of them by their number.
+- **`requestBody(version:method:)` has no default for the method**: without it, a CONNECT with a `Content-Length` was framed as having a body. Our own comparison with llhttp had left it out.
+- `HTTPFieldStore`: `text(of:)`, `texts(of:)`, `set(_:_:)`, `remove(_:)`. The bytes stay in order and without gaps, and what's vacated is cleared if the store has anything `neverIndexed`.
+
+## 2027-01-01: bodies with several codings, loose chunk sizes, names in other scripts (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+The old code and the new, each in a program of its own: the least of seven runs, instructions / cycles; other builds ran beside them.
+
+| | Before | Now |
+|---|---:|---:|
+| A reset, and 1,000 bytes of gzip | 12,874 / 3,050 | **9,533 / 2,205** |
+| the same, Brotli | 19,294 / 3,865 | **15,954 / 2,990** |
+| the same, Zstandard | 38,846 / 8,409 | **35,502 / 7,378** |
+| 1 MB of gzip | 1,286 K / 284 K | 1,283 K / 288 K |
+| gzip twice, 200 KB | 331 K / 85.0 K | 331 K / 84.3 K |
+| 1 MB in chunks of 4 KB | 12,150 / 1,790 | 12,424 / 1,769 |
+| 1 MB in chunks of 100 bytes | 462 K / 66.9 K | 473 K / 67.9 K |
+| URLs of five kinds | 381–2,985 | the same |
+
+- **Up to five codings** (curl's limit), each in an object that has the one around it (`OuterCoding`). The decoder had room for two within itself before, and is half as large now: a reset for one coding took 3,350 instructions more then, most likely for clearing the second.
+- **What was wrong with two**: what the outer decoder still held when its input was used up was never asked for, nor its trailer and next member. What goes between two counts against the limit now (an eighth and 64 KB more than the body may have,
+  for bytes that don't get smaller).
+- **And with one** (`Tools/fuzz http-body`, new, found it in its first minute): a gzip member or Zstandard frame that ended exactly where the bytes kept between two pieces do was "malformed" if anything followed it in that piece, and bytes after the
+  end of a Brotli or DEFLATE stream passed if they came with its last ones. After the fix: 583,000 runs, nothing.
+- **A chunk costs an instruction more** in this loop (the compiler keeps another constant in a register) and no more cycles.
+- **Names in other scripts are converted apart from the parser** (`HTTPURL.converting`): with the conversion passed down through it, every URL that had to be normalized took 65 instructions more.
+
 ## 2026-12-31: a buffer's rare part out of line (HTTP/2 and HTTP/3 client; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 `HTTPComparison/compare --filter 'HTTP/[23] client'`, instructions / cycles a unit, old and new in one session. Sending over HTTP/2 took 426 instructions a frame where 327 were recorded without `ByteBuffer._noteEnd()` (added 2026-12-28) and 334 before it.

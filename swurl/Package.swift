@@ -29,6 +29,8 @@ let package = Package(
         .library(name: "SwurlCore", targets: ["SwurlCore"]),
         // JSON in its responses and requests, which the command has no use for.
         .library(name: "SwurlJSON", targets: ["SwurlJSON"]),
+        // What Tools/fuzz makes targets of: its readers of cookies, lists, answers, and files.
+        .library(name: "SwurlFuzzing", targets: ["SwurlFuzzing"]),
     ],
     dependencies: [
         // The fork's local `combined` branch, through a mirror: upstream's main and the improvements proposed to it, with
@@ -44,6 +46,9 @@ let package = Package(
             dependencies: [
                 // Sockets, their events, threads, and clocks.
                 .product(name: "BytesSockets", package: "Bytes"),
+                .product(name: "BytesSocketsAsync", package: "Bytes"),
+                // Tasks that wait for each other.
+                .product(name: "BytesWaiting", package: "Bytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTLS", package: "Bytes"),
                 .product(name: "BytesQUIC", package: "Bytes"),
@@ -98,6 +103,11 @@ let package = Package(
             // SwiftPM links Foundation into every program; what nothing uses is dropped.
             linkerSettings: [.unsafeFlags(["-Xlinker", "-dead_strip_dylibs"])]
         ),
+        .target(
+            name: "SwurlFuzzing",
+            dependencies: ["SwurlCommand", "SwurlCore", .product(name: "Bytes", package: "Bytes"), .product(name: "BytesCrypto", package: "Bytes")],
+            swiftSettings: strictSettings
+        ),
         .testTarget(
             name: "SwurlCoreTests",
             dependencies: [
@@ -105,6 +115,7 @@ let package = Package(
                 .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),
+                .product(name: "BytesTLS", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
                 .product(name: "BytesQUICTestSupport", package: "Bytes"),

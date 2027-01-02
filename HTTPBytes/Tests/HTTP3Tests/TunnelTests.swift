@@ -303,16 +303,15 @@ import Testing
         while start < bytes.count {
             let piece = Array(bytes[start..<min(bytes.count, start + cut)])
             start += piece.count
-            var position = 0
+            var rest = piece.span.bytes
             loop: while true {
-                var consumed = 0
-                switch try reader.next(in: piece.span.bytes.extracting(droppingFirst: position), consumed: &consumed, maximumByteCount: { $0.rawValue < 100 ? 10 : nil }) {
+                switch try reader.next(in: &rest, maximumByteCount: { $0.rawValue < 100 ? 10 : nil }) {
                 case let .capsule(type, value): log.append("\(type.rawValue) \([UInt8](copying: value))")
                 case .needsMore:
-                    #expect(position + consumed == piece.count, "all of it is taken")
+                    let left = rest.byteCount
+                    #expect(left == 0, "all of it is taken")
                     break loop
                 }
-                position += consumed
             }
         }
         return log

@@ -108,6 +108,18 @@ let corpusHeads: [[UInt8]] = {
         }
     }
 
+    /// Other bytes than the last call's, which nobody should give it, are an error or another request: what was known of a line isn't used for what's before it.
+    @Test(arguments: ["\r\n\r\n\r\n/x HTTP/1.1\r\n\r\n", "\r\n\r\n\r\n", "\r\n\r\n\r\nGET /a HTTP/1.1\r\n\r\n", "G", "", "GET"])
+    func otherBytesThanBefore(_ second: String) throws {
+        for first in ["GET /abcdefg", "G", "GET ", "OPTIONS /a HTTP/1.", "\r\n\r\nGET /a"] {
+            var parser = HTTP1RequestParser()
+            let (first, second) = (Array(first.utf8), Array(second.utf8))
+            guard case .needsMore = try parser.next(in: first.span.bytes) else { Issue.record("it isn't whole"); continue }
+            guard case let .requestLine(line)? = try? parser.next(in: second.span.bytes) else { continue }
+            #expect(line.method.byteCount + line.target.byteCount < second.count)
+        }
+    }
+
     @Test func smallHead() throws {
         let head = try #require(try parse(Array("GET /index.html?q=1 HTTP/1.0\r\nHost: example.com\r\nX-Empty:\r\nX-Space:  a b \t\r\n\r\nbody".utf8)))
         #expect(head == ParsedHead(method: "GET", target: "/index.html?q=1", version: "HTTP/1.0",

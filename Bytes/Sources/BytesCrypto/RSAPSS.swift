@@ -88,7 +88,7 @@ extension RSA {
     /// 111 for the others: every digest but a SHA-384 or SHA-512 one under MGF1-SHA-256), the padded block is built once and
     /// compressed from the initial state for each counter, without a hash object's buffering and padding per block
     /// (a 4096-bit PSS verification's mask is 16 SHA-256 blocks).
-    static func applyMGF1(_ algorithm: DigestAlgorithm, seed: RawSpan, to buffer: inout InlineArray<512, UInt8>, start: Int, count: Int) {
+    static func applyMGF1<let n: Int>(_ algorithm: DigestAlgorithm, seed: RawSpan, to buffer: inout InlineArray<n, UInt8>, start: Int, count: Int) {
         let maskCount = algorithm.digestByteCount
         let seedCount = seed.byteCount
         let inputCount = seedCount &+ 4
@@ -165,14 +165,10 @@ public extension RSA.PublicKey {
     ///   - parameters: The hash, MGF1's hash, and the salt length the signer used.
     /// - Returns: `true` if the signature is valid.
     func isValidPSSSignature(_ signature: RawSpan, digest: RawSpan, parameters: RSA.PSSParameters) -> Bool {
-        // RFC 4055, 3.3: the key's parameters, but for the salt, which may be longer (not shorter).
         if let required = pssParameters {
-            guard required.digestAlgorithm == parameters.digestAlgorithm, required.maskDigestAlgorithm == parameters.maskDigestAlgorithm,
-                  parameters.saltByteCount >= required.saltByteCount else { return false }
+            guard required.allows(parameters) else { return false }
         }
-        let hashCount = parameters.digestAlgorithm.digestByteCount, saltCount = parameters.saltByteCount
-        let k = modulusByteCount
-        guard digest.byteCount == hashCount, signature.byteCount == k, saltCount >= 0 else { return false }
+        guard digest.byteCount == parameters.digestAlgorithm.digestByteCount, signature.byteCount == modulusByteCount, parameters.saltByteCount >= 0 else { return false }
         var em = InlineArray<512, UInt8>(repeating: 0)
         let raised = switch limbCount {
         case 16: RSAModulus<16>.raised(signature, self, into: &em)
@@ -182,6 +178,42 @@ public extension RSA.PublicKey {
         default: RSAModulus<64>.raised(signature, self, into: &em)
         }
         guard raised else { return false }
+        return RSA.isPSSEncoding(&em, modulusBitCount: modulusBitCount, digest: digest, parameters: parameters)
+    }
+
+    /// Whether `signature` is this key's RSASSA-PSS signature of `message`, hashed with `parameters.digestAlgorithm`.
+    ///
+    /// - Parameters:
+    ///   - signature: The signature.
+    ///   - message: The signed message.
+    ///   - parameters: The hash, MGF1's hash, and the salt length the signer used.
+    /// - Returns: `true` if the signature is valid.
+    func isValidPSSSignature(_ signature: RawSpan, for message: RawSpan, parameters: RSA.PSSParameters) -> Bool {
+        var digest = InlineArray<64, UInt8>(repeating: 0)
+        parameters.digestAlgorithm.hash(message, into: &digest)
+        return isValidPSSSignature(
+            signature, digest: digest.span.bytes.extracting(first: parameters.digestAlgorithm.digestByteCount), parameters: parameters
+        )
+    }
+}
+
+extension RSA.PSSParameters {
+    /// Whether a signature with `parameters` may be by a key with these (RFC 4055, 3.3): they're the same, but for the salt, which may be longer (not shorter).
+    @inline(__always)
+    func allows(_ parameters: RSA.PSSParameters) -> Bool {
+        digestAlgorithm == parameters.digestAlgorithm && maskDigestAlgorithm == parameters.maskDigestAlgorithm && parameters.saltByteCount >= saltByteCount
+    }
+}
+
+extension RSA {
+    /// Whether `em`, what a signature came to, as many bytes as the modulus, is EMSA-PSS's encoding of `digest` for `parameters` (RFC 8017, 9.1.2), which are of
+    /// the same hash. It's unmasked in place.
+    @inline(__always)
+    static func isPSSEncoding<let n: Int>(_ em: inout InlineArray<n, UInt8>, modulusBitCount: Int, digest: RawSpan, parameters: PSSParameters) -> Bool {
+        let hashCount = parameters.digestAlgorithm.digestByteCount, saltCount = parameters.saltByteCount
+        let k = (modulusBitCount &+ 7) &>> 3
+        // (As long as a salt may be that's read from parameters, and as `message` below has room for; a smaller modulus has none for a longer one.)
+        guard n <= 512 || (saltCount >= 0 && saltCount <= 512) else { return false }
         // EM = I2OSP(m, emLen), emLen = ⌈emBits / 8⌉ with emBits = modBits − 1: one byte shorter than k when modBits
         // is 1 mod 8, and m's top byte must then be 0.
         let emBits = modulusBitCount &- 1
@@ -221,20 +253,5 @@ public extension RSA.PublicKey {
             return false
         }
         return true
-    }
-
-    /// Whether `signature` is this key's RSASSA-PSS signature of `message`, hashed with `parameters.digestAlgorithm`.
-    ///
-    /// - Parameters:
-    ///   - signature: The signature.
-    ///   - message: The signed message.
-    ///   - parameters: The hash, MGF1's hash, and the salt length the signer used.
-    /// - Returns: `true` if the signature is valid.
-    func isValidPSSSignature(_ signature: RawSpan, for message: RawSpan, parameters: RSA.PSSParameters) -> Bool {
-        var digest = InlineArray<64, UInt8>(repeating: 0)
-        parameters.digestAlgorithm.hash(message, into: &digest)
-        return isValidPSSSignature(
-            signature, digest: digest.span.bytes.extracting(first: parameters.digestAlgorithm.digestByteCount), parameters: parameters
-        )
     }
 }

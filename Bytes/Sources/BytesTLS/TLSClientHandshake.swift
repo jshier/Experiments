@@ -33,6 +33,19 @@ public enum TLSVersion: UInt16, Sendable, CaseIterable, Comparable {
     public static func <(a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
 }
 
+/// What a key usage in a server's certificate has to allow. (Without one it allows everything.)
+public enum ServerKeyUsage: Sendable {
+    /// Signatures (`digitalSignature`), since that's what the key is for: RFC 8446, 4.4.2.2, and RFC 5246, 7.4.3.
+    case strict
+    /// Anything, in the handshake, but for a key for elliptic curves in TLS 1.2, which has to be for signatures; for ``CertificateVerifier`` signatures, encrypting keys, or agreeing on one (`digitalSignature`, `keyEncipherment`,
+    /// `keyAgreement`): as OpenSSL has it, and with it curl. Old RSA certificates are for `keyEncipherment` alone, for the key exchange that TLS 1.3 dropped.
+    ///
+    /// What it costs: such a key may be one that some old server still decrypts with, and a server that says too much about what it makes of a ciphertext (Bleichenbacher's
+    /// attack, ROBOT) gives signatures by it too. Whoever can have one made in time, by any server with that key, can then be this one. A key that's for
+    /// signatures alone is never used to decrypt, which is what the rule is for.
+    case asOpenSSL
+}
+
 /// What a client asks for.
 public struct TLSClientConfiguration: Sendable {
     /// The server's name, for the server_name extension: ASCII (A-labels). An IP address, or anything else that isn't a
@@ -75,14 +88,29 @@ public struct TLSClientConfiguration: Sendable {
     public var requestsTickets = false
     /// Whether ``TLSClientConnection/sendEarlyData(_:)`` may be used, if the ticket offered allows it; over QUIC, whether 0-RTT packets may carry streams.
     public var offersEarlyData = false
-    /// Whether ``TLSClientConnection/secret(_:_:)`` goes on having the traffic secrets once the connection has its keys, for a key log: otherwise they're
-    /// cleared then.
+    /// Whether ``TLSClientConnection/secret(_:_:)`` goes on having the traffic secrets once the connection has its keys: otherwise they're
+    /// cleared then. (A ``keyLog`` needs none of that.)
     public var keepsTrafficSecrets = false
+    /// Takes the lines of a key log in NSS's format, which programs such as Wireshark read to decrypt what they've recorded (`SSLKEYLOGFILE`): each as soon as its
+    /// secret is there, so that a handshake that fails has its own too, and with the line's end. Nil, the default, for none.
+    ///
+    /// Whoever has the lines can read all of the connection. A line is there only during the call, and cleared then.
+    ///
+    /// TLS 1.3 and QUIC have `CLIENT_HANDSHAKE_TRAFFIC_SECRET`, `SERVER_HANDSHAKE_TRAFFIC_SECRET`, `CLIENT_TRAFFIC_SECRET_0`, `SERVER_TRAFFIC_SECRET_0`, and
+    /// `EXPORTER_SECRET`, and with early data offered `CLIENT_EARLY_TRAFFIC_SECRET`; TLS 1.2 has `CLIENT_RANDOM`.
+    public var keyLog: (@Sendable (_ line: RawSpan) -> Void)?
+    /// Whether a server's certificate must be one for signatures. Whoever checks it by a ``CertificateVerifier`` gives that the same.
+    public var serverKeyUsage = ServerKeyUsage.strict
     /// What ``resume(_:now:)`` was given.
     var ticketOffer: TLSTicketOffer?
 
     var offersTLS13: Bool { maximumVersion == .tls1_3 || quicTransportParameters != nil }
     var offersTLS12: Bool { minimumVersion == .tls1_2 && quicTransportParameters == nil }
+
+    /// Whether the key usage of the server's certificate lets it sign its handshake.
+    func allowsSignatures(by certificate: borrowing X509Certificate) -> Bool {
+        serverKeyUsage == .asOpenSSL || certificate.keyUsage?.contains(.digitalSignature) ?? true
+    }
 
     /// Whether the ClientHello lists `group`.
     func offers(_ group: TLSNamedGroup) -> Bool { keyExchangeGroups.contains(group) && (group != .x25519MLKEM768 || offersTLS13) }
@@ -199,8 +227,8 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     var initialOutput: [UInt8]
     var handshakeOutput: [UInt8] = []
 
-    /// The server's certificates, DER, its own first, as it sent them: from ``Status/certificateDecision`` on. In a resumed handshake, those
-    /// it sent when the session began.
+    /// The server's certificates, DER, its own first, as it sent them: from ``Status/certificateDecision`` on, whatever becomes of the handshake, a refusal
+    /// too, and whether anyone has checked them or not. In a resumed handshake, those it sent when the session began.
     public internal(set) var certificateChain: [[UInt8]] = []
     /// The OCSP response the server sent with its certificate, DER, or nil: only one that ``TLSClientConfiguration/requestsCertificateStatus``
     /// asked for, and never in a resumed handshake. Nothing has been checked.
@@ -222,7 +250,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     /// - Precondition: Each application protocol is 1 to 255 bytes, the minimum version isn't past the maximum, and there's a group and a
     ///   cipher suite for each version offered.
     public init(_ configuration: TLSClientConfiguration) {
-        var generator = SystemRandomNumberGenerator()
+        var generator = SystemGenerator()
         self.init(configuration, using: &generator)
     }
 
@@ -268,9 +296,11 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     ///   - retryClientHello: The second ClientHello, sent if the server asks for one.
     ///   - retryP256: The key of the second one's P-256 share.
     package init(
-        clientHello: [UInt8], x25519: X25519.PrivateKey, retryClientHello: [UInt8]? = nil, retryP256: P256.PrivateKey? = nil
+        clientHello: [UInt8], x25519: X25519.PrivateKey, retryClientHello: [UInt8]? = nil, retryP256: P256.PrivateKey? = nil,
+        keyLog: (@Sendable (_ line: RawSpan) -> Void)? = nil
     ) {
         var configuration = TLSClientConfiguration(serverName: "", minimumVersion: .tls1_3, offersPostQuantumKeyExchange: false)
+        configuration.keyLog = keyLog
         configuration.keepsTrafficSecrets = true // To compare with the published ones.
         var shares = TLSKeyShares()
         shares.add(x25519)
@@ -296,11 +326,14 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         earlyApplicationProtocol = earlyData?.applicationProtocol
         clientRandom = random
         initialOutput = clientHello
-        if earlyData != nil, let ticket = ticketOffer?.ticket { secrets.value.earlySecret = TLSEarlyData.secret(ticket, clientHello) }
+        if earlyData != nil, let ticket = ticketOffer?.ticket {
+            secrets.value.earlySecret = TLSEarlyData.secret(ticket, clientHello)
+            logSecret("CLIENT_EARLY_TRAFFIC_SECRET", secrets.value.earlySecret)
+        }
     }
 
     /// What a ClientHello offered, read back from the message itself: its session ID and its extensions' types.
-    private static func offer(_ clientHello: [UInt8]) throws(TLSAlert) -> (sessionID: TLSSessionID, extensions: TLSExtensionTypes) {
+    private static func offer(_ clientHello: [UInt8]) throws(TLSFailure) -> (sessionID: TLSSessionID, extensions: TLSExtensionTypes) {
         var reader = TLSMessageReader(clientHello.span.bytes)
         _ = try reader.bytes(4 + 2 + 32)
         let session = try TLSSessionID(reader.vector(Byte.self))
@@ -374,7 +407,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     public mutating func receive(_ bytes: RawSpan, at level: TLSEncryptionLevel) throws(TLSClientError) {
         if let failure { throw failure }
         guard !bytes.isEmpty else { return }
-        do throws(TLSAlert) {
+        do throws(TLSFailure) {
             guard level == expectedLevel else { throw .unexpectedMessage }
             try process(bytes)
         } catch {
@@ -388,12 +421,12 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     /// - Precondition: ``status`` is `.certificateDecision`.
     public mutating func acceptCertificate() throws(TLSClientError) {
         guard state != .certificateDecision12 else {
-            do throws(TLSAlert) { try exchangeKeys12() } catch { throw fail(error) }
+            do throws(TLSFailure) { try exchangeKeys12() } catch { throw fail(error) }
             return
         }
         precondition(state == .certificateDecision, "No certificate to accept")
         state = .finished
-        do throws(TLSAlert) { try process(RawSpan()) } catch { throw fail(error) }
+        do throws(TLSFailure) { try process(RawSpan()) } catch { throw fail(error) }
     }
 
     /// Refuses ``certificateChain``: the handshake fails.
@@ -402,13 +435,13 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     /// - Precondition: ``status`` is `.certificateDecision`.
     public mutating func rejectCertificate(_ alert: TLSAlert) {
         precondition(status == .certificateDecision, "No certificate to refuse")
-        _ = fail(alert)
+        _ = fail(TLSFailure(alert, .certificateRefused))
     }
 
-    /// Ends the handshake: the error for `alert`, thrown by every call from now on. The secrets stay, for sending it.
-    private mutating func fail(_ alert: TLSAlert) -> TLSClientError {
+    /// Ends the handshake: the error for `reason`, thrown by every call from now on. The secrets stay, for sending the alert.
+    private mutating func fail(_ reason: TLSFailure) -> TLSClientError {
         // `protocol_version` is thrown for a server without any version offered only.
-        let error: TLSClientError = alert == .protocolVersion ? .unsupportedServerVersion : .failed(alert)
+        let error: TLSClientError = reason.alert == .protocolVersion ? .unsupportedServerVersion : .failed(reason)
         state = .failed
         failure = error
         carry = []
@@ -473,7 +506,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     }
 
     /// Handles the whole messages in what was kept and `bytes`, and keeps the rest.
-    private mutating func process(_ bytes: RawSpan) throws(TLSAlert) {
+    private mutating func process(_ bytes: RawSpan) throws(TLSFailure) {
         guard !carry.isEmpty else {
             let used = try processMessages(bytes)
             if used < bytes.byteCount { carry.append(copying: bytes.extracting(droppingFirst: used)) }
@@ -490,7 +523,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     }
 
     /// Handles the whole messages at the start of `messages` and returns their length.
-    private mutating func processMessages(_ messages: RawSpan) throws(TLSAlert) -> Int {
+    private mutating func processMessages(_ messages: RawSpan) throws(TLSFailure) -> Int {
         var offset = 0
         while offset < messages.byteCount {
             let rest = messages.extracting(droppingFirst: offset)
@@ -552,7 +585,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         }
     }
 
-    private mutating func handle(_ type: TLSHandshakeType, message: RawSpan) throws(TLSAlert) {
+    private mutating func handle(_ type: TLSHandshakeType, message: RawSpan) throws(TLSFailure) {
         let body = message.extracting(droppingFirst: 4)
         guard version != .tls1_2 else { return try handle12(type, message: message, body) }
         switch type {
@@ -593,7 +626,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
          0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C]
     }
 
-    private mutating func handleServerHello(_ message: RawSpan, _ body: RawSpan) throws(TLSAlert) {
+    private mutating func handleServerHello(_ message: RawSpan, _ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         let legacyVersion = try reader.uint16()
         let random = try reader.bytes(32)
@@ -612,7 +645,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
             // anything before 1.2: someone cut the offer. (1 is right when TLS 1.3 wasn't offered.)
             let sentinel: InlineArray<7, UInt8> = [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44] // "DOWNGRD", then 0 or 1.
             let isMarked = constantTimeEquals(random.extracting(24..<31), sentinel.span.bytes)
-            guard !isMarked || random.byte(at: 31) > (configuration.offersTLS13 ? 1 : 0) else { throw .illegalParameter }
+            guard !isMarked || random.byte(at: 31) > (configuration.offersTLS13 ? 1 : 0) else { throw .downgrade }
             guard configuration.offersTLS12, legacyVersion == 0x0303 else { throw .protocolVersion }
             // RFC 8446, 4.1.4: after a HelloRetryRequest the version is settled.
             guard retrySuite == nil, !isRetry, compression == 0, let suite = TLS12CipherSuite(rawValue: suiteValue),
@@ -675,6 +708,8 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         schedule.addSharedSecret(secret.bytes)
         secrets.value.clientHandshakeSecret = schedule.secret("c hs traffic", transcriptHash: hash.bytes)
         secrets.value.serverHandshakeSecret = schedule.secret("s hs traffic", transcriptHash: hash.bytes)
+        logSecret("CLIENT_HANDSHAKE_TRAFFIC_SECRET", secrets.value.clientHandshakeSecret)
+        logSecret("SERVER_HANDSHAKE_TRAFFIC_SECRET", secrets.value.serverHandshakeSecret)
         secrets.value.schedule = schedule
         schedule.clear()
         shares.clear()
@@ -682,7 +717,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     }
 
     /// supported_versions' selected_version among a ServerHello's extensions, or nil without one.
-    private static func selectedVersion(_ extensions: RawSpan) throws(TLSAlert) -> UInt16? {
+    private static func selectedVersion(_ extensions: RawSpan) throws(TLSFailure) -> UInt16? {
         var reader = TLSMessageReader(extensions)
         while !reader.isAtEnd {
             let type = try reader.uint16()
@@ -699,14 +734,14 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     /// Far more than any server's (a hash of the first ClientHello and some state).
     package static let maximumCookieByteCount = 1 << 14
 
-    private mutating func handleHelloRetryRequest(_ message: RawSpan, suite: TLSCipherSuite, share: RawSpan?, cookie: RawSpan?) throws(TLSAlert) {
+    private mutating func handleHelloRetryRequest(_ message: RawSpan, suite: TLSCipherSuite, share: RawSpan?, cookie: RawSpan?) throws(TLSFailure) {
         var group: TLSNamedGroup?
         if let share {
             var reader = TLSMessageReader(share)
             let value = try reader.uint16()
             try reader.expectEnd()
             // RFC 8446, 4.2.8: a group that was offered, and without a share for it already.
-            guard let named = TLSNamedGroup(rawValue: value), configuration.offers(named), !shares.groups.contains(named) else { throw .illegalParameter }
+            guard let named = TLSNamedGroup(rawValue: value), configuration.offers(named), !shares.groups.contains(named) else { throw .keyExchange }
             group = named
         }
         var cookieBytes: [UInt8]?
@@ -738,7 +773,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
             if group == .secp256r1, let fixedRetryKey {
                 shares.add(fixedRetryKey)
             } else {
-                var generator = SystemRandomNumberGenerator()
+                var generator = SystemGenerator()
                 shares.add(group, using: &generator)
             }
         }
@@ -758,17 +793,17 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     }
 
     /// The (EC)DHE secret with the server's share, a KeyShareEntry.
-    private func sharedSecret(_ share: RawSpan) throws(TLSAlert) -> SharedSecret {
+    private func sharedSecret(_ share: RawSpan) throws(TLSFailure) -> SharedSecret {
         var reader = TLSMessageReader(share)
         let group = try TLSNamedGroup(rawValue: reader.uint16())
         let key = try reader.vector(Byte2.self)
         try reader.expectEnd()
-        guard let group, shares.groups.contains(group) else { throw .illegalParameter }
+        guard let group, shares.groups.contains(group) else { throw .keyExchange }
         return try sharedSecret(group, key)
     }
 
     /// The (EC)DHE secret with the server's public key.
-    func sharedSecret(_ group: TLSNamedGroup?, _ key: RawSpan) throws(TLSAlert) -> SharedSecret {
+    func sharedSecret(_ group: TLSNamedGroup?, _ key: RawSpan) throws(TLSFailure) -> SharedSecret {
         // A share for a group this side sent none for, a point that isn't one, and X25519's all-zero secret (RFC 8446,
         // 7.4.2) are all the server's illegal parameters.
         do throws(BytesError) {
@@ -801,7 +836,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
                 throw .invalidValue
             }
         } catch {
-            throw .illegalParameter
+            throw .keyExchange
         }
     }
 
@@ -827,7 +862,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
 
     // MARK: The server's flight
 
-    private mutating func handleEncryptedExtensions(_ body: RawSpan) throws(TLSAlert) {
+    private mutating func handleEncryptedExtensions(_ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         var extensions = try TLSExtensionReader(reader.vector(Byte2.self))
         try reader.expectEnd()
@@ -859,7 +894,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     }
 
     /// RFC 7301, 3.1: a list of exactly one, and one that was offered.
-    mutating func handleApplicationProtocol(_ contents: RawSpan) throws(TLSAlert) {
+    mutating func handleApplicationProtocol(_ contents: RawSpan) throws(TLSFailure) {
         var list = TLSMessageReader(contents)
         var names = try TLSMessageReader(list.vector(Byte2.self))
         try list.expectEnd()
@@ -869,7 +904,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         applicationProtocol = name
     }
 
-    private mutating func handleCertificateRequest(_ body: RawSpan) throws(TLSAlert) {
+    private mutating func handleCertificateRequest(_ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         let context = try reader.vector(Byte.self)
         var extensions = try TLSExtensionReader(reader.vector(Byte2.self))
@@ -887,7 +922,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         guard hasAlgorithms else { throw .missingExtension }
     }
 
-    private mutating func handleCertificate(_ body: RawSpan) throws(TLSAlert) {
+    private mutating func handleCertificate(_ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         let context = try reader.vector(Byte.self)
         var list = try TLSMessageReader(reader.vector(Byte3.self))
@@ -917,11 +952,11 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     }
 
     /// Checks that the server holds the first certificate's key (RFC 8446, 4.4.3).
-    private func handleCertificateVerify(_ body: RawSpan) throws(TLSAlert) {
+    private func handleCertificateVerify(_ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         let scheme = try TLSSignatureScheme(rawValue: reader.uint16())
         // RFC 8446, 4.4.3: one of those offered.
-        guard let scheme, configuration.signatureSchemes.contains(scheme) else { throw .illegalParameter }
+        guard let scheme, configuration.signatureSchemes.contains(scheme) else { throw .signatureAlgorithm }
         let signature = try reader.vector(Byte2.self)
         try reader.expectEnd()
         guard let hash = transcript?.hash else { throw .internalError }
@@ -930,7 +965,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         let leaf = certificateChain[0]
         guard let certificate = try? X509Certificate(derEncoded: leaf.span.bytes) else { throw .badCertificate }
         // RFC 8446, 4.4.2.2: a key usage, if it's there, must allow signatures.
-        guard certificate.keyUsage?.contains(.digitalSignature) ?? true else { throw .illegalParameter }
+        guard configuration.allowsSignatures(by: certificate) else { throw .certificateKeyUsage }
         // The key must be of the scheme's kind, and on its curve.
         let isSchemes = switch scheme {
         case .ecdsaP256SHA256: certificate.publicKeyAlgorithm == .ecPublicKey && certificate.namedCurve == .prime256v1
@@ -941,8 +976,8 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         case .ed25519: certificate.publicKeyAlgorithm == .ed25519
         case .rsaPKCS1SHA256, .rsaPKCS1SHA384, .rsaPKCS1SHA512: false
         }
-        guard isSchemes else { throw .illegalParameter }
-        guard let key = VerificationKey(certificate: certificate) else { throw .badCertificate }
+        guard isSchemes else { throw .signatureAlgorithm }
+        guard let key = VerificationKey(certificate: certificate) else { throw .certificateKey }
         // (A PSS-only key's own limits are the key's to check.)
         guard key.isValidSignature(signature, for: signed, scheme.verification) else { throw .decryptError }
     }
@@ -961,17 +996,20 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
 
     // MARK: Finished
 
-    private mutating func handleFinished(_ message: RawSpan, _ body: RawSpan) throws(TLSAlert) {
+    private mutating func handleFinished(_ message: RawSpan, _ body: RawSpan) throws(TLSFailure) {
         guard secrets.value.serverHandshakeSecret != nil, secrets.value.clientHandshakeSecret != nil, secrets.value.schedule != nil, var transcript else { throw .internalError }
         let flightHash = transcript.hash
         let expected = secrets.value.serverHandshakeSecret!.finishedKey.verifyData(transcriptHash: flightHash.bytes)
         guard body.byteCount == expected.bytes.byteCount else { throw .decodeError }
-        guard constantTimeEquals(body, expected.bytes) else { throw .decryptError }
+        guard constantTimeEquals(body, expected.bytes) else { throw .finished }
         transcript.add(message)
         secrets.value.schedule!.finishHandshakeSecrets()
         let hash = transcript.hash
         secrets.value.clientApplicationSecret = secrets.value.schedule!.secret("c ap traffic", transcriptHash: hash.bytes)
         secrets.value.serverApplicationSecret = secrets.value.schedule!.secret("s ap traffic", transcriptHash: hash.bytes)
+        logSecret("CLIENT_TRAFFIC_SECRET_0", secrets.value.clientApplicationSecret)
+        logSecret("SERVER_TRAFFIC_SECRET_0", secrets.value.serverApplicationSecret)
+        logSecret("EXPORTER_SECRET", secrets.value.schedule!.secret("exp master", transcriptHash: hash.bytes)) // (Made for the log: nothing is exported here.)
         // (The connection sends it, by the early data's key. QUIC has none: RFC 9001, 8.3.)
         if isEarlyDataAccepted, !isQUIC {
             let end = TLSEarlyData.end

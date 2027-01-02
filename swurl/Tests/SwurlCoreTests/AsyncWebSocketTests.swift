@@ -58,6 +58,29 @@ import WebSocketDeflate
         #expect(server.stop().count == 2)
     }
 
+    /// The thread that all sockets share doesn't wait for a WebSocket that somebody has, whose closure may take its time with a message: all others wait for it. What it came for is done
+    /// by whoever has the WebSocket, afterwards.
+    @Test(.ownThreads(timeLimit: .seconds(60))) func heldByItsClosure() async throws {
+        let server = try WebSocketTests.Server(), socket = try await connect(server.port)
+        try await socket.send("hello")
+        let (hasLeft, isDue) = try #require(try await socket.receive { _ in
+            let left = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                socket.actOnTime()
+                left.signal()
+            }
+            // (Without a failure it's there at once.)
+            return (left.wait(timeout: .now() + 20) == .success, socket.hasDueCalls)
+        })
+        #expect(hasLeft)
+        #expect(isDue)
+        #expect(!socket.hasDueCalls)
+        try await socket.send("still there")
+        #expect(try await socket.receive()?.text == "still there")
+        await socket.close()
+        #expect(server.stop().count == 2)
+    }
+
     /// Whoever waits is told of a cancellation, and of a deadline; the WebSocket goes on.
     @Test(.ownThreads(timeLimit: .seconds(30))) func cancellationAndDeadlines() async throws {
         let server = try WebSocketTests.Server(), socket = try await connect(server.port)

@@ -20,7 +20,7 @@ extension TLSClientConnection {
     /// if it isn't all there.
     mutating func receiveHandshakeRecord12(_ input: RawSpan) throws(TLSClientError) -> Int? {
         let start: TLSRecordHeader?
-        do throws(TLSAlert) { start = try TLSRecordHeader(tls12: input) } catch { throw .failed(error) }
+        do throws(TLSAlert) { start = try TLSRecordHeader(tls12: input) } catch { throw .failed(TLSFailure(error)) }
         guard let header = start else { return nil }
         guard header.byteCount <= handshakeRecords.value.reading12.value?.maximumEncrypted ?? TLSRecord.maximumPlaintext else { throw .failed(.recordOverflow) }
         // Refused from its header: application data before the server's Finished, and ChangeCipherSpec anywhere but in its place.
@@ -48,7 +48,7 @@ extension TLSClientConnection {
             var raw = scratch.mutableBytes
             count = try handshakeRecords.value.reading12.value?.open(header.type, body: body, into: &raw) ?? 0
         } catch {
-            throw .failed(error)
+            throw .failed(TLSFailure(error))
         }
         try receiveContent12(header.type, scratch.span.bytes.extracting(first: count), at: .handshake)
         return header.recordByteCount
@@ -61,13 +61,13 @@ extension TLSClientConnection {
         }
         guard !handshake.hasPartialMessage else { throw .failed(.unexpectedMessage) }
         let alert: TLSAlert?, isWarning: Bool
-        do throws(TLSAlert) { (alert, isWarning) = try TLSAlert.parse(tls12: content) } catch { throw .failed(error) }
+        do throws(TLSAlert) { (alert, isWarning) = try TLSAlert.parse(tls12: content) } catch { throw .failed(TLSFailure(error)) }
         if let alert, !isWarning || alert == .closeNotify { throw .peerAlert(alert) }
-        try countWarning12()
+        try countWarning()
     }
 
     /// One more warning that changes nothing: a server may send a few (unrecognized_name, mostly), not any number.
-    mutating func countWarning12() throws(TLSClientError) {
+    mutating func countWarning() throws(TLSClientError) {
         warningCount &+= 1
         guard warningCount <= TLS12RecordOpener.maximumWarningCount else { throw .failed(.unexpectedMessage) }
     }
@@ -106,7 +106,7 @@ extension TLSClientConnection {
             _ = try records12.value.writing.value?.seal(content, type: type, into: &room)
         } catch {
             pending.removeSubrange(start...)
-            throw .failed(error)
+            throw .failed(TLSFailure(error))
         }
     }
 
@@ -123,7 +123,7 @@ extension TLSClientConnection {
             if progress.status == .finished { isPeerClosed = true }
             return progress
         } catch {
-            throw fail(records12.value.opener.receivedAlert ? .peerAlert(error) : .failed(error))
+            throw fail(records12.value.opener.receivedAlert ? .peerAlert(error) : .failed(TLSFailure(error)))
         }
     }
 
@@ -157,7 +157,7 @@ extension TLSClientConnection {
                     written = try records12.value.writing.value!.seal(content, type: .applicationData, into: &span)
                 }
             } catch {
-                throw fail(.failed(error)) // Only a key at its limit.
+                throw fail(.failed(TLSFailure(error))) // Only a key at its limit.
             }
             consumed &+= count
             produced &+= overhead &+ count

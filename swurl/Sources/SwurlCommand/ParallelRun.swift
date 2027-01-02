@@ -62,7 +62,7 @@ final class ParallelRun: ParallelSupply {
             meter!.update(ParallelProgress(transfers: [], runningCount: 0, startedCount: client.startedCount), now: now(), isFinal: true)
             writeAll(messages.descriptor, meter!.output)
         }
-        for (session, item, fileName) in skipped { session.finish(item.url, item.number, TransferInfo(), nil, fileName) }
+        for (session, item, fileName) in skipped { session.finish(item, TransferInfo(), nil, fileName) }
         return code
     }
 
@@ -75,7 +75,7 @@ final class ParallelRun: ParallelSupply {
 
     func nextTransfer() -> ParallelNext {
         while true {
-            let item: Session.Item
+            var item: Session.Item
             do {
                 guard let next = try list!.next() else {
                     do throws(TransferError) { if try begin() { continue } else { return .none } } catch {
@@ -97,7 +97,7 @@ final class ParallelRun: ParallelSupply {
                 continue
             }
             do throws(TransferError) {
-                guard var prepared = try session.prepare(item, &fileName) else {
+                guard var prepared = try session.prepare(&item, &fileName) else {
                     skipped.append((session, item, fileName))
                     continue
                 }
@@ -111,7 +111,7 @@ final class ParallelRun: ParallelSupply {
                 return .transfer(ParallelTransfer(url, transfer, handler: ParallelOutput(item, prepared, session)))
             } catch {
                 messages.show(error)
-                session.finish(item.url, item.number, TransferInfo(), error, fileName)
+                session.finish(item, TransferInfo(), error, fileName)
                 // A URL that can't be asked for is one failed transfer; anything else (a file that isn't there) ends it all, as in curl.
                 if error.code == .malformedURL || error.code == .unsupportedProtocol, !session.options.failEarly {
                     if code == 0 { code = error.code.rawValue }
@@ -130,12 +130,15 @@ final class ParallelRun: ParallelSupply {
 
     func didEnd(_ transfer: ParallelTransfer, failure: TransferError?) -> ParallelVerdict {
         let output = Self.output(of: transfer), isAborted = failure?.code == .abortedByCallback, session = output.session
+        let failure = failure ?? session.refusal(transfer.info)
         if !isAborted, let wait = output.tries.next(after: failure, transfer.info, &output.output, session) {
             meter?.startOver()
+            transfer.options.request.resumeOffset = output.output.settings.resumeOffset
+            session.number(&output.item, output.output.settings.trace)
             return .again(after: wait)
         }
         meter?.add(transfer.info)
-        do throws(TransferError) { try session.conclude(failure, transfer.info, &output.output) } catch {
+        do throws(TransferError) { try session.conclude(failure, transfer.url, transfer.info, &output.output) } catch {
             finish(transfer, error)
             if isAborted { return .done }
             if code == 0 { code = error.code.rawValue }
@@ -178,7 +181,7 @@ final class ParallelRun: ParallelSupply {
         if let failure { if !isShown { messages.show(failure) } } else { output.session.complete(output.prepared, &output.output, &info) }
         output.prepared.closeUpload()
         output.prepared.etagFile = nil
-        output.session.finish(output.item.url, output.item.number, info, failure, output.output.fileName)
+        output.session.finish(output.item, info, failure, output.output.fileName)
     }
 
     func tick(_ transfers: ParallelProgress) {
@@ -191,7 +194,8 @@ final class ParallelRun: ParallelSupply {
 
 /// One transfer's output, where a ``ParallelTransfer`` finds it.
 final class ParallelOutput: ParallelHandler {
-    let session: Session, item: Session.Item
+    let session: Session
+    var item: Session.Item
     var prepared: Session.Prepared
     var output: Output
     var tries: Session.Tries
@@ -213,6 +217,7 @@ final class ParallelOutput: ParallelHandler {
     func didConnect(_ info: TransferInfo, isReused: Bool) { output.didConnect(info, isReused: isReused) }
     func didOpenTunnel(_ head: RawSpan) { output.didOpenTunnel(head) }
     func didSecure(_ summary: String) { output.didSecure(summary) }
+    func didReceiveCertificates(_ certificates: ServerCertificates) { output.didReceiveCertificates(certificates) }
     func willSend(_ head: RawSpan) { output.willSend(head) }
     func didSend(_ info: TransferInfo) { output.didSend(info) }
     func willFollow(_ url: borrowing HTTPURL) { output.willFollow(url) }

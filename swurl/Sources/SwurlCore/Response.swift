@@ -21,9 +21,9 @@ public extension Client {
     /// let answer = try client.response(to: url, atMost: 1 << 20)
     ///
     /// var options = TransferOptions()
-    /// options.request.kind = .post
+    /// options.request.method = .post
     /// options.request.body = .bytes(json)
-    /// options.request.headers = [CustomHeader("Content-Type", "application/json")!]
+    /// options.request.contentType = "application/json"
     /// let created = try client.response(to: url, options, atMost: 1 << 20)
     /// ```
     ///
@@ -34,6 +34,7 @@ public extension Client {
     /// - Throws: ``TransferError``, ``TransferErrorCode/fileSizeExceeded`` for a larger body: never a part of one.
     func response(to url: HTTPURL, _ options: TransferOptions = TransferOptions(), atMost maximumBodyByteCount: Int) throws(TransferError) -> Response {
         precondition(maximumBodyByteCount >= 0, "A body can't have fewer than 0 bytes")
+        try options.checkText()
         var gatherer = ResponseGatherer(), info = TransferInfo()
         let lastURL = try transfer(url, options.gathering(atMost: maximumBodyByteCount), handler: &gatherer, info: &info)
         guard let response = gatherer.takeResponse(from: lastURL, info) else { throw .emptyReply }
@@ -120,4 +121,40 @@ extension ResponseGatherer: ResponseHandler {
 extension ResponseGatherer: TransferObserver {
     /// Another request, maybe the same again: what came before was no answer to it.
     mutating func willSend(_: RawSpan) { startOver() }
+}
+
+// MARK: - What's most often asked of one
+
+public extension Response {
+    /// The first field of a name, as text.
+    func header(_ name: HTTPFieldName) -> String? { fields.text(of: name) }
+    /// The same by any name, whatever its case.
+    func header(_ name: String) -> String? { fields.text(of: name) }
+
+    /// The body as UTF-8, whatever its `charset` says; what isn't UTF-8 is replaced.
+    var text: String { String(decoding: body, as: UTF8.self) }
+
+    /// Takes a status from 400 on for a failure, as `--fail` does.
+    ///
+    /// ```swift
+    /// let answer = try await client.response(to: url).checkingStatus()
+    /// ```
+    ///
+    /// - Throws: ``TransferErrorCode/httpError``, with the number as its ``TransferError/status``. (Whoever wants the body of such an answer looks at ``status`` instead.)
+    func checkingStatus() throws(TransferError) -> Self {
+        guard status.code < 400 else { throw .httpError(status.code) }
+        return self
+    }
+}
+
+public extension StreamingResponse {
+    /// As ``Response/header(_:)``.
+    func header(_ name: HTTPFieldName) -> String? { fields.text(of: name) }
+    func header(_ name: String) -> String? { fields.text(of: name) }
+
+    /// As ``Response/checkingStatus()``. If it throws the request ends with the last who has this response: nobody reads its body then.
+    func checkingStatus() throws(TransferError) -> Self {
+        guard status.code < 400 else { throw .httpError(status.code) }
+        return self
+    }
 }

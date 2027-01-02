@@ -37,6 +37,18 @@ public enum Descriptors {
         return ends
     }
 
+    /// `socketpair`: two stream sockets connected to each other.
+    ///
+    /// - Returns: `nil` with `errno`.
+    public static func openPair() -> (Int32, Int32)? {
+        var ends: (Int32, Int32) = (-1, -1)
+        // Unsafe: `socketpair` writes two descriptors. Safe: a pair of `Int32` is that array.
+        guard withUnsafeMutableBytes(of: &ends, { unsafe socketpair(AF_UNIX, SOCK_STREAM, 0, $0.baseAddress!.assumingMemoryBound(to: Int32.self)) }) == 0 else { return nil }
+        SocketOptions.setCloseOnExec(ends.0)
+        SocketOptions.setCloseOnExec(ends.1)
+        return ends
+    }
+
     private static func closedOnExec(_ descriptor: Int32) -> Int32? {
         guard descriptor >= 0 else { return nil }
         SocketOptions.setCloseOnExec(descriptor)

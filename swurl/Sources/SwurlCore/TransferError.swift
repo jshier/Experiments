@@ -2,14 +2,22 @@ internal import Bytes
 internal import Darwin
 internal import HTTP2
 internal import HTTP3
-package import HTTPBytes
+public import HTTPBytes
 
 /// Why a transfer failed: curl's exit code and the sentence shown after it.
 public struct TransferError: Error, Sendable {
-    // (The two small ones share a word: four words are thrown in registers, and with a fifth every function on the way moved it through memory. 32 bytes.)
+    // (The small ones share a word: four words are thrown in registers, and with a fifth every function on the way moved it through memory. 32 bytes.)
     public var code: TransferErrorCode
+    /// Whether it's certain that the request went nowhere. Only said where a transfer ends, or never begins: an error that's made anywhere else leaves it open.
+    var wasNeverSent = false
+    /// ``systemError``, or the number of ``status``.
+    private var number: Int32
     /// The system call's error behind it, or 0 (`ECONNREFUSED` decides `--retry-connrefused`).
-    public var systemError: Int32
+    public var systemError: Int32 {
+        get { code == .httpError ? 0 : number }
+        set { number = newValue }
+    }
+
     /// What `swurl: (N) …` says.
     public var message: String
     /// Why the source of the request's body gave it up, in its own words (``BodySourceFailure``).
@@ -18,7 +26,28 @@ public struct TransferError: Error, Sendable {
     public init(_ code: TransferErrorCode, _ message: String, systemError: Int32 = 0) {
         self.code = code
         self.message = message
-        self.systemError = systemError
+        number = systemError
+    }
+
+    /// The status that was taken for a failure (``TransferErrorCode/httpError``): ``Response/checkingStatus()``, and `--fail`.
+    public var status: HTTPStatus? { code == .httpError ? HTTPStatus(code: Int(number)) : nil }
+
+    /// Whether a time was up: for connecting, for an answer, or for all of it. (If ``mayHaveReachedServer`` is `false`, for connecting, or for its turn.)
+    public var isTimeout: Bool { code == .timedOut }
+
+    /// Whether the server may have done what the request asks for. `false` is certain: nothing of it went out (the name wasn't found, there was no connection, TLS failed, or it never had its turn),
+    /// or the server said that it did nothing with it. Then it can be made again, whatever it does, with a body that's still there: an
+    /// ``AsyncBody``, or ``RequestBody/pieces(_:byteCount:)``, is one request's.
+    ///
+    /// It's about all that was sent: a request that was redirected and failed on the way there has reached a server, and so may one that was lost on a kept connection and then couldn't be made
+    /// again. A request that only asks for something can be repeated in any case.
+    public var mayHaveReachedServer: Bool { !wasNeverSent }
+
+    /// The same, of a request about which that's known.
+    func sent(_ maybe: Bool) -> Self {
+        var error = self
+        error.wasNeverSent = !maybe
+        return error
     }
 }
 
@@ -27,7 +56,11 @@ package extension TransferError {
     // MARK: Before a request
 
     /// A URL that isn't one, for the reason its reader gives, or `nil` for one that's only of no use here.
-    static func rejectedURL(_ reason: HTTPURLError? = nil) -> Self { Self(.malformedURL, reason.map { "URL rejected: \($0.curlDescription)" } ?? "URL rejected") }
+    static func rejectedURL(_ reason: HTTPURLError? = nil) -> Self {
+        // (What curl says of a name that has no ASCII form.)
+        if reason == .internationalizedHost { return Self(.malformedURL, "URL using bad/illegal format or missing URL") }
+        return Self(.malformedURL, reason.map { "URL rejected: \($0.curlDescription)" } ?? "URL rejected")
+    }
 
     /// What's to be sent can't be read.
     static func unreadable(_ systemError: Int32 = 0) -> Self { Self(.readError, "Failed to open/read local data from file/application", systemError: systemError) }
@@ -65,7 +98,7 @@ package extension TransferError {
     /// A field, or part of a form.
     static var valueTooLarge: Self { Self(.tooLarge, "A value or data field grew larger than allowed") }
     static var headTooLarge: Self { Self(.receiveError, "Too large response headers: more than \(ResponseReader.maximumHeadByteCount)") }
-    static func httpError(_ status: Int) -> Self { Self(.httpError, "The requested URL returned error: \(status)") }
+    static func httpError(_ status: Int) -> Self { Self(.httpError, "The requested URL returned error: \(status)", systemError: Int32(truncatingIfNeeded: status)) }
 
     // MARK: Its body
 

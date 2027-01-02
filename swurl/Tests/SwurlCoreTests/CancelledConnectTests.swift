@@ -192,7 +192,8 @@ import Testing
     /// What a read took is acknowledged though the client isn't called again.
     @Test(.ownThreads(timeLimit: .seconds(10))) func `the last acknowledgement`() async throws {
         let (deliveries, delivery) = AsyncStream.makeStream(of: Void.self)
-        let server = try WebTransportTests.server([WebTransportTests.accepts, .send([0x40, 0x54, 0] + [UInt8](repeating: 7, count: 40_000), on: 7, isFinal: true), .waitForDelivery, .call { delivery.yield() }])
+        let steps: [ScriptedQUICServer.Step] = [WebTransportTests.accepts, .send([0x40, 0x54, 0] + [UInt8](repeating: 7, count: 40_000), on: 7, isFinal: true), .waitForDelivery, .call { delivery.yield() }]
+        let server = try WebTransportTests.server(steps, sendsAgain: false)
         var options = WebTransportClientOptions()
         options.context = ConnectionContext()
         options.transfer.tls.verifies = false

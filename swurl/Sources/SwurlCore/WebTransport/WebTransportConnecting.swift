@@ -18,19 +18,19 @@ extension Client {
     /// Connects to an `https:` URL's server by HTTP/3, and asks it for a session.
     func openWebTransport(_ url: String, _ options: WebTransportClientOptions, until deadline: Deadline, abort: HandshakeAbort? = nil) throws(WebTransportFailure) -> WebTransportOpened {
         let bytes = Array(url.utf8), parsed: HTTPURL
-        do { parsed = try HTTPURL(parsing: bytes.span.bytes, defaultScheme: nil) } catch { throw .transfer(.rejectedURL(error)) }
+        do { parsed = try HTTPURL(inAnyScript: bytes.span.bytes, defaultScheme: nil) } catch { throw .transfer(.rejectedURL(error)) }
         guard parsed.scheme == .https else { throw .transfer(TransferError(.unsupportedProtocol, "WebTransport needs an https URL")) }
         var transfer = options.transfer, info = TransferInfo(), record = ConnectionRecord()
         transfer.http3 = .only
         transfer.sendsEarlyData = false
-        // (Nothing takes QUIC through one yet: then there's no connection, rather than one that goes around it.)
-        transfer.chooseProxies(for: parsed)
         transfer.webTransport = WebTransportConnectionOptions(options)
+        // (Nothing takes QUIC through a proxy yet: then there's no connection, rather than one that goes around it.)
+        let hop = Hop(to: parsed, transfer, authentication: nil)
         info.started = now()
         self.abort = abort
         defer { self.abort = nil }
         let connection: Connection
-        do { connection = try makeConnection(to: parsed, transfer, deadline: deadline, handler: &record, info: &info) } catch {
+        do { connection = try makeConnection(to: parsed, transfer, hop, deadline: deadline, handler: &record, info: &info) } catch {
             // (Which may look like time that's over.)
             if abort?.isAborted ?? false { throw .cancelled }
             throw WebTransportFailure(error)

@@ -43,6 +43,10 @@ package struct ASN1Tag: RawRepresentable, Hashable, Sendable, CustomStringConver
     package static var universalString: Self { Self(rawValue: 0x1C) }
     /// `BMPString`: UTF-16, big-endian, the basic multilingual plane.
     package static var bmpString: Self { Self(rawValue: 0x1E) }
+    /// `NumericString`: digits and spaces.
+    package static var numericString: Self { Self(rawValue: 0x12) }
+    /// `VisibleString`: ASCII's printable characters.
+    package static var visibleString: Self { Self(rawValue: 0x1A) }
     /// `SEQUENCE` and `SEQUENCE OF` (always constructed).
     package static var sequence: Self { Self(rawValue: 0x30) }
     /// `SET` and `SET OF` (always constructed).
@@ -509,6 +513,10 @@ public extension ASN1ObjectIdentifier {
     package static var organizationName: Self { Self(known: [0x55, 0x04, 0x0A]) }
     /// `2.5.4.11`, organizationalUnitName.
     package static var organizationalUnitName: Self { Self(known: [0x55, 0x04, 0x0B]) }
+    /// An email address in a name (PKCS #9), from before there were subject alternative names.
+    package static var emailAddress: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01]) }
+    /// An email address with other characters than ASCII's, as an `otherName` (RFC 9598).
+    package static var smtpUTF8Mailbox: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x08, 0x09]) }
 
     // Certificate extensions (RFC 5280, 4.2).
     /// `2.5.29.14`, subjectKeyIdentifier.
@@ -525,6 +533,12 @@ public extension ASN1ObjectIdentifier {
     @inlinable static var certificatePolicies: Self { Self(known: [0x55, 0x1D, 0x20]) }
     /// `2.5.29.35`, authorityKeyIdentifier.
     package static var authorityKeyIdentifier: Self { Self(known: [0x55, 0x1D, 0x23]) }
+    /// The policy mappings extension.
+    package static var policyMappings: Self { Self(known: [0x55, 0x1D, 0x21]) }
+    /// The policy constraints extension.
+    package static var policyConstraints: Self { Self(known: [0x55, 0x1D, 0x24]) }
+    /// The inhibit anyPolicy extension.
+    package static var inhibitAnyPolicy: Self { Self(known: [0x55, 0x1D, 0x36]) }
     /// `2.5.29.37`, extKeyUsage.
     @inlinable static var extendedKeyUsage: Self { Self(known: [0x55, 0x1D, 0x25]) }
 

@@ -49,6 +49,43 @@ import WebTransport
         #expect(client.closeCode == 0x100)
     }
 
+    /// Two tasks that wait for the same thing are cancelled by two threads at once: each handler wakes both, and mustn't have the session's lock then, as resuming a task takes a lock that
+    /// cancelling it holds. (With it both threads stood still within the first pairs.)
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `cancelled by two threads`() async throws {
+        let server = try Tests.server([Tests.accepts, .echo(skipping: 3)]), session = try await Self.connect(server), (turns, turn) = AsyncStream<Void>.makeStream()
+        #expect(startDetachedThread {
+            for index in 0..<2000 {
+                let waiting = Atomic(0), ready = Atomic(0)
+                let tasks = (0..<2).map { _ in
+                    Task(executorPreference: OwnThreads.executor) {
+                        waiting.add(1, ordering: .relaxed)
+                        _ = try? await session.readDatagram()
+                    }
+                }
+                // (Right as they begin to wait, and a while after.)
+                while waiting.load(ordering: .relaxed) < 2 {}
+                let until = now() + UInt64(index % 4) * 2000
+                while now() < until {}
+                func meet() {
+                    ready.add(1, ordering: .relaxed)
+                    while ready.load(ordering: .relaxed) < 2 {}
+                }
+                let first = tasks[0], other = JoinableThread {
+                    meet()
+                    first.cancel()
+                }!
+                meet()
+                tasks[1].cancel()
+                other.join()
+            }
+            turn.finish()
+        })
+        for await _ in turns {}
+        #expect(!Task.isCancelled)
+        await session.close()
+        _ = server.stop()
+    }
+
     /// Streams' ends that come at every moment, right between a reader's last look and its wait too.
     @Test(.ownThreads(timeLimit: .minutes(1))) func manyEnds() async throws {
         let server = try Tests.server([Tests.accepts, .echo(skipping: 3)]), session = try await Self.connect(server)

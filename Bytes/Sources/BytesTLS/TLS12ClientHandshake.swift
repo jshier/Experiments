@@ -60,7 +60,7 @@ extension TLSClientHandshake {
     /// A ServerHello without supported_versions, its random without a downgrade's mark, its suite one of TLS 1.2's.
     mutating func handleServerHello12(
         _ message: RawSpan, random: RawSpan, session: RawSpan, suite: TLS12CipherSuite, extensions block: RawSpan
-    ) throws(TLSAlert) {
+    ) throws(TLSFailure) {
         // A server that repeats the session ID goes on with the session offered, whether that's what the ID stands for or it came along with a ticket
         // (RFC 5077, 3.4). If there was none, the ID was random, and the server claims to resume a session there never was.
         let isResumption = !sessionID.isEmpty && constantTimeEquals(session, sessionID.bytes)
@@ -85,7 +85,7 @@ extension TLSClientHandshake {
                 givesTicket = true
             case TLSExtensionType.renegotiationInfo:
                 // RFC 5746, 3.4: empty, in a first handshake.
-                guard contents.byteCount == 1, contents.byte(at: 0) == 0 else { throw .handshakeFailure }
+                guard contents.byteCount == 1, contents.byte(at: 0) == 0 else { throw .insecureRenegotiation }
                 isRenegotiationSecure = true
             case TLSExtensionType.ecPointFormats:
                 var reader = TLSMessageReader(contents)
@@ -105,7 +105,7 @@ extension TLSClientHandshake {
             }
         }
         // RFC 9325, 3.5: a server that doesn't know secure renegotiation is refused.
-        guard isRenegotiationSecure else { throw .handshakeFailure }
+        guard isRenegotiationSecure else { throw .insecureRenegotiation }
         var serverRandom = InlineArray<32, UInt8>(repeating: 0)
         var span = serverRandom.mutableSpan
         span.copyBytes(from: random, toByteOffset: 0)
@@ -129,7 +129,7 @@ extension TLSClientHandshake {
     }
 
     /// Any message after it.
-    mutating func handle12(_ type: TLSHandshakeType, message: RawSpan, _ body: RawSpan) throws(TLSAlert) {
+    mutating func handle12(_ type: TLSHandshakeType, message: RawSpan, _ body: RawSpan) throws(TLSFailure) {
         switch type {
         case .certificate:
             try handleCertificate12(body)
@@ -161,7 +161,7 @@ extension TLSClientHandshake {
         if work.value.tls12?.messages != nil { work.value.tls12!.messages!.append(copying: message) }
     }
 
-    private mutating func handleCertificate12(_ body: RawSpan) throws(TLSAlert) {
+    private mutating func handleCertificate12(_ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         var list = try TLSMessageReader(reader.vector(Byte3.self))
         try reader.expectEnd()
@@ -177,15 +177,15 @@ extension TLSClientHandshake {
     }
 
     /// The server's ephemeral public key, signed with its certificate's over both randoms (RFC 8422, 5.4).
-    private mutating func handleServerKeyExchange(_ body: RawSpan) throws(TLSAlert) {
+    private mutating func handleServerKeyExchange(_ body: RawSpan) throws(TLSFailure) {
         guard let suite = tls12?.suite, let serverRandom = tls12?.serverRandom else { throw .internalError }
         var reader = TLSMessageReader(body)
         // named_curve: the only kind RFC 8422 leaves.
         guard try reader.uint8() == 3, let group = try TLSNamedGroup(rawValue: reader.uint16()), group != .x25519MLKEM768, configuration.offers(group) else {
-            throw .illegalParameter // The hybrid is TLS 1.3's only.
+            throw .keyExchange // The hybrid is TLS 1.3's only.
         }
         let key = try reader.vector(Byte.self)
-        guard key.byteCount == group.publicKeyByteCount else { throw .illegalParameter }
+        guard key.byteCount == group.publicKeyByteCount else { throw .keyExchange }
         let scheme = try reader.uint16()
         let signature = try reader.vector(Byte2.self)
         try reader.expectEnd()
@@ -203,7 +203,7 @@ extension TLSClientHandshake {
 
         // Only now is the server's key anything to go by. A key made for TLS 1.3's shares, which that ServerHello left unused, serves here:
         // it's still for one exchange.
-        var generator = SystemRandomNumberGenerator()
+        var generator = SystemGenerator()
         shares.add(group, using: &generator)
         var publicKey: [UInt8] = []
         publicKey.reserveCapacity(group.publicKeyByteCount)
@@ -217,12 +217,14 @@ extension TLSClientHandshake {
     ///
     /// Not TLS 1.3's rules (`handleCertificateVerify`): the key must be the kind the suite names, a scheme's curve is only
     /// TLS 1.3's (an ECDSA key signs with any hash, RFC 8422, 5.1.3), and PKCS #1 v1.5 is allowed.
-    private func checkSignature12(_ signature: RawSpan, scheme: TLSSignatureScheme?, of signed: RawSpan, _ suite: TLS12CipherSuite) throws(TLSAlert) {
+    private func checkSignature12(_ signature: RawSpan, scheme: TLSSignatureScheme?, of signed: RawSpan, _ suite: TLS12CipherSuite) throws(TLSFailure) {
         // RFC 5246, 7.4.3: one of those offered.
-        guard let scheme, configuration.signatureSchemes.contains(scheme) else { throw .illegalParameter }
+        guard let scheme, configuration.signatureSchemes.contains(scheme) else { throw .signatureAlgorithm }
         let leaf = certificateChain[0]
         guard let certificate = try? X509Certificate(derEncoded: leaf.span.bytes) else { throw .badCertificate }
-        guard certificate.keyUsage?.contains(.digitalSignature) ?? true, certificate.isSigner(of: suite) else { throw .illegalParameter }
+        // (For ECDSA's suites OpenSSL wants it, too. For RSA's, and in TLS 1.3, it doesn't.)
+        guard configuration.allowsSignatures(by: certificate), !suite.isECDSA || certificate.keyUsage?.contains(.digitalSignature) ?? true else { throw .certificateKeyUsage }
+        guard certificate.isSigner(of: suite) else { throw .signatureAlgorithm }
         let isSchemes: Bool
         switch scheme {
         case .ecdsaP256SHA256, .ecdsaP384SHA384, .ecdsaP521SHA512:
@@ -234,14 +236,14 @@ extension TLSClientHandshake {
         case .rsaPSSSHA256, .rsaPSSSHA384, .rsaPSSSHA512, .rsaPSSKeySHA256, .rsaPSSKeySHA384, .rsaPSSKeySHA512, .rsaPKCS1SHA256, .rsaPKCS1SHA384, .rsaPKCS1SHA512:
             isSchemes = certificate.publicKeyAlgorithm == scheme.rsaKeyAlgorithm
         }
-        guard isSchemes else { throw .illegalParameter }
-        guard let key = VerificationKey(certificate: certificate) else { throw .badCertificate }
+        guard isSchemes else { throw .signatureAlgorithm }
+        guard let key = VerificationKey(certificate: certificate) else { throw .certificateKey }
         guard key.isValidSignature(signature, for: signed, scheme.verification) else { throw .decryptError }
     }
 
     /// RFC 5246, 7.4.4. The kinds of certificate say less than the algorithms, and the authorities are hints: only that they're well formed
     /// matters.
-    private mutating func handleCertificateRequest12(_ body: RawSpan) throws(TLSAlert) {
+    private mutating func handleCertificateRequest12(_ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         let types = try reader.vector(Byte.self)
         let algorithms = try reader.vector(Byte2.self)
@@ -258,7 +260,7 @@ extension TLSClientHandshake {
 
     /// This side's flight, once the certificate is accepted: Certificate if one was asked for, empty without one, ClientKeyExchange, and
     /// with a certificate CertificateVerify, all at `.initial`; then Finished, at `.handshake`.
-    mutating func exchangeKeys12() throws(TLSAlert) {
+    mutating func exchangeKeys12() throws(TLSFailure) {
         guard var tls12, var transcript, let publicKey = tls12.publicKey, secrets.value.sharedSecret12 != nil else { preconditionFailure("ServerKeyExchange came before ServerHelloDone") }
         var flight: [UInt8] = []
         let chosen = chosenIdentity
@@ -280,6 +282,7 @@ extension TLSClientHandshake {
                 sharedSecret: secrets.value.sharedSecret12!.bytes, clientRandom: clientRandom, serverRandom: tls12.serverRandom, suite: tls12.suite
             )
         forget(&secrets.value.sharedSecret12)
+        logMasterSecret12()
         secrets.value.setKeys12(serverRandom: tls12.serverRandom, clientRandom: clientRandom)
         if let chosen, let messages = tls12.messages {
             // RFC 5246, 7.4.8: every message so far, these included. (The master secret's hash ends before it, RFC 7627, 3.)

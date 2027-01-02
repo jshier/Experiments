@@ -92,7 +92,8 @@ struct DatagramReceiverTests {
         #expect(waitUntilReady(call.descriptor, for: Int16(POLLIN), Deadline(time: 0)) == 0)
         #expect(write(writer, "x", 1) == 1)
         #expect(waitUntilReady(call.descriptor, for: Int16(POLLIN), .none) != 0)
-        #expect(call.result == UInt8(ascii: "x"))
+        // (Once: it's handed over.)
+        #expect(call.takeResult() == UInt8(ascii: "x") && call.takeResult() == nil)
         close(writer)
     }
 
@@ -108,7 +109,7 @@ struct DatagramReceiverTests {
                 _ = write(answering, &byte, 1)
                 return [byte]
             })
-            #expect(call.result == nil)
+            #expect(call.takeResult() == nil)
         }
         #expect(write(writer, "y", 1) == 1)
         var byte: UInt8 = 0

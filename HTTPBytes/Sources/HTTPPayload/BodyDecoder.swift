@@ -12,7 +12,7 @@ public import HTTP1
 /// the stream) to be read as the next message: use this type for bodies.
 ///
 /// ```swift
-/// var body = try HTTPBodyDecoder(framing: try framing.requestBody(version: line.version), contentEncoding: encoding)
+/// var body = try HTTPBodyDecoder(framing: try framing.requestBody(version: version, method: method), contentEncoding: encoding)
 /// let progress = try body.transform(unread, into: &output, flush: .none)
 /// ```
 ///
@@ -106,7 +106,10 @@ public struct HTTPBodyDecoder: ~Copyable, ByteTransform, ResettableByteTransform
                     let drained = try content.decode(RawSpan(), into: &output)
                     if drained.status == .needsOutput { return progress(.needsOutput) }
                 }
-                if sawData { try content.finish() }
+                if sawData {
+                    try content.finish()
+                    if content.hasBytesAfterEnd { throw .malformed }
+                }
                 return progress(.finished)
             }
             // The next piece of body data, and where it starts in `input`.

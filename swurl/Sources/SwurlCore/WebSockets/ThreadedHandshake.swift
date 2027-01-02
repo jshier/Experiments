@@ -13,7 +13,7 @@ func connectOnThread<Made: Sendable, Failure: Error>(
     cancelled: Failure, noThread: Failure, _ make: @escaping @Sendable (HandshakeAbort) throws(Failure) -> Made
 ) async throws(Failure) -> Made {
     let connecting = Connecting<Made, Failure>(), abort = HandshakeAbort()
-    let result: Result<Made, Failure> = await withTaskCancellationHandler {
+    await withTaskCancellationHandler {
         await withCheckedContinuation { continuation in
             connecting.begin(continuation)
             let isStarted = startDetachedThread(quality: QOS_CLASS_USER_INITIATED) {
@@ -25,7 +25,7 @@ func connectOnThread<Made: Sendable, Failure: Error>(
         connecting.end(.failure(cancelled))
         abort.abort()
     }
-    return try result.get()
+    return try connecting.takeResult().get()
 }
 
 /// Ends the making of a connection from another thread.
@@ -33,13 +33,15 @@ func connectOnThread<Made: Sendable, Failure: Error>(
 /// While addresses are tried, whoever tries them polls ``pollEntry`` along with their sockets, which stay its own. Once there's a connection, which is waited for in
 /// many places, it's shut down instead: ``begin(_:)``. Only the system's looking up of a name can't be ended.
 package final class HandshakeAbort: @unchecked Sendable {
-    // (`@unchecked`: all is used with the lock, and the owner is only kept.)
+    // (`@unchecked`: all is used with the lock. Not in a `Mutex`: the connection is shared with who makes it and goes on using it, which is what this is for; here it's only kept and shut down.)
     private let lock = ThreadLock()
     private var hasAborted = false
     /// A pipe, made when it's first polled, whose writing end ``abort()`` closes.
     private var readingEnd: Int32 = -1, writingEnd: Int32 = -1
     /// Kept while it may be aborted: its descriptor is no other's until then.
     private var connection: Connection?
+    /// Woken when it's aborted.
+    private var waker: EventQueue.Waker?
 
     package init() {}
 
@@ -76,10 +78,18 @@ package final class HandshakeAbort: @unchecked Sendable {
         return !hasAborted
     }
 
+    /// From here on ``abort()`` wakes the client that `waker` is of, whose supply asks ``isAborted``: at once if it's aborted already.
+    func begin(waking waker: EventQueue.Waker) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.waker = waker
+        if hasAborted { waker.wake() }
+    }
+
     func end() {
         lock.lock()
         defer { lock.unlock() }
-        connection = nil
+        (connection, waker) = (nil, nil)
     }
 
     /// Has the handshake fail, now or once it begins.
@@ -88,6 +98,7 @@ package final class HandshakeAbort: @unchecked Sendable {
         defer { lock.unlock() }
         hasAborted = true
         connection?.shutDown()
+        waker?.wake()
         tell()
     }
 
@@ -105,36 +116,45 @@ package final class HandshakeAbort: @unchecked Sendable {
 /// A connection being made: whoever ends it first, the thread or a cancellation.
 private final class Connecting<Made: Sendable, Failure: Error>: Sendable {
     private enum State {
-        /// `ended` until the continuation comes, `over` once it has the result: that isn't kept here, nor by whoever calls ``end(_:)``. (The thread
-        /// may go on a while after the task does, and what the task lets go of in the meantime, a session, ends with its last reference.)
-        case idle, waiting(CheckedContinuation<Result<Made, Failure>, Never>), ended(Result<Made, Failure>), over
+        /// `over` once the task has the result: it isn't kept here then, nor by whoever calls ``end(_:)``. (The thread may go on a while after the task
+        /// does, and what the task lets go of in the meantime, a session, ends with its last reference.)
+        case idle, waiting(CheckedContinuation<Void, Never>), ended(Result<Made, Failure>), over
     }
 
     private let state = Mutex(State.idle)
 
-    func begin(_ continuation: CheckedContinuation<Result<Made, Failure>, Never>) {
-        let result: Result<Made, Failure>? = state.withLock { state in
-            if case let .ended(result) = state {
-                state = .over
-                return result
-            }
+    func begin(_ continuation: CheckedContinuation<Void, Never>) {
+        let hasEnded = state.withLock { state in
+            if case .ended = state { return true }
             state = .waiting(continuation)
-            return nil
+            return false
         }
-        if let result { continuation.resume(returning: result) }
+        if hasEnded { continuation.resume() }
     }
 
     func end(_ result: consuming Result<Made, Failure>) {
-        let continuation: CheckedContinuation<Result<Made, Failure>, Never>? = state.withLock { state in
+        let continuation: CheckedContinuation<Void, Never>? = state.withLock { state in
             switch state {
             case .idle: state = .ended(copy result)
             case let .waiting(continuation):
-                state = .over
+                state = .ended(copy result)
                 return continuation
             case .ended, .over: break
             }
             return nil
         }
-        continuation?.resume(returning: consume result)
+        // (Let go of first: the task may be done with it before this thread goes on.)
+        _ = consume result
+        continuation?.resume()
+    }
+
+    /// Once the task has been resumed. (Through the lock, not with the continuation: a task that's resumed before it has suspended goes on without anything that
+    /// ThreadSanitizer sees, which then took the thread's writes and the task's reads for a race.)
+    func takeResult() -> Result<Made, Failure> {
+        state.withLock { state in
+            guard case let .ended(result) = state else { preconditionFailure("Resumed without a result") }
+            state = .over
+            return result
+        }
     }
 }

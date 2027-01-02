@@ -1,5 +1,6 @@
 internal import Bytes
 public import BytesSockets
+internal import BytesSocketsAsync
 internal import Darwin
 public import HTTP3
 internal import Synchronization
@@ -19,7 +20,7 @@ internal import WebTransport
 /// Whoever sends does so itself: what's written is on its way when the call returns, without another thread. Only what's sent within microseconds of something else leaves
 /// a few microseconds later, with all that's written until then. What comes is taken by one task of the session's own, which wakes who waits for it. Tasks that wait take no thread, and any number of them may use a session at once.
 ///
-/// The session closes with ``close(code:message:)``, or when neither it nor a stream of it is kept any more.
+/// The session closes with ``close(code:message:until:)``, or when neither it nor a stream of it is kept any more.
 public final class AsyncWebTransport: Sendable {
     fileprivate let core: Core
     /// Which of ``WebTransportOptions/protocols`` the server chose.
@@ -97,6 +98,7 @@ public final class AsyncWebTransport: Sendable {
     /// The same, of bytes that are somewhere already.
     @discardableResult
     public func sendDatagram(_ payload: RawSpan, dropsOldest: Bool = false, until deadline: Deadline = .none) async throws(WebTransportFailure) -> Bool {
+        if Task.isCancelled { throw .cancelled }
         while true {
             let (result, turn) = core.send { ($0.client.sendDatagram(payload, dropsOldest: dropsOldest), $0.turnCount) }
             switch result {
@@ -112,6 +114,8 @@ public final class AsyncWebTransport: Sendable {
     ///
     /// - Parameter body: Gets it where it lies, and mustn't use the session: it has the session's lock.
     public func readDatagram<Value>(until deadline: Deadline = .none, _ body: (RawSpan) -> Value) async throws(WebTransportFailure) -> Value {
+        // (Though there may be one: a server that always has another would keep the task for ever. So it is with streams, and with what comes on them.)
+        if Task.isCancelled { throw .cancelled }
         while true {
             var value: Value?
             let (failure, turn) = core.withLock { core in
@@ -151,6 +155,7 @@ public final class AsyncWebTransport: Sendable {
 
     /// The next stream the server opens. Each goes to one task.
     public func acceptStream(until deadline: Deadline = .none) async throws(WebTransportFailure) -> Stream {
+        if Task.isCancelled { throw .cancelled }
         while true {
             // (Those that came before the session's end are still given.)
             let (id, failure, turn) = core.withLock { ($0.takeAccepted(), $0.client.failure, $0.turnCount) }
@@ -204,14 +209,14 @@ public final class AsyncWebTransport: Sendable {
 
     /// Ends the session, telling the server's application why. What's on its way on streams is lost: wait for the server's answers first, if they matter.
     ///
-    /// It returns when the server has got it, or at the deadline.
+    /// It returns when the server has got it, or at the deadline: in a task that was cancelled, too, which is where it's mostly called.
     ///
     /// - Parameters:
     ///   - message: At most 1,024 bytes of UTF-8; the rest is cut off.
     ///   - deadline: By when the server must have got it. In five seconds, unless it's given.
     public func close(code: UInt32 = 0, message: String = "", until deadline: Deadline? = nil) async {
         core.close(code: code, message: message, until: .closing(deadline))
-        _ = await waitUntilClosed()
+        _ = await withTaskCancellationShield { await waitUntilClosed() }
     }
 }
 
@@ -302,6 +307,7 @@ public extension AsyncWebTransport {
         ///   - isLast: Whether the stream ends with them.
         ///   - deadline: Until when to wait for room. What there was room for before goes out all the same: a stream whose write timed out has a part of the bytes.
         public func write(_ bytes: RawSpan, isLast: Bool = false, until deadline: Deadline = .none) async throws(StreamFailure) {
+            if Task.isCancelled { throw .session(.cancelled) }
             var offset = 0
             while true {
                 let (count, turn) = core.send { core -> (Int?, UInt) in
@@ -353,6 +359,7 @@ public extension AsyncWebTransport {
         /// - Returns: What `body` did; `nil` at the stream's end.
         public func read(until deadline: Deadline = .none, _ body: (RawSpan) -> Int) async throws(StreamFailure) -> Int? {
             if isRead.load(ordering: .relaxed) { return nil }
+            if Task.isCancelled { throw .session(.cancelled) }
             while true {
                 if isDrained.load(ordering: .relaxed) {
                     hasWaited.store(true, ordering: .relaxed)
@@ -475,7 +482,7 @@ private struct Sleepers {
 /// - whoever has the lock when that thread comes with something: it doesn't wait for a session, as others' are waiting for it. They take a turn once they're done;
 /// - when much comes, a task of the session's own, so that many sessions get many cores.
 private final class Core: @unchecked Sendable {
-    // (`@unchecked`: everything that changes is only used with the lock.)
+    // (`@unchecked`: everything that changes is only used with the lock. Not in a `Mutex`: a turn begins where the lock is taken and ends in another function.)
     struct StreamSleepers {
         var reader = Sleepers(), writer = Sleepers()
         /// The codes the server gave a stream up with.
@@ -790,13 +797,12 @@ private final class Core: @unchecked Sendable {
     func wait(for event: Event, since turn: UInt, until deadline: Deadline = .none) async throws(WebTransportFailure) {
         guard mayWait(until: deadline, unless: { $0.turnCount != turn }) else { throw .timedOut }
         await park(until: deadline, unless: { $0.turnCount != turn }) { self.sleepers[event.rawValue].append($0) } onCancel: { [self] in
-            withLock { core in
+            let woken = withLock { core in
                 var woken: [Sleeper] = []
                 core.sleepers[event.rawValue].move(to: &woken)
-                for sleeper in woken {
-                    sleeper.wake()
-                }
+                return woken
             }
+            for sleeper in woken { sleeper.wake() }
         }
         if Task.isCancelled { throw .cancelled }
     }
@@ -817,13 +823,12 @@ private final class Core: @unchecked Sendable {
             if isReading { self.waiting[id, default: StreamSleepers()].reader.append($0) } else { self.waiting[id, default: StreamSleepers()].writer.append($0) }
             if self.unsaid == id { self.flush() }
         } onCancel: { [self] in
-            withLock { core in
+            let woken = withLock { core in
                 var woken: [Sleeper] = []
                 if isReading { core.waiting[id]?.reader.move(to: &woken) } else { core.waiting[id]?.writer.move(to: &woken) }
-                for sleeper in woken {
-                    sleeper.wake()
-                }
+                return woken
             }
+            for sleeper in woken { sleeper.wake() }
         }
         if Task.isCancelled { throw .session(.cancelled) }
     }

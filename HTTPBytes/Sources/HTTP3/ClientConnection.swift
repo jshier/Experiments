@@ -34,7 +34,7 @@ public import HTTPBytes
 /// ```
 ///
 /// **Receiving.** ``next(in:isFinished:on:consumed:)`` takes one stream's unread bytes, however few and wherever they're cut, and
-/// says how many it's done with: all of them, once it gives ``HTTP3ClientEvent/needsMore``, unless the stream waits for QPACK's
+/// says how many it's done with (``next(in:isFinished:on:)`` takes those from a span instead): all of them, once it gives ``HTTP3ClientEvent/needsMore``, unless the stream waits for QPACK's
 /// table. A DATA frame's payload is handed out as it arrives; field sections are copied once and decoded from the copy. The
 /// events don't depend on how the bytes were cut, only `data`'s slices do. A stream that's **blocked** (its fields refer to
 /// entries the server's encoder stream hasn't brought yet) leaves its bytes where they are, so the transport's flow control
@@ -559,7 +559,23 @@ public struct HTTP3ClientConnection: ~Copyable {
 
     // MARK: - Input
 
-    /// The next event of `stream`, any the server sends on, from `bytes`, its unread bytes. Call it until it gives
+    /// The next event of `stream`, any the server sends on, from `bytes`, its unread bytes. What's done with is taken from them, also for ``HTTP3ClientEvent/needsMore``: call it
+    /// until it gives that, before turning to another stream. On a stream that was cancelled or reset, all of them are.
+    ///
+    /// - Parameter isFinished: Whether the stream ends after `bytes`. (There may be none: an end that comes alone is told by itself.)
+    /// - Throws: A connection error (``HTTP3Error/connection(_:)``, never a stream's), again at every later call: close the
+    ///   transport with its code.
+    @_lifetime(copy bytes, &self)
+    @inlinable
+    public mutating func next(in bytes: inout RawSpan, isFinished: Bool, on stream: HTTP3StreamID) throws(HTTP3Error) -> HTTP3ClientEvent {
+        let given = bytes
+        var consumed = 0
+        let event = try next(in: given, isFinished: isFinished, on: stream, consumed: &consumed)
+        bytes = given.extracting(droppingFirst: consumed)
+        return event
+    }
+
+    /// The same, for whoever has to let go of the bytes by their number. Call it until it gives
     /// ``HTTP3ClientEvent/needsMore``, each time with the bytes past those consumed, before turning to another stream.
     ///
     /// - Parameters:

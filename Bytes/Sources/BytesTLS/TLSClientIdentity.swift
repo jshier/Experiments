@@ -144,7 +144,7 @@ public struct TLSClientIdentity: Sendable {
 
 extension TLSClientHandshake {
     /// signature_algorithms' contents, or TLS 1.2's list: the schemes' values.
-    static func schemes(_ list: RawSpan) throws(TLSAlert) -> [UInt16] {
+    static func schemes(_ list: RawSpan) throws(TLSFailure) -> [UInt16] {
         guard !list.isEmpty, list.byteCount.isMultiple(of: 2) else { throw .decodeError }
         var reader = TLSMessageReader(list), schemes: [UInt16] = []
         while !reader.isAtEnd {
@@ -160,7 +160,7 @@ extension TLSClientHandshake {
     }
 
     /// CertificateVerify, with the signature of `content`.
-    static func appendCertificateVerify(_ identity: TLSClientIdentity, _ scheme: TLSSignatureScheme, for content: RawSpan, to flight: inout [UInt8]) throws(TLSAlert) {
+    static func appendCertificateVerify(_ identity: TLSClientIdentity, _ scheme: TLSSignatureScheme, for content: RawSpan, to flight: inout [UInt8]) throws(TLSFailure) {
         // (It fails only if the machine does.)
         guard let signature = try? identity.signature(for: content, scheme) else { throw .internalError }
         flight.appendMessage(.certificateVerify) { body in

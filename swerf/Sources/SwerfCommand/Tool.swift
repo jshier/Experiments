@@ -22,7 +22,11 @@ package enum SwerfTool {
     private static let terminating = [SIGINT, SIGTERM, SIGHUP]
 
     /// Runs the command line and ends the process.
-    package static func main() -> Never { _exit(run(Array(CommandLine.arguments.dropFirst()))) }
+    package static func main() -> Never {
+        // (One that's closed would be a connection, to whoever has something to say.)
+        FileIO.openStandardDescriptors()
+        _exit(run(Array(CommandLine.arguments.dropFirst())))
+    }
 
     private static func put(_ text: String, _ descriptor: Int32 = STDOUT_FILENO) { _ = FileIO.writeAll(descriptor, text.utf8Span.span.bytes) }
 

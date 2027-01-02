@@ -487,7 +487,8 @@ public struct QPACKDecoder: ~Copyable {
             let field: DecodedField
             if first & 0x40 != 0 {
                 guard index < 99 else { return fail(.invalidIndex) }
-                let entry = statics[index]
+                // (Unsafe: an unchecked read. Safe: below 99, and never negative.)
+                let entry = unsafe statics[index]
                 field = unsafe DecodedField(
                     name: entry.name, nameCount: Int(entry.nameCount), value: entry.value, valueCount: Int(entry.valueCount),
                     knownName: entry.knownName, characters: 3, status: DecodedField.field
@@ -562,7 +563,8 @@ public struct QPACKDecoder: ~Copyable {
             if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
             if nameReference == 1 {
                 guard index < 99 else { return fail(.invalidIndex) }
-                let entry = statics[index]
+                // (Unsafe: an unchecked read. Safe: below 99, and never negative.)
+                let entry = unsafe statics[index]
                 known = entry.knownName
                 unsafe name = entry.name
                 nameCount = Int(entry.nameCount)
@@ -691,7 +693,8 @@ public struct QPACKDecoder: ~Copyable {
             if index < 0 { return index == prefixIntegerTruncated ? 0 : invalid }
             if first & 0x40 != 0 {
                 guard index < 99 else { return invalid }
-                let entry = statics[index]
+                // (Unsafe: an unchecked read. Safe: below 99, and never negative.)
+                let entry = unsafe statics[index]
                 unsafe name = entry.name
                 nameCount = Int(entry.nameCount)
                 known = entry.knownName

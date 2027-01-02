@@ -1,3 +1,4 @@
+internal import Bytes
 import Darwin
 
 /// The command line as curl reads it, spelled so that the parser reads it the same way.
@@ -17,7 +18,7 @@ package enum Arguments {
         dump-header write-out max-filesize stderr max-time connect-timeout resolve connect-to unix-socket keepalive-time \
         happy-eyeballs-timeout-ms proxy proxy-user noproxy cacert tls-max retry retry-delay retry-max-time parallel-max parallel-max-host \
         time-cond etag-compare etag-save limit-rate speed-limit speed-time rate config variable netrc-file preproxy proxy-header capath crlfile pinnedpubkey \
-        interface local-port keepalive-cnt ip-tos haproxy-clientip doh-url proto proto-redir proto-default create-file-mode aws-sigv4 \
+        interface local-port keepalive-cnt ip-tos haproxy-clientip doh-url proto proto-redir proto-default create-file-mode aws-sigv4 delegation service-name proxy-service-name \
         cert key pass cert-type key-type ciphers tls13-ciphers curves sigalgs trace trace-ascii \
         proxy-cacert proxy-capath proxy-crlfile proxy-pinnedpubkey proxy-cert proxy-cert-type proxy-key proxy-key-type proxy-pass proxy-ciphers proxy-tls13-ciphers
         """
@@ -29,7 +30,7 @@ package enum Arguments {
          form-escape get:G head:I junk-session-cookies:j compressed tr-encoding path-as-is globoff:g location:L location-trusted post301 post302 post303 \
         remote-name-all remote-header-name:J create-dirs clobber skip-existing remove-on-error remote-time:R show-headers:i fail:f \
         fail-with-body fail-early raw http0.9 ignore-content-length silent:s show-error:S progress-bar:# verbose:v insecure:k retry-connrefused \
-        retry-all-errors parallel:Z parallel-immediate netrc:n netrc-optional basic digest proxy-basic proxy-digest proxy-anyauth \
+        retry-all-errors parallel:Z parallel-immediate netrc:n netrc-optional basic digest negotiate proxy-basic proxy-digest proxy-negotiate proxy-anyauth \
         proxytunnel:p suppress-connect-headers ca-native cert-status doh-cert-status follow disallow-username-in-url xattr trace-time trace-ids proxy-http2 proxy-insecure proxy-ca-native haproxy-protocol socks5-basic doh-insecure tls-earlydata
         """
     }
@@ -45,14 +46,36 @@ package enum Arguments {
     }
 
     /// Those that are on unless told otherwise, which the parser knows by their `--no-` form.
-    package static var flagNamesOnByDefault: StaticString { "styled-output progress-meter keepalive alpn tcp-nodelay sessionid" }
+    package static var flagNamesOnByDefault: StaticString { "styled-output progress-meter keepalive alpn tcp-nodelay sessionid buffer" }
     /// The rest: with no `--no-` form here, or read before the parser.
-    package static var otherNames: StaticString { "remote-name:O out-null include version:V ipv4:4 ipv6:6 no-buffer:N buffer disable:q anyauth proxy-tlsv1 help:h next::" }
+    package static var otherNames: StaticString { "remote-name:O out-null include version:V ipv4:4 ipv6:6 no-buffer:N disable:q anyauth proxy-tlsv1 help:h next::" }
     /// Those curl still takes, though they do nothing any more, and says so; and those that do nothing for what swurl speaks (other TLS libraries', other
-    /// protocols', TLS 1.0's).
+    /// protocols', TLS 1.0's), which a file of options written for several servers may have.
     package static var retiredNames: StaticString { "sslv2:2 sslv3:3 false-start npn metalink ntlm-wb egd-file random-file krb" }
     package static var idleNames: StaticString {
-        "ssl-no-revoke ssl-revoke-best-effort ssl-auto-client-cert proxy-ssl-auto-client-cert ssl-allow-beast proxy-ssl-allow-beast use-ascii:B"
+        """
+        ssl-no-revoke ssl-revoke-best-effort ssl-auto-client-cert proxy-ssl-auto-client-cert ssl-allow-beast proxy-ssl-allow-beast use-ascii:B \
+        ssl ssl-reqd ftp-pasv ftp-create-dirs ftp-skip-pasv-ip ftp-pret ftp-ssl-ccc ftp-ssl-control disable-epsv disable-eprt list-only:l append:a \
+        compressed-ssh sasl-ir mail-rcpt-allowfails tftp-no-options
+        """
+    }
+
+    /// Those among them with a value, and the letters that some have.
+    package static var idleValueNames: StaticString {
+        """
+        ftp-port ftp-method ftp-ssl-ccc-mode ftp-account ftp-alternative-to-user quote telnet-option sasl-authzid login-options mail-from mail-rcpt mail-auth \
+        tftp-blksize upload-flags pubkey hostpubmd5 hostpubsha256 knownhosts
+        """
+    }
+
+    package static var idleValueLetters: StaticString { "PQt" }
+
+    /// The options whose value is a file's name: one like an option is likely a slip.
+    private static var fileNames: StaticString {
+        """
+        cacert capath cert:E config:K crlfile dump-header:D etag-compare etag-save key netrc-file output:o proxy-cacert proxy-capath proxy-cert proxy-crlfile \
+        proxy-key stderr trace trace-ascii unix-socket upload-file:T
+        """
     }
 
     /// The options for the whole command, whichever `--next` they come after: curl's globals.
@@ -68,10 +91,20 @@ package enum Arguments {
     /// Whether an option's letter takes a value. (Bytes against one literal, here and below: this runs at every launch, where a
     /// `Set` of names, made first, or a string's characters cost more than all the rest of it.)
     fileprivate static func takesValue(letter: UInt8) -> Bool {
-        valueLetters.withUTF8Buffer { unsafe $0.contains(letter) }
+        valueLetters.withUTF8Buffer { unsafe $0.contains(letter) } || isIdleValue(letter: letter)
     }
 
-    fileprivate static func takesValue(name: Substring.UTF8View) -> Bool { find(name, in: valueNames) ?? find(name, in: proxyNames) ?? find(name, in: settledValueNames) != nil }
+    fileprivate static func isIdleValue(letter: UInt8) -> Bool { idleValueLetters.withUTF8Buffer { unsafe $0.contains(letter) } }
+
+    /// What reads an option's value, by the option's name: `nil` for none, it takes no value.
+    fileprivate enum ValueReader { case command, nobody }
+
+    fileprivate static func valueReader(of name: Substring.UTF8View) -> ValueReader? {
+        if find(name, in: valueNames) ?? find(name, in: proxyNames) ?? find(name, in: settledValueNames) != nil { return .command }
+        return find(name, in: idleValueNames) == nil ? nil : .nobody
+    }
+
+    fileprivate static func takesValue(name: Substring.UTF8View) -> Bool { valueReader(of: name) != nil }
 
     /// Finds `name` in a table of names, each between spaces: its letter there, or 0 if it has none; `nil` if it isn't there.
     fileprivate static func find(_ name: Substring.UTF8View, in table: StaticString) -> UInt8? {
@@ -99,6 +132,9 @@ package enum Arguments {
             let flag = name.dropFirst(3)
             guard let letter = find(flag, in: flagNames) else { return false }
             remove("--\(Substring(flag))", letter, from: &output)
+            // (One setting with two ways to be on, both of which either turns off.)
+            if flag.elementsEqual("fail".utf8) { remove("--fail-with-body", 0, from: &output) }
+            if flag.elementsEqual("fail-with-body".utf8) { remove("--fail", UInt8(ascii: "f"), from: &output) }
             // Neither form is the default: each is a flag to the parser.
             return !flag.elementsEqual("clobber".utf8)
         }
@@ -109,6 +145,8 @@ package enum Arguments {
         if find(name, in: versionNames) != nil { removeAll(versionNames, from: &output) }
         if find(name, in: oldestTLSNames) != nil { removeAll(oldestTLSNames, from: &output) }
         if name.elementsEqual("clobber".utf8) { remove("--no-clobber", 0, from: &output) }
+        if name.elementsEqual("fail".utf8) { remove("--fail-with-body", 0, from: &output) }
+        if name.elementsEqual("fail-with-body".utf8) { remove("--fail", UInt8(ascii: "f"), from: &output) }
         if name.elementsEqual("follow".utf8) { remove("--location", UInt8(ascii: "L"), from: &output) }
         if name.elementsEqual("location".utf8) || name.elementsEqual("location-trusted".utf8) { remove("--follow", 0, from: &output) }
         return false
@@ -141,6 +179,10 @@ package enum Arguments {
     /// The same for `--out-null`.
     static let nothing = "\u{0}out-null"
 
+    /// What a URL from a file of them (`--url @FILE`) begins with: it's taken as it is, without globs, and its output is named as by `-O` unless an `-o` is left
+    /// for it.
+    static let listed = "\u{0}"
+
     /// The options whose values are secrets, each with its letter if it has one: curl's, all that's asked about them.
     private static var secretNames: StaticString { "user:u proxy-user:U oauth2-bearer cert:E pass proxy-cert proxy-pass" }
 
@@ -148,6 +190,19 @@ package enum Arguments {
     fileprivate static func isSecret(_ option: String) -> Bool {
         let bytes = option.utf8
         return bytes.count == 2 ? has(bytes.last!, in: secretNames) : find(bytes.dropFirst(2), in: secretNames) != nil
+    }
+
+    /// A secret's option by its name: `-u` is `--user`.
+    fileprivate static func longName(ofSecret option: String) -> String {
+        guard option.utf8.count == 2 else { return option }
+        let name = secretNames.description.split(separator: " ").first { $0.utf8.count > 2 && $0.utf8.last == option.utf8.last && $0.utf8.dropLast().last == UInt8(ascii: ":") }
+        return name.map { "--\($0.dropLast(2))" } ?? option
+    }
+
+    /// Whether the value of an option, `-o` or `--output`, is a file's name.
+    fileprivate static func isFileName(_ option: String) -> Bool {
+        let bytes = option.utf8
+        return bytes.count == 2 ? has(bytes.last!, in: fileNames) : find(bytes.dropFirst(2), in: fileNames) != nil
     }
 
     /// Overwrites the secrets on the process's own command line, which any user can list (`ps`), as curl does. Called once they've been read.
@@ -206,9 +261,9 @@ package enum Arguments {
         while let argument = next {
             next = iterator.next()
             guard !argument.isEmpty else { throw ArgumentFailure("", "blank argument where content is expected") }
-            guard takesOptions, argument.utf8.first == UInt8(ascii: "-"), argument.utf8.count > 1 else {
-                reader.output.append("--url")
-                reader.output.append(argument)
+            guard takesOptions, argument.utf8.first == UInt8(ascii: "-") else {
+                reader.warnOfSlip(argument, in: nil)
+                try reader.addURL(argument, said: argument)
                 continue
             }
             if argument == "--" {
@@ -254,10 +309,13 @@ package enum Arguments {
     }
 
     /// Whether there's an option of this name, its `--no-` form included.
-    fileprivate static func isKnown(_ name: Substring.UTF8View) -> Bool {
-        if takesValue(name: name) || isIgnored(name) { return true }
+    fileprivate static func isKnown(_ name: Substring.UTF8View) -> Bool { isFlag(name) || takesValue(name: name) }
+
+    /// The same of those without a value.
+    fileprivate static func isFlag(_ name: Substring.UTF8View) -> Bool {
+        // (Likelier tables first: this runs for each of them at every launch.)
         if find(name, in: flagNames) ?? find(name, in: otherNames) ?? find(name, in: versionNames)
-            ?? find(name, in: oldestTLSNames) ?? find(name, in: flagNamesOnByDefault) != nil { return true }
+            ?? find(name, in: oldestTLSNames) ?? find(name, in: flagNamesOnByDefault) != nil || isIgnored(name) { return true }
         guard name.starts(with: "no-".utf8) else { return false }
         return name.elementsEqual("no-include".utf8) || find(name.dropFirst(3), in: flagNames) ?? find(name.dropFirst(3), in: flagNamesOnByDefault) != nil
     }
@@ -273,7 +331,12 @@ package enum Arguments {
     }
 
     fileprivate static func isIgnored(letter: UInt8) -> Bool { has(letter, in: retiredNames) || has(letter, in: idleNames) }
-    fileprivate static func isRetired(_ name: Substring.UTF8View) -> Bool { find(name.starts(with: "no-".utf8) ? name.dropFirst(3) : name, in: retiredNames) != nil }
+    static func isRetired(_ name: Substring.UTF8View) -> Bool { find(name.starts(with: "no-".utf8) ? name.dropFirst(3) : name, in: retiredNames) != nil }
+
+    /// Whether an option that's taken, by its name or its letter, does nothing.
+    static func doesNothing(_ name: Substring) -> Bool {
+        name.utf8.count == 1 ? isIgnored(letter: name.utf8.first!) || isIdleValue(letter: name.utf8.first!) : isIgnored(name.utf8) || find(name.utf8, in: idleValueNames) != nil
+    }
 
     fileprivate static func isGlobal(letter: UInt8) -> Bool { has(letter, in: globalNames) }
     fileprivate static func isGlobal(_ name: Substring.UTF8View) -> Bool {
@@ -296,7 +359,7 @@ package enum Arguments {
     fileprivate static func check(_ option: String, _ name: Substring.UTF8View, _ value: String) throws(ArgumentFailure) {
         guard value.isEmpty else { return }
         switch String(Substring(name)) {
-        case "cacert", "capath", "pinnedpubkey", "interface", "proto-default", "X", "request", "url", "o", "output", "T", "upload-file", "D", "dump-header", "unix-socket", "etag-compare", "etag-save", "E", "cert", "key", "proxy-cacert", "proxy-capath", "proxy-pinnedpubkey", "proxy-cert", "proxy-key", "haproxy-clientip", "ciphers", "tls13-ciphers", "curves", "sigalgs", "proxy-ciphers", "proxy-tls13-ciphers", "trace", "trace-ascii":
+        case "cacert", "capath", "pinnedpubkey", "interface", "proto-default", "X", "request", "url", "o", "output", "D", "dump-header", "unix-socket", "etag-compare", "etag-save", "E", "cert", "key", "proxy-cacert", "proxy-capath", "proxy-pinnedpubkey", "proxy-cert", "proxy-key", "haproxy-clientip", "ciphers", "tls13-ciphers", "curves", "sigalgs", "proxy-ciphers", "proxy-tls13-ciphers", "trace", "trace-ascii":
             throw ArgumentFailure(option, "blank argument where content is expected")
         default: break
         }
@@ -307,12 +370,20 @@ package enum Arguments {
 package struct ArgumentFailure: Error, Sendable {
     package var option: String
     package var reason: String
+    /// It's no failure: help was asked for, about this, or nothing in particular if it's empty. (Whatever follows isn't read.)
+    package var helpSubject: String?
     /// The exit code: curl's for a file that can't be read is its own.
     package var code: Int32 { reason == "error encountered when reading a file" ? 26 : 2 }
 
     package init(_ option: String, _ reason: String) {
         self.option = option
         self.reason = reason
+    }
+
+    static func help(_ subject: String?) -> Self {
+        var help = Self("--help", "")
+        help.helpSubject = subject ?? ""
+        return help
     }
 }
 
@@ -376,12 +447,13 @@ private struct ArgumentReader {
             name = name[..<equals]
             isSeparate = false
         }
-        guard Arguments.takesValue(name: name) else {
+        guard let valueReader = Arguments.valueReader(of: name) else {
+            if name.elementsEqual("help".utf8), !expands { throw .help(value) }
             if expands, value != nil { throw ArgumentFailure(argument, Arguments.isKnown(name) ? "variable expansion failure" : "is unknown") }
             if name.starts(with: "no-".utf8), !Arguments.isKnown(name), Arguments.isKnown(name.dropFirst(3)) {
                 throw ArgumentFailure(argument, "the given option cannot be reversed with a --no- prefix")
             }
-            guard Arguments.isKnown(name) else { throw ArgumentFailure(argument, "is unknown") }
+            guard Arguments.isFlag(name) else { throw ArgumentFailure(argument, "is unknown") }
             if name.elementsEqual("next".utf8) { try startOperation(argument, depth: depth) } else { readFlag(name) }
             return false
         }
@@ -389,7 +461,9 @@ private struct ArgumentReader {
         if expands {
             do { value = try variables.expanding(value, messages) } catch { throw ArgumentFailure(argument, "variable expansion failure") }
         }
-        try readValue(value, of: "--\(Substring(name))", said: argument, depth: depth)
+        let option = "--\(Substring(name))"
+        warnOfSlip(value, in: option)
+        if valueReader == .command { try readValue(value, of: option, said: argument, depth: depth) }
         return isSeparate
     }
 
@@ -434,6 +508,7 @@ private struct ArgumentReader {
     /// Letters, the last of which may have its value right after it.
     private mutating func readLetters(_ argument: String, value: String?, depth: Int) throws(ArgumentFailure) -> Bool {
         var rest = argument.utf8.dropFirst(), verbosity = 0
+        if rest.isEmpty { throw ArgumentFailure(argument, "is unknown") }
         while let byte = rest.popFirst() {
             if byte == UInt8(ascii: "O") {
                 output.append("--output")
@@ -443,14 +518,17 @@ private struct ArgumentReader {
             if byte == UInt8(ascii: "0") { Arguments.removeAll(Arguments.versionNames, from: &output) }
             if byte == UInt8(ascii: "1") { Arguments.removeAll(Arguments.oldestTLSNames, from: &output) }
             if byte == UInt8(ascii: "L") { Arguments.remove("--follow", 0, from: &output) }
+            if byte == UInt8(ascii: "f") { Arguments.remove("--fail-with-body", 0, from: &output) }
             // (A letter beyond ASCII is several bytes, none of them an option's.)
             let option = String(decoding: [UInt8(ascii: "-"), byte], as: UTF8.self)
             guard Arguments.takesValue(letter: byte) else {
                 guard Arguments.isKnown(letter: byte) else { throw ArgumentFailure(argument, "is unknown") }
                 if byte == UInt8(ascii: ":") {
                     try startOperation(argument, depth: depth)
+                } else if byte == UInt8(ascii: "h") {
+                    throw .help(rest.isEmpty ? value : nil)
                 } else if Arguments.isIgnored(letter: byte) {
-                    if byte != UInt8(ascii: "B") { warnOfRetired(byte == UInt8(ascii: "2") ? "sslv2" : "sslv3") }
+                    if byte == UInt8(ascii: "2") || byte == UInt8(ascii: "3") { warnOfRetired(byte == UInt8(ascii: "2") ? "sslv2" : "sslv3") }
                 } else if byte == UInt8(ascii: "v") {
                     verbosity += 1
                     beVerbose(verbosity)
@@ -461,16 +539,50 @@ private struct ArgumentReader {
                 }
                 continue
             }
-            guard rest.isEmpty else {
-                try readValue(String(Substring(rest)), of: option, said: argument, depth: depth)
-                return false
-            }
-            guard let value else { throw ArgumentFailure(argument, "requires parameter") }
-            try readValue(value, of: option, said: argument, depth: depth)
-            return true
+            guard let value = rest.isEmpty ? value : String(Substring(rest)) else { throw ArgumentFailure(argument, "requires parameter") }
+            warnOfSlip(value, in: option)
+            if !Arguments.isIdleValue(letter: byte) { try readValue(value, of: option, said: argument, depth: depth) }
+            return rest.isEmpty
         }
         return false
     }
+
+    /// Warns, as curl does, of a value that begins with a dash or a quote that came from a typeset page, and of a file's name that looks like an option.
+    ///
+    /// - Parameter option: `nil` for a URL by itself.
+    func warnOfSlip(_ value: String, in option: String?) {
+        switch value.utf8.first {
+        case UInt8(ascii: "-"):
+            guard value.utf8.count > 1, let option, Arguments.isFileName(option) else { return }
+            messages.warning("The filename argument '\(value)' looks like a flag.")
+        case 0xE2:
+            // U+2000 to U+203F: dashes, quotes, blanks.
+            guard value.utf8.dropFirst().first == 0x80 else { return }
+            // (A secret isn't shown.)
+            let name = option.flatMap { Arguments.isSecret($0) ? Arguments.longName(ofSecret: $0) : nil }
+            messages.warning("The argument \(name.map { "to \($0)" } ?? "'\(value)'") starts with a Unicode character. Maybe ASCII was intended?")
+        default: return
+        }
+    }
+
+    /// Adds a URL, or for `@FILE` those in a file, one on a line: but empty lines and comments, and without the blanks around one.
+    mutating func addURL(_ value: String, said argument: String) throws(ArgumentFailure) {
+        guard value.utf8.first == UInt8(ascii: "@") else {
+            output.append("--url")
+            return Arguments.append(value, to: &output)
+        }
+        willReadFile()
+        guard let text = text(of: Array(value.commandLineBytes.dropFirst())) else { throw ArgumentFailure(argument, "error encountered when reading a file") }
+        for line in text.split(separator: 0x0A) {
+            let line = line.drop(while: \.isASCIIWhitespace)
+            guard let first = line.first, first != UInt8(ascii: "#"), let end = line.lastIndex(where: { !$0.isASCIIWhitespace }) else { continue }
+            output.append("--url")
+            output.append(Arguments.listed + CommandLineText.string(line[...end]))
+        }
+    }
+
+    /// A file's bytes, `-` being standard input. (A folder is a file with nothing in it, to curl.)
+    private func text(of path: [UInt8]) -> [UInt8]? { contents(of: path) ?? (!path.contains(0) && errno == EISDIR ? [] : nil) }
 
     private func warnOfRetired(_ name: some StringProtocol) { warnOfRetired(Substring(name).utf8) }
     private func warnOfRetired(_ name: Substring.UTF8View) {
@@ -522,7 +634,13 @@ private struct ArgumentReader {
                 messages.problem("Max config file recursion level reached (\(Self.maximumDepth))")
                 throw ArgumentFailure(argument, "is badly used here")
             }
-            do { try readFile(value, depth: depth + 1) } catch { throw ArgumentFailure(argument, error.reason == "is unknown" ? "found an unknown config option" : error.reason) }
+            do { try readFile(value, depth: depth + 1) } catch {
+                if error.helpSubject != nil { throw error }
+                throw ArgumentFailure(argument, error.reason == "is unknown" ? "found an unknown config option" : error.reason)
+            }
+        case "--url":
+            try Arguments.check(argument, option.utf8.dropFirst(2), value)
+            try addURL(value, said: argument)
         case "--variable":
             willReadFile()
             if let reason = variables.set(value, messages) { throw ArgumentFailure(argument, reason) }
@@ -551,10 +669,9 @@ private struct ArgumentReader {
 
     /// The options in a file, each on a line of its own.
     private mutating func readFile(_ path: String, depth: Int) throws(ArgumentFailure) {
-        let isStandardInput = path == "-", name = isStandardInput ? "<stdin>" : path, bytes = [UInt8](path.utf8)
-        // (A folder is a file with nothing in it, to curl.)
+        let isStandardInput = path == "-", name = isStandardInput ? "<stdin>" : path
         willReadFile()
-        guard let text = contents(of: bytes) ?? (!bytes.contains(0) && errno == EISDIR ? [] : nil) else {
+        guard let text = text(of: path.commandLineBytes) else {
             messages.problem("cannot read config from '\(name)'")
             throw ArgumentFailure(path, "error encountered when reading a file")
         }
@@ -570,6 +687,7 @@ private struct ArgumentReader {
                 let isUsed = try read(line.option, value: line.value, depth: depth)
                 if !isUsed, let value = line.value, !value.isEmpty { throw ArgumentFailure(line.option, "had unsupported trailing garbage") }
             } catch {
+                if error.helpSubject != nil { throw error }
                 messages.problem("\(place) config file option '\(line.option)' \(error.reason)")
                 if error.code == 26 { messages.problem("cannot read config from '\(name)'") }
                 throw error

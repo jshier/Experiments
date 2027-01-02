@@ -9517,7 +9517,7 @@ and the compressed stream has to end exactly there:
 
 ```swift
 // From HTTPBodyDecoder's documentation.
-var body = try HTTPBodyDecoder(framing: try framing.requestBody(version: line.version), contentEncoding: encoding)
+var body = try HTTPBodyDecoder(framing: try framing.requestBody(version: line.version, method: method), contentEncoding: encoding)
 let progress = try body.transform(unread, into: &output, flush: .none)
 ```
 <!-- src: HTTPBytes/Sources/HTTPPayload/BodyDecoder.swift doc comment (the example is its own) and HTTPBytes/RESULTS.md "HTTPBodyDecoder … finishes only at the framing's end, requires the coded stream to end exactly there (`malformed` for bytes after it or a stream cut short), and hands chunk slices straight to the content decoder (no buffer)" -->

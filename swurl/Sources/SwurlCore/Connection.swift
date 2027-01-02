@@ -19,7 +19,9 @@ enum SocketFailure: Error {
 
 /// Whom a connection leads to: what makes it usable for another request.
 struct Route: Equatable {
-    var host: [UInt8], port: UInt16, unixSocketPath: [UInt8]
+    var host: [UInt8], port: UInt16
+    /// What else the user said of where it leads: this machine's end, what the other is told of who's asking, a socket in place of an address.
+    var way: ConnectionOptions.Way
     /// With TLS, the name the server proved to be: a connection made for one name isn't used for another, even at the same address.
     /// `nil` without.
     var securedName: [UInt8]?
@@ -29,8 +31,6 @@ struct Route: Equatable {
     var tunnelCredentials: Credentials?, tunnelFields: [UInt8] = []
     /// It's a proxy that's asked for other servers' URLs.
     var isProxy = false
-    /// This machine's end, if it was chosen, and what it was told of who's asking.
-    var localEnd: LocalEnd?, announcement: ClientAnnouncement?
     /// How an `https` proxy was judged and told who's there, as ``tls`` for the server.
     var proxyTLS: TLSOptions?
     /// The SOCKS proxy it goes through first, if any, and as whom.
@@ -42,6 +42,14 @@ struct Route: Equatable {
     var isHTTP3 = false
     /// HTTP/2 without TLS or a word before (`--http2-prior-knowledge`): what's spoken on it for as long as it lives.
     var assumesHTTP2 = false
+
+    /// How TLS is to be with its server.
+    ///
+    /// - Precondition: It has TLS.
+    var security: TLSOptions {
+        guard let tls else { preconditionFailure("There's no TLS on this route") }
+        return tls.wrappedValue
+    }
 
     /// Whether both lead to one server, whatever is on the way: the end of a tunnel counts, not the proxy.
     func hasSameEnd(as other: Route) -> Bool { tunnel == other.tunnel && (!tunnel.isEmpty || host == other.host && port == other.port) }
@@ -60,6 +68,11 @@ package final class Connection {
     var received: ByteBuffer
     /// Whom it leads to.
     let route: Route
+
+    /// What else was asked of it when it was made (`-4`, `-6`, `--ip-tos`). Apart from ``route``, which sessions, sockets, and a host's limits go by: to those it's all the same.
+    let terms: ConnectionOptions.Terms
+    /// Whether the server, or the proxy, was shown by Negotiate who's asking. Some take that for the connection's and everything that comes on it, so nothing does that isn't to be asked in the user's name.
+    var isNegotiated = (server: false, proxy: false)
 
     /// Which of its client's it is, from 0.
     var number = 0
@@ -106,8 +119,9 @@ package final class Connection {
     /// The buffer's size at first: a small response, head and body, in one read and one allocation malloc keeps at hand.
     static let initialCapacity = 16 << 10
 
-    init(descriptor: Int32, isNonblocking: Bool, route: Route, line: SocketLine? = nil) {
+    init(descriptor: Int32, isNonblocking: Bool, route: Route, terms: ConnectionOptions.Terms, line: SocketLine? = nil) {
         self.route = route
+        self.terms = terms
         self.line = line
         self.descriptor = descriptor
         self.isNonblocking = isNonblocking
@@ -310,7 +324,7 @@ extension Connection {
             let address = addresses[0]
             let descriptor = try open(address, options)
             if address.connect(descriptor) || errno == EINTR && finishConnecting(descriptor) == 0 {
-                return Connection(descriptor: descriptor, isNonblocking: false, route: route)
+                return Connection(descriptor: descriptor, isNonblocking: false, route: route, terms: options.terms)
             }
             let error = errno
             close(descriptor)

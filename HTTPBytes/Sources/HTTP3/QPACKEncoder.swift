@@ -462,12 +462,13 @@ public struct QPACKEncoder: ~Copyable {
         // A whole match in the static table: the name's entries, by their chain.
         if !neverIndexed, staticIndex != none {
             var position = staticIndex
+            // (Unsafe: unchecked reads. Safe: the table's own indexes, until it says there's none.)
             repeat {
-                let entry = statics[position]
+                let entry = unsafe statics[position]
                 if Int(entry.valueCount) == valueCount, unsafe equalBytes(entry.value, value, valueCount) {
                     return lines.integer(position, mask: 0x3F, flags: 0xC0)
                 }
-                position = statics.next(afterIndex: position)
+                position = unsafe statics.next(afterIndex: position)
             } while position != none
         }
         guard state.usesTable else {

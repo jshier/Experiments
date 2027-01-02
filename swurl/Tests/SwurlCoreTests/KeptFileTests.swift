@@ -9,7 +9,7 @@ struct KeptFileTests {
     private static let now = 1_800_000_000
 
     private static func receive(_ field: String, into jar: inout CookieJar) {
-        jar.receive(setCookie: Array(field.utf8).span.bytes, host: Array("a.test".utf8).span.bytes, path: Array("/".utf8).span.bytes, isSecure: true, now: now)
+        jar.receive(setCookie: Array(field.utf8).span.bytes, host: Array("a.test".utf8).span.bytes, path: Array("/".utf8).span.bytes, isSecure: true, isProxied: false, now: now)
     }
 
     private final class Folder {

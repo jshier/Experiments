@@ -660,7 +660,7 @@ public enum P521 {
         /// A random key from the system's secure generator.
         public init() {
             self = erasingDeadStack {
-                var generator = SystemRandomNumberGenerator()
+                var generator = SystemGenerator()
                 return Self(using: &generator)
             }
         }

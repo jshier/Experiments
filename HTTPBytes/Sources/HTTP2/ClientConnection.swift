@@ -12,7 +12,7 @@ public import HTTPBytes
 ///     while connection.hasOutput { … }              // send `segment(at:)`s, then `didSend(_:)`
 ///     receive(into: &buffer)                        // the end of the stream before `.end` is a truncated response
 ///     while true {
-///         var consumed = 0
+///         var consumed = 0                          // (bytes that don't move have `next(in: &bytes)`, which keeps no count)
 ///         switch try connection.next(in: buffer.unread, consumed: &consumed) {
 ///         case .head(_, let status): …
 ///         case .field(_, let field): …
@@ -27,7 +27,7 @@ public import HTTPBytes
 /// }
 /// ```
 ///
-/// **Receiving.** ``next(in:consumed:)`` takes the unread bytes, however few, and says how many it's done with. A DATA
+/// **Receiving.** ``next(in:)`` takes what it's done with from the unread bytes, however few they are; ``next(in:consumed:)`` says how many that is. A DATA
 /// frame's payload is handed out as it arrives; other frames must arrive whole, so the buffer needs
 /// ``minimumReceiveCapacity``. Header blocks are copied once and decoded from the copy, so nothing depends on the
 /// caller's bytes staying where they were between calls. The events don't depend on how the bytes were cut, only `data`'s
@@ -631,7 +631,22 @@ public struct HTTP2ClientConnection: ~Copyable {
 
     // MARK: - Input
 
-    /// The next event in `bytes`, the unread bytes received. Call it until it gives ``HTTP2ClientEvent/needsMore``, each time
+    /// The next event in `bytes`, the unread bytes received. What's done with is taken from them, also for ``HTTP2ClientEvent/needsMore``: call it until it gives that, and with what's
+    /// left and more after it then.
+    ///
+    /// - Throws: A connection error (``HTTP2Error/connection(_:)``, never a stream's), again at every later call. GOAWAY waits
+    ///   to be sent.
+    @_lifetime(copy bytes, &self)
+    @inlinable
+    public mutating func next(in bytes: inout RawSpan) throws(HTTP2Error) -> HTTP2ClientEvent {
+        let given = bytes
+        var consumed = 0
+        let event = try next(in: given, consumed: &consumed)
+        bytes = given.extracting(droppingFirst: consumed)
+        return event
+    }
+
+    /// The next event in `bytes`, the unread bytes received, for whoever has to let go of them by their number. Call it until it gives ``HTTP2ClientEvent/needsMore``, each time
     /// with the bytes past those consumed.
     ///
     /// - Parameter consumed: Set to how many bytes are done with, once the event has been used (its views may be of them).

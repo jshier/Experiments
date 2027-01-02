@@ -49,7 +49,7 @@ struct DescriptorsTests {
     @Test func `a call's end`() throws {
         let call = try #require(BlockingCall { 7 })
         #expect(Self.isClosedOnExec(call.descriptor))
-        #expect(waitUntilReady(call.descriptor, for: Int16(POLLIN), .none) != 0 && call.result == 7)
+        #expect(waitUntilReady(call.descriptor, for: Int16(POLLIN), .none) != 0 && call.takeResult() == 7)
     }
 
     @Test func `errno says why not`() {

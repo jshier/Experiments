@@ -128,7 +128,7 @@ struct ChainValidityTests {
         let chain = [server] + deadEnds + [middle(by: "root", World.rootKey, start: "260101000000Z", end: "310101000000Z")]
         let verifier = try CertificateVerifier(trustStore: TrustStore(der: [root])), host = Array("a.test".utf8)
         // 2026-03-01 to 2030-01-01, the root's.
-        #expect(try verifier.verify(chain: chain, host: host.span.bytes, unixTime: time) == 1_772_323_200...1_893_456_000)
+        #expect(try verifier.verify(chain: chain, host: host.span.bytes, unixTime: time).validity == 1_772_323_200...1_893_456_000)
     }
 }
 

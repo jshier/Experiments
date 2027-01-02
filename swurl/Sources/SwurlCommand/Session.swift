@@ -24,23 +24,28 @@ final class Session {
     private var lastStart: UInt64 = 0
     /// How many URLs there were, in the commands before this one too.
     private var number = 0
+    /// (One for every command of the line, whose transfers may overlap.)
+    private let transferNumbers: TransferNumbers
     private var manners = Manners()
     /// (Read from the options once, as ``Manners`` are.)
     private var keptFiles: (hosts: KeptFile?, alternatives: KeptFile?, jar: KeptFile?)
     /// A terminal takes the body when there's no `-o`; `nil` until asked.
     private var standardOutputIsTerminal: Bool?
+    /// The options ask for what can't be, which was found out before a transfer began: it's as true of the URLs after it.
+    private var hasMistake = false
 
     /// - Parameter previous: The one before `--next`: its connections and cookies are used on.
     init(_ options: Swurl, _ messages: Messages, after previous: Session?) throws(TransferError) {
         self.options = options
         self.messages = messages
-        client = previous?.client ?? Client()
+        client = previous?.client ?? Client(context: ConnectionContext(keyLog: Self.environment("SSLKEYLOGFILE").map { KeyLogFile($0).write }))
         lastStart = previous?.lastStart ?? 0
         number = previous?.number ?? 0
+        transferNumbers = previous?.transferNumbers ?? TransferNumbers()
         try prepareRequest()
         try prepareConnection()
         if let writeOut = options.writeOut {
-            var bytes = [UInt8](writeOut.utf8)
+            var bytes = writeOut.commandLineBytes
             if bytes.first == UInt8(ascii: "@") {
                 guard let read = contents(of: Array(bytes.dropFirst())) else { throw unreadable("-w", String(writeOut.dropFirst())) }
                 // One line, however it's written.
@@ -53,7 +58,7 @@ final class Session {
             case "-": headerDescriptor = STDOUT_FILENO
             case "%": headerDescriptor = STDERR_FILENO
             default:
-                let bytes = [UInt8](path.utf8)
+                let bytes = path.commandLineBytes
                 if options.createDirectories, !createDirectories(of: bytes) { throw TransferError(.writeError, "Failed to open \(path)") }
                 headerDescriptor = FileIO.open(bytes, O_WRONLY | O_CREAT | O_TRUNC)
                 guard headerDescriptor >= 0 else {
@@ -65,12 +70,32 @@ final class Session {
         manners = Manners(options)
         manners.settings.timeCondition = timeCondition
         manners.settings.headerDescriptor = headerDescriptor
-        keptFiles.hosts = options.hsts.map { KeptFile(path: [UInt8]($0.utf8)) }
-        keptFiles.alternatives = options.alternativeServices.last.map { KeptFile(path: [UInt8]($0.utf8)) }
-        keptFiles.jar = options.cookieJar.map { KeptFile(path: [UInt8]($0.utf8), writesDash: true) }
+        keptFiles.hosts = options.hsts.map { KeptFile(path: $0.commandLineBytes) }
+        keptFiles.alternatives = options.alternativeServices.last.map { KeptFile(path: $0.commandLineBytes) }
+        keptFiles.jar = options.cookieJar.map { KeptFile(path: $0.commandLineBytes, writesDash: true) }
         transfer.wantsHeadText = manners.settings.showsHeaders || headerDescriptor >= 0 || messages.trace != nil
         transfer.wantsAddresses = messages.isVerbose || format != nil
         transfer.wantsDetails = format != nil || manners.setsAttributes
+        transfer.wantsCertificates = messages.trace != nil || format.map(WriteOut.needsCertificates) ?? false
+    }
+
+    /// `%{xfer_id}`, and the first number of `--trace-ids`: every try has its own, from 0.
+    private final class TransferNumbers {
+        private var next = 0
+
+        func take() -> Int {
+            defer { next += 1 }
+            return next
+        }
+
+        /// The last one wasn't a transfer after all.
+        func giveBack() { next -= 1 }
+    }
+
+    /// Another try, or the first.
+    func number(_ item: inout Item, _ trace: Trace?) {
+        item.transferNumber = transferNumbers.take()
+        trace?.transferNumber = item.transferNumber
     }
 
     /// What the options say of each transfer, read once. (There are 3.5 KB of them, with a hundred references and each in a wrapper of the parser's: a
@@ -89,12 +114,13 @@ final class Session {
         init() {}
 
         init(_ options: borrowing Swurl) {
-            settings.directory = options.outputDirectory.map { [UInt8]($0.utf8) + [UInt8(ascii: "/")] } ?? []
+            settings.directory = options.outputDirectory.map { $0.commandLineBytes + [UInt8(ascii: "/")] } ?? []
             settings.showsHeaders = options.showHeaders || options.head
             settings.hidesConnectHeaders = options.suppressConnectHeaders
             settings.asksForRange = options.range != nil
             settings.savesETag = options.etagSave != nil
-            settings.failsOnError = options.fail && !options.failWithBody
+            // (Of the two the last given is left.)
+            settings.failsOnError = options.fail
             settings.createsDirectories = options.createDirectories
             settings.clobbers = options.clobber ? true : options.noClobber ? false : nil
             settings.keepsLastModified = options.remoteTime
@@ -116,7 +142,7 @@ final class Session {
             retryDelay = options.retryDelay?.nanoseconds ?? 0
             retryTime = options.retryMaxTime?.nanoseconds ?? 0
             continueAt = options.continueAt
-            etagSave = options.etagSave.map { [UInt8]($0.utf8) }
+            etagSave = options.etagSave.map(\.commandLineBytes)
             defaultScheme = options.defaultScheme.map { [UInt8]("\($0)://".utf8) }
             if options.pathAsIs { parsing = .pathAsIs }
         }
@@ -150,7 +176,7 @@ final class Session {
             (options.netrcFile, "--netrc-file"), (options.caCertificates, "--cacert"), (options.proxyCACertificates, "--proxy-cacert"),
             (options.revocationLists, "--crlfile"), (options.proxyRevocationLists, "--proxy-crlfile"),
         ] {
-            guard let path, !FileIO.exists([UInt8](path.utf8)) else { continue }
+            guard let path, !FileIO.exists(path.commandLineBytes) else { continue }
             messages.problem("The file '\(path)' provided to \(option) does not exist")
             throw usage("option \(option): is badly used here")
         }
@@ -186,13 +212,13 @@ final class Session {
         if let path = options.hsts {
             // One list for a command, whose files all add to it.
             if client.strictHosts == nil { client.strictHosts = StrictHosts() }
-            client.strictHosts!.load(path: [UInt8](path.utf8))
+            client.strictHosts!.load(path: path.commandLineBytes)
         }
         transfer.strictHosts = client.strictHosts
         // (Of several files the last alone, as curl does whatever its manual says.)
         if let path = options.alternativeServices.last {
             if client.alternatives == nil { client.alternatives = AlternativeServices() }
-            client.alternatives!.load(path: [UInt8](path.utf8))
+            client.alternatives!.load(path: path.commandLineBytes)
         }
         // (Unlike --hsts's list, not for the commands after --next that don't say so.)
         transfer.alternatives = options.alternativeServices.isEmpty ? nil : client.alternatives
@@ -212,43 +238,47 @@ final class Session {
         transfer.redirects.keepsPost303 = options.post303
 
         var request = RequestOptions()
-        request.userAgent = [UInt8]((options.userAgent ?? "swurl/\(SwurlVersion.version)").utf8)
+        request.userAgent = (options.userAgent ?? "swurl/\(SwurlVersion.version)").commandLineBytes
         if options.version == .http1_0 { request.version = .http1_0 }
         request.acceptsCompression = options.compressed
         request.acceptsTransferCompression = options.transferCompressed
-        if let method = options.request { request.customMethod = [UInt8](method.utf8) }
-        if let target = options.requestTarget { request.target = [UInt8](target.utf8) }
+        if let method = options.request { request.customMethod = method.commandLineBytes }
+        if let target = options.requestTarget { request.target = target.commandLineBytes }
         if let timeout = options.expectTimeout { request.expectTimeout = .nanoseconds(timeout.nanoseconds) }
         if let referer = options.referer {
-            var bytes = [UInt8](referer.utf8)
+            var bytes = referer.commandLineBytes
             if referer.hasSuffix(";auto") {
                 request.refersAutomatically = true
                 bytes.removeLast(5)
             }
             request.referer = bytes
         }
+        warn(of: options.headers, "HTTP")
+        warn(of: options.proxyHeaders, "proxy")
         for line in options.headers { try addHeader(line, "-H", to: &request.headers) }
         try prepareCookies(&request)
         // A token comes before a name and password.
-        if let bearer = options.bearer, !bearer.isEmpty { request.bearer = SecretBytes(bearer) }
+        if let bearer = options.bearer, !bearer.isEmpty { request.bearer = SecretBytes(commandLine: bearer) }
         if let user = options.user, user != ":" { request.credentials = try credentials(user, whose: "host") }
-        request.signing = options.signing.map { [UInt8]($0.utf8) }
+        request.signing = options.signing.map(\.commandLineBytes)
+        request.negotiation = negotiation(options.serviceName)
         if options.anyAuthentication {
-            request.schemes = .any
+            request.schemes = [.any, .negotiate]
         } else {
             var schemes: AuthenticationSchemes = options.basic ? .basic : []
             if options.digest { schemes.insert(.digest) }
             if options.bearer != nil { schemes.insert(.bearer) }
+            if options.negotiate { schemes.insert(.negotiate) }
             // (Signed, it says who asks already.)
             if options.signing != nil { request.schemes = [] } else if !schemes.isEmpty { request.schemes = schemes }
         }
         if options.netrc || options.netrcOptional || options.netrcFile != nil {
-            let path = options.netrcFile.map { [UInt8]($0.utf8) } ?? Self.environment("NETRC") ?? (Self.environment("HOME") ?? []) + [UInt8]("/.netrc".utf8)
+            let path = options.netrcFile.map(\.commandLineBytes) ?? Self.environment("NETRC") ?? (Self.environment("HOME") ?? []) + [UInt8]("/.netrc".utf8)
             request.netrc = NetrcOptions(path: path, isOptional: options.netrcOptional)
         }
         if let range = options.range {
             // A start alone is to the end (curl warns, and does as it's meant).
-            request.range = [UInt8](range.utf8)
+            request.range = range.commandLineBytes
             if !range.utf8.contains(UInt8(ascii: "-")) {
                 messages.warning("A specified range MUST include at least one dash (-). Appending one for you")
                 request.range.append(UInt8(ascii: "-"))
@@ -258,16 +288,29 @@ final class Session {
         if let path = options.etagCompare { prepareETag(path, &request) }
         for value in options.urlQuery {
             var data = QueryData()
-            do { try data.append([UInt8](value.utf8)) } catch { throw unreadable("--url-query", error.path) }
+            do { try data.append(value.commandLineBytes) } catch { throw unreadable("--url-query", error.path) }
             append(data.bytes ?? [], toQuery: &query)
         }
         try prepareBody(&request)
         transfer.request = request
     }
 
+    /// - Parameter name: The service's.
+    private func negotiation(_ name: String?) -> NegotiationOptions {
+        var negotiation = NegotiationOptions()
+        if let name { negotiation.serviceName = name.commandLineBytes }
+        switch options.delegation?.lowercased() {
+        case nil, "none": break
+        case "policy": negotiation.delegation = .byPolicy
+        case "always": negotiation.delegation = .always
+        default: messages.warning("unrecognized delegation method '\(options.delegation!)', using none")
+        }
+        return negotiation
+    }
+
     /// `-z`: a date, or a file whose date it is.
     private func prepareCondition(_ text: String, _ request: inout RequestOptions) {
-        var bytes = [UInt8](text.utf8), wantsOlder = false, isExact = false
+        var bytes = text.commandLineBytes, wantsOlder = false, isExact = false
         switch bytes.first {
         case UInt8(ascii: "+"): bytes.removeFirst()
         case UInt8(ascii: "-"):
@@ -297,7 +340,7 @@ final class Session {
 
     /// `--etag-compare`: the file's text, without its line ends, or an empty ETag, which nothing has.
     private func prepareETag(_ path: String, _ request: inout RequestOptions) {
-        let read = contents(of: [UInt8](path.utf8))
+        let read = contents(of: path.commandLineBytes)
         if read == nil { messages.warning("Failed to open \(path): \(String(systemError: errno))") }
         let text = read ?? [], tag = text.isEmpty ? [0x22, 0x22] : text.filter { $0 != 0x0A && $0 != 0x0D && $0 != 0 }
         request.headers.append(CustomHeader([UInt8]("If-None-Match: ".utf8) + tag)!)
@@ -315,20 +358,27 @@ final class Session {
         return TransferError(.readError, "")
     }
 
+    /// A header without a colon isn't sent, which whoever wrote it may not know.
+    private func warn(of headers: [String], _ kind: StaticString) {
+        for text in headers where text.utf8.first != UInt8(ascii: "@") && !text.utf8.contains(where: { $0 == UInt8(ascii: ":") || $0 == UInt8(ascii: ";") }) {
+            messages.warning("The provided \(kind) header '\(text)' does not look like a header?")
+        }
+    }
+
     private func addHeader(_ text: String, _ option: String, to headers: inout [CustomHeader]) throws(TransferError) {
-        let line = [UInt8](text.utf8)
+        let line = text.commandLineBytes
+        /// (A line that begins with its colon has no name, and isn't sent.)
+        func add(_ line: [UInt8]) { if let header = CustomHeader(line), header.nameByteCount > 0 { headers.append(header) } }
         guard line.first == UInt8(ascii: "@") else {
-            if let header = CustomHeader(line) { headers.append(header) }
-            return
+            return add(line)
         }
         guard let text = contents(of: Array(line.dropFirst())) else {
-            throw unreadable(option, String(decoding: line.dropFirst(), as: UTF8.self))
+            throw unreadable(option, CommandLineText.string(line.dropFirst()))
         }
         for var line in text.split(separator: 0x0A) {
             if line.last == 0x0D { line.removeLast() }
             // Comments, as in curl's files.
-            guard line.first != UInt8(ascii: "#"), let header = CustomHeader(Array(line)) else { continue }
-            headers.append(header)
+            if line.first != UInt8(ascii: "#") { add(Array(line)) }
         }
     }
 
@@ -337,15 +387,17 @@ final class Session {
             // Without a `=` it names a file of cookies.
             guard value.utf8.contains(UInt8(ascii: "=")) else {
                 if client.jar == nil { client.jar = CookieJar(dropsSessionCookies: options.junkSessionCookies) }
-                if client.jar!.load(path: [UInt8](value.utf8), now: Int(Timestamp.now.seconds)) != .loaded, messages.isVerbose {
+                if client.jar!.load(path: value.commandLineBytes, now: Int(Timestamp.now.seconds)) != .loaded, messages.isVerbose {
                     messages.trace?.note("WARNING: failed to open cookie file \"\(value)\"")
                 }
                 continue
             }
             if !request.cookies.isEmpty { request.cookies.append(contentsOf: "; ".utf8) }
-            request.cookies.append(contentsOf: value.utf8)
+            request.cookies.append(contentsOf: value.commandLineBytes)
         }
         if options.cookieJar != nil, client.jar == nil { client.jar = CookieJar(dropsSessionCookies: options.junkSessionCookies) }
+        // (The jar may be one of a command before `--next`.)
+        transfer.usesCookies = options.cookieJar != nil || options.cookies.contains { !$0.utf8.contains(UInt8(ascii: "=")) }
     }
 
     /// `user:password`, the password asked for when it isn't there.
@@ -360,7 +412,7 @@ final class Session {
         }
         guard read else { throw Self.usage("Failed to read the password") }
         let byteCount = buffer.firstIndex(of: 0) ?? buffer.count
-        return Credentials(user: [UInt8](text.utf8), password: SecretBytes(copying: buffer.span.bytes.extracting(first: byteCount)))
+        return Credentials(user: text.commandLineBytes, password: SecretBytes(copying: buffer.span.bytes.extracting(first: byteCount)))
     }
 
     private func prepareBody(_ request: inout RequestOptions) throws(TransferError) {
@@ -372,21 +424,24 @@ final class Session {
         parts += options.dataURLEncode.map { (.urlEncode, $0) }
         parts += options.json.map { (.json, $0) }
         parts.sort { $0.value.order < $1.value.order }
-        if options.head { request.kind = .head }
+        // (`-T ''` is none.)
+        let hasUploads = options.uploads.contains { !$0.isEmpty }
+        if options.head { request.commandKind = .head }
         if !options.forms.isEmpty || !options.formStrings.isEmpty {
             guard parts.isEmpty else { throw conflict("multipart formpost (-F, --form)", "POST (-d, --data)") }
             guard !options.head else { throw conflict("multipart formpost (-F, --form)", "HEAD (-I, --head)") }
-            guard options.uploads.isEmpty else { throw conflict("multipart formpost (-F, --form)", "PUT (-T, --upload-file)") }
+            guard !hasUploads else { throw conflict("multipart formpost (-F, --form)", "PUT (-T, --upload-file)") }
             return try prepareForm(&request)
         }
         guard !parts.isEmpty else {
-            if options.head, !options.uploads.isEmpty { throw conflict("PUT (-T, --upload-file)", "HEAD (-I, --head)") }
+            if options.head, hasUploads { throw conflict("PUT (-T, --upload-file)", "HEAD (-I, --head)") }
             return
         }
         if !options.get {
             guard !options.head else { throw conflict("POST (-d, --data)", "HEAD (-I, --head)") }
-            guard options.uploads.isEmpty else { throw conflict("POST (-d, --data)", "PUT (-T, --upload-file)") }
-            request.kind = .post
+            guard !hasUploads else { throw conflict("POST (-d, --data)", "PUT (-T, --upload-file)") }
+            request.commandKind = .post
+            request.contentType = "application/x-www-form-urlencoded"
             // One file, taken as it is: sent from where it lies.
             if parts.count == 1, parts[0].option == .binary || parts[0].option == .json, parts[0].value.value.first == UInt8(ascii: "@"),
                let body = Self.regularFile(Array(parts[0].value.value.dropFirst())) {
@@ -408,15 +463,15 @@ final class Session {
         form.escapesWithBackslash = options.formEscape
         let fields = (options.forms.map { ($0, false) } + options.formStrings.map { ($0, true) }).sorted { $0.0.order < $1.0.order }
         for (field, isLiteral) in fields { try form.add(field.value, isLiteral: isLiteral) }
-        for warning in form.warnings { messages.warning(String(decoding: warning, as: UTF8.self)) }
-        request.kind = .post
+        for warning in form.warnings { messages.warning(CommandLineText.string(warning)) }
+        request.commandKind = .post
         request.body = try .multipart(form.body(contentType: request.value(ofHeader: "content-type")))
     }
 
     private func useJSON(_ request: inout RequestOptions) {
-        request.contentType = ""
+        request.contentType = nil
         for line in ["Content-Type: application/json", "Accept: application/json"] {
-            let header = CustomHeader([UInt8](line.utf8))!
+            let header = CustomHeader(line.commandLineBytes)!
             guard !request.hasHeader(named: line.hasPrefix("A") ? "accept" : "content-type") else { continue }
             request.headers.append(header)
         }
@@ -453,41 +508,41 @@ final class Session {
         connection.keepaliveSeconds = options.noKeepalive ? 0 : Int32(clamping: options.keepaliveTime ?? 60)
         connection.keepaliveCount = Int32(clamping: options.keepaliveCount ?? 0)
         if let name = options.trafficClass {
-            guard let value = ConnectionOptions.trafficClass([UInt8](name.utf8)) else { throw Self.usage("option --ip-tos: \(name.utf8.allSatisfy(\.isASCIIDigit) ? "too large number" : "expected a proper numerical parameter")") }
+            guard let value = ConnectionOptions.trafficClass(name.commandLineBytes) else { throw Self.usage("option --ip-tos: \(name.utf8.allSatisfy(\.isASCIIDigit) ? "too large number" : "expected a proper numerical parameter")") }
             connection.trafficClass = value
         }
-        if let address = options.announcedAddress { connection.announcement = ClientAnnouncement(address: [UInt8](address.utf8)) } else if options.announces {
+        if let address = options.announcedAddress { connection.announcement = ClientAnnouncement(address: address.commandLineBytes) } else if options.announces {
             connection.announcement = ClientAnnouncement()
         }
         if let text = options.nameService, !text.isEmpty {
             let whole = text.contains("://") ? text : "https://\(text)"
-            guard let url = try? HTTPURL(parsing: Array(whole.utf8).span.bytes) else { throw TransferError(.malformedURL, "The URL of --doh-url isn't one: '\(text)'") }
+            guard let url = try? HTTPURL(inAnyScript: whole.commandLineBytes.span.bytes) else { throw TransferError(.malformedURL, "The URL of --doh-url isn't one: '\(text)'") }
             connection.nameService = NameServiceOptions(url: url)
             connection.nameService!.verifies = !options.trustsAnyNameService
             connection.nameService!.asksStatus = options.asksNameServiceStatus
         }
         if options.interface != nil || options.localPort != nil {
             var end = LocalEnd()
-            if let ports = options.localPort, !end.setPorts([UInt8](ports.utf8)) { throw Self.usage("option --local-port: is badly used here") }
-            if let interface = options.interface, !end.setInterface([UInt8](interface.utf8)) { throw TransferError(.badArgument, "setopt 0x274e got bad argument") }
+            if let ports = options.localPort, !end.setPorts(ports.commandLineBytes) { throw Self.usage("option --local-port: is badly used here") }
+            if let interface = options.interface, !end.setInterface(interface.commandLineBytes) { throw TransferError(.badArgument, "setopt 0x274e got bad argument") }
             connection.localEnd = end
         }
-        if let path = options.unixSocket { connection.unixSocketPath = [UInt8](path.utf8) }
+        if let path = options.unixSocket { connection.unixSocketPath = path.commandLineBytes }
         for text in options.resolve {
             // host:port:address[,address]…, a leading + meaning what's true here anyway: that the entry isn't kept for ever.
-            var bytes = [UInt8](text.utf8)
+            var bytes = text.commandLineBytes
             if bytes.first == UInt8(ascii: "+") { bytes.removeFirst() }
             // `-host:port` forgets an entry: there are none to forget.
             if bytes.first == UInt8(ascii: "-") { continue }
             let fields = bytes.split(separator: UInt8(ascii: ":"), maxSplits: 2, omittingEmptySubsequences: false)
-            guard fields.count == 3, let port = UInt16(String(decoding: fields[1], as: UTF8.self)) else {
+            guard fields.count == 3, let port = UInt16(CommandLineText.string(fields[1])) else {
                 throw TransferError(.optionSyntax, "Could not parse CURLOPT_RESOLVE entry '\(text)'")
             }
             let addresses = fields[2].split(separator: UInt8(ascii: ",")).map(Self.withoutBrackets)
             connection.overrides.append(.init(host: Array(fields[0]), port: port, addresses: addresses))
         }
         for text in options.connectTo {
-            guard let route = Self.route([UInt8](text.utf8)) else { throw Self.usage("Couldn't parse --connect-to '\(text)'") }
+            guard let route = Self.route(text.commandLineBytes) else { throw Self.usage("Couldn't parse --connect-to '\(text)'") }
             connection.routes.append(route)
         }
         transfer.connection = connection
@@ -524,8 +579,8 @@ final class Session {
         transfer.http3 = options.version == .http3 ? .preferred : options.version == .http3Only ? .only : .never
         transfer.assumesHTTP2 = options.version == .priorKnowledge
         if options.caCertificates != nil || options.caDirectory != nil {
-            if let path = options.caCertificates { transfer.tls.rootFiles = [[UInt8](path.utf8)] }
-            if let path = options.caDirectory { transfer.tls.rootDirectories = [[UInt8](path.utf8)] }
+            if let path = options.caCertificates { transfer.tls.rootFiles = [path.commandLineBytes] }
+            if let path = options.caDirectory { transfer.tls.rootDirectories = [path.commandLineBytes] }
         } else if let path = Self.environment("CURL_CA_BUNDLE") {
             transfer.tls.rootFiles = [path]
         } else {
@@ -534,19 +589,19 @@ final class Session {
         }
         transfer.tls.asksSystem = options.caNative
         transfer.tls.asksStatus = options.asksStatus
-        transfer.tls.revocationFile = options.revocationLists.map { [UInt8]($0.utf8) }
+        transfer.tls.revocationFile = options.revocationLists.map(\.commandLineBytes)
         transfer.tls.clientCertificate = Self.clientCertificate(
             options.certificate, options.certificateType, key: options.privateKey, options.privateKeyType, password: options.keyPassword
         )
-        transfer.tls.choices.ciphers = options.ciphers.map { [UInt8]($0.utf8) }
-        transfer.tls.choices.suites = options.cipherSuites.map { [UInt8]($0.utf8) }
-        transfer.tls.choices.groups = options.curves.map { [UInt8]($0.utf8) }
-        transfer.tls.choices.signatures = options.signatures.map { [UInt8]($0.utf8) }
-        if let key = options.pinnedKey { transfer.tls.pinnedKey = [UInt8](key.utf8) }
+        transfer.tls.choices.ciphers = options.ciphers.map(\.commandLineBytes)
+        transfer.tls.choices.suites = options.cipherSuites.map(\.commandLineBytes)
+        transfer.tls.choices.groups = options.curves.map(\.commandLineBytes)
+        transfer.tls.choices.signatures = options.signatures.map(\.commandLineBytes)
+        if let key = options.pinnedKey { transfer.tls.pinnedKey = key.commandLineBytes }
         var proxies = ProxySettings()
         if let text = options.proxy {
             // For every URL; an empty one is for none, whatever the environment says.
-            if !text.isEmpty { proxies.plain = try proxy([UInt8](text.utf8)) }
+            if !text.isEmpty { proxies.plain = try proxy(text.commandLineBytes) }
             proxies.secure = proxies.plain
         } else {
             // (HTTP_PROXY isn't read, as curl doesn't: a CGI program gets it from its caller.)
@@ -556,14 +611,28 @@ final class Session {
             if let text = secure { proxies.secure = try proxy(text) }
         }
         if let text = options.preproxy {
-            proxies.first = try proxy([UInt8](text.utf8), isFirst: true)
+            proxies.first = try proxy(text.commandLineBytes, isFirst: true)
             if proxies.plain?.kind.isSocks ?? false || proxies.secure?.kind.isSocks ?? false {
                 let name = options.proxy.map { String($0.split(separator: "\u{0}").last ?? "") } ?? ""
                 throw TransferError(.couldNotResolveProxy, "Having a SOCKS pre-proxy and proxy is not supported with '\(name)'")
             }
         }
         guard proxies.plain != nil || proxies.secure != nil || proxies.first != nil else { return }
-        proxies.bypassed = options.noProxy.map { [UInt8]($0.utf8) } ?? Self.environment("no_proxy") ?? Self.environment("NO_PROXY") ?? []
+        proxies.bypassed = bypassedHosts
+        transfer.proxies = proxies
+    }
+
+    private var bypassedHosts: [UInt8] { options.noProxy.map(\.commandLineBytes) ?? Self.environment("no_proxy") ?? Self.environment("NO_PROXY") ?? [] }
+
+    /// The environment may have proxies of their own for `ws:` and `wss:`; without them it's those of `http:` and `https:`.
+    private func chooseWebSocketProxies(_ transfer: inout TransferOptions) throws(TransferError) {
+        guard options.proxy == nil else { return }
+        let plain = Self.environment("ws_proxy") ?? Self.environment("WS_PROXY"), secure = Self.environment("wss_proxy") ?? Self.environment("WSS_PROXY")
+        guard plain != nil || secure != nil else { return }
+        var proxies = transfer.proxies ?? ProxySettings()
+        if let plain { proxies.plain = try proxy(plain) }
+        if let secure { proxies.secure = try proxy(secure) }
+        proxies.bypassed = bypassedHosts
         transfer.proxies = proxies
     }
 
@@ -583,7 +652,7 @@ final class Session {
         }
         fields.append(text[start...])
         guard fields.count == 4 else { return nil }
-        func port(_ text: ArraySlice<UInt8>) -> UInt16? { text.isEmpty ? 0 : UInt16(String(decoding: text, as: UTF8.self)) }
+        func port(_ text: ArraySlice<UInt8>) -> UInt16? { text.isEmpty ? 0 : UInt16(CommandLineText.string(text)) }
         guard let port1 = port(fields[1]), let port2 = port(fields[3]) else { return nil }
         return .init(host: withoutBrackets(fields[0]), port: port1, targetHost: withoutBrackets(fields[2]), targetPort: port2)
     }
@@ -591,8 +660,8 @@ final class Session {
     private static func environment(_ name: String) -> [UInt8]? {
         // Unsafe: C's string for the variable. Safe: copied at once, and nothing here changes the environment.
         guard let value = unsafe getenv(name) else { return nil }
-        let text = unsafe String(cString: value)
-        return text.isEmpty ? nil : [UInt8](text.utf8)
+        let bytes = unsafe [UInt8](UnsafeRawBufferPointer(start: value, count: strlen(value)))
+        return bytes.isEmpty ? nil : bytes
     }
 
     /// - Parameter isFirst: It's `--preproxy`'s, which speaks SOCKS.
@@ -600,7 +669,7 @@ final class Session {
         var kind = isFirst ? ProxyOptions.Kind.socks4 : .http, text = given[...]
         // The option it came by says what it speaks, unless it does itself.
         if text.first == 0, let end = text.dropFirst().firstIndex(of: 0) {
-            kind = switch String(decoding: text[1..<end], as: UTF8.self) {
+            kind = switch CommandLineText.string(text[1..<end]) {
             case "socks4": .socks4
             case "socks4a": .socks4a
             case "socks5": .socks5
@@ -609,9 +678,9 @@ final class Session {
             }
             text = text[(end + 1)...]
         }
-        let name = String(decoding: text, as: UTF8.self)
+        let name = CommandLineText.string(text)
         if let range = text.firstRange(of: "://".utf8) {
-            switch String(decoding: text[..<range.lowerBound], as: UTF8.self).lowercased() {
+            switch CommandLineText.string(text[..<range.lowerBound]).lowercased() {
             case "http": if kind != .http1_0 { kind = .http }
             case "socks", "socks4": kind = .socks4
             case "socks4a": kind = .socks4a
@@ -625,23 +694,25 @@ final class Session {
         if isFirst, !kind.isSocks { throw TransferError(.couldNotResolveProxy, "Unsupported pre-proxy type for '\(name)'") }
         let withPort: HTTPURL
         do {
-            let whole = [UInt8]("http://".utf8) + text, url = try HTTPURL(parsing: whole.span.bytes)
+            let whole = [UInt8]("http://".utf8) + text, url = try HTTPURL(inAnyScript: whole.span.bytes)
             if url.hasExplicitPort {
                 withPort = url
             } else {
                 // Without a port, curl's proxies are on 1080, `https` ones on 443.
                 let end = text.firstIndex(of: UInt8(ascii: "/")) ?? text.endIndex
                 let whole = [UInt8]("http://".utf8) + text[..<end] + [UInt8]((kind == .https ? ":443" : ":1080").utf8) + text[end...]
-                withPort = try HTTPURL(parsing: whole.span.bytes)
+                withPort = try HTTPURL(inAnyScript: whole.span.bytes)
             }
         } catch {
             throw TransferError(.couldNotResolveProxy, "Unsupported proxy syntax in '\(name)': \(error.curlDescription)")
         }
         var credentials = Credentials(in: withPort)
         if credentials == nil, !isFirst, let user = options.proxyUser {
-            credentials = Credentials(user) ?? Credentials(user: [UInt8](user.utf8), password: SecretBytes(copying: RawSpan()))
+            credentials = Credentials(user) ?? Credentials(user: user.commandLineBytes, password: SecretBytes(copying: RawSpan()))
         }
-        var proxy = ProxyOptions(url: withPort, credentials: credentials, schemes: options.proxyAnyAuthentication ? .any : options.proxyDigest ? .digest : .basic)
+        var proxy = ProxyOptions(url: withPort, credentials: credentials, schemes: options.proxyAnyAuthentication ? [.any, .negotiate] : options.proxyNegotiate ? .negotiate : options.proxyDigest ? .digest : .basic)
+        proxy.negotiation = transfer.request.negotiation
+        proxy.negotiation.serviceName = options.proxyServiceName.map(\.commandLineBytes) ?? []
         proxy.kind = kind
         proxy.tunnels = options.proxyTunnel
         if kind == .https { proxy.tls = proxyTLS() }
@@ -655,26 +726,26 @@ final class Session {
         // (`--no-alpn` and `--http1.1` are the server's affair.)
         tls.offersHTTP2 = options.proxyHTTP2
         tls.verifies = !options.proxyInsecure
-        if let path = options.proxyCACertificates { tls.rootFiles = [[UInt8](path.utf8)] }
+        if let path = options.proxyCACertificates { tls.rootFiles = [path.commandLineBytes] }
         // (The server's folder serves for both, as curl has it.)
-        if let path = options.proxyCADirectory ?? options.caDirectory { tls.rootDirectories = [[UInt8](path.utf8)] }
+        if let path = options.proxyCADirectory ?? options.caDirectory { tls.rootDirectories = [path.commandLineBytes] }
         tls.asksSystem = options.proxyCANative
         // (The server's lists serve for both, as its folder does.)
-        tls.revocationFile = (options.proxyRevocationLists ?? options.revocationLists).map { [UInt8]($0.utf8) }
+        tls.revocationFile = (options.proxyRevocationLists ?? options.revocationLists).map(\.commandLineBytes)
         tls.clientCertificate = Self.clientCertificate(
             options.proxyCertificate, options.proxyCertificateType, key: options.proxyPrivateKey, options.proxyPrivateKeyType, password: options.proxyKeyPassword
         )
-        tls.choices.ciphers = options.proxyCiphers.map { [UInt8]($0.utf8) }
-        tls.choices.suites = options.proxyCipherSuites.map { [UInt8]($0.utf8) }
-        if let key = options.proxyPinnedKey { tls.pinnedKey = [UInt8](key.utf8) }
+        tls.choices.ciphers = options.proxyCiphers.map(\.commandLineBytes)
+        tls.choices.suites = options.proxyCipherSuites.map(\.commandLineBytes)
+        if let key = options.proxyPinnedKey { tls.pinnedKey = key.commandLineBytes }
         return tls
     }
 
     private static func clientCertificate(_ text: String?, _ type: String?, key: String?, _ keyType: String?, password keyPassword: String?) -> ClientCertificate? {
         guard let text else { return nil }
-        let (file, password) = certificateFile([UInt8](text.utf8))
+        let (file, password) = certificateFile(text.commandLineBytes)
         var certificate = ClientCertificate(file: file)
-        if let key { certificate.keyFile = [UInt8](key.utf8) }
+        if let key { certificate.keyFile = key.commandLineBytes }
         if let type { certificate.type = type }
         if let keyType { certificate.keyType = keyType }
         // (curl takes whichever came last; a password joined to the file is the likelier meant.)
@@ -694,7 +765,7 @@ final class Session {
             while let item = try list.next() {
                 keepTransferRate()
                 code = transferOne(item)
-                if code != 0, options.failEarly { return code }
+                if code != 0, options.failEarly || hasMistake { return code }
             }
         } catch {
             messages.error(error.code.rawValue, error.message)
@@ -741,6 +812,8 @@ final class Session {
         var glob: URLGlob?
         /// `%{urlnum}`: the URL's place in the command line, one for all that it stands for.
         var number: Int
+        /// `%{xfer_id}`, -1 for what was never begun.
+        var transferNumber = -1
     }
 
     /// The command line's transfers in order: each URL, with each file its `-T` names, and each URL it stands for.
@@ -755,7 +828,7 @@ final class Session {
 
         /// Whether some of the responses go there.
         var writesToStandardOutput: Bool {
-            outputs.count < urls.count && !remoteNameAll || outputs.contains {
+            !remoteNameAll && urls.dropFirst(outputs.count).contains { !Self.isListed($0) } || outputs.contains {
                 switch $0 {
                 case .standard, .named([UInt8(ascii: "-")]): true
                 default: false
@@ -772,25 +845,34 @@ final class Session {
             remoteNameAll = options.remoteNameAll
         }
 
+        /// From a file of URLs: no command line can hold a zero.
+        private static func isListed(_ url: String) -> Bool { url.utf8.first == 0 }
+
         mutating func next() throws(URLGlobError) -> Item? {
             while true {
                 if let url = plain ?? glob?.next() {
                     plain = nil
-                    let output = index < outputs.count ? outputs[index] : remoteNameAll ? .remote : .standard
+                    let output = index < outputs.count ? outputs[index] : remoteNameAll || Self.isListed(urls[index]) ? .remote : .standard
                     return Item(url: url, output: output, upload: upload, glob: glob, number: firstNumber + index)
                 }
                 // The same URL with the next file, or the next URL with its first.
                 if let next = uploadGlob?.next() { upload = next } else {
                     index += 1
                     guard index < urls.count else { return nil }
-                    upload = index < uploads.count ? [UInt8](uploads[index].utf8) : nil
+                    // (`-T ''` is for a URL that's sent nothing.)
+                    upload = index < uploads.count && !uploads[index].isEmpty ? uploads[index].commandLineBytes : nil
                     uploadGlob = nil
+                    glob = nil
                     if let named = upload, isGlobbing {
                         uploadGlob = try URLGlob(named)
                         upload = uploadGlob!.next() ?? named
                     }
                 }
-                if isGlobbing { glob = try URLGlob([UInt8](urls[index].utf8)) } else { plain = [UInt8](urls[index].utf8) }
+                if Self.isListed(urls[index]) { plain = Array(urls[index].commandLineBytes.dropFirst()) } else if isGlobbing {
+                    glob = try URLGlob(urls[index].commandLineBytes)
+                } else {
+                    plain = urls[index].commandLineBytes
+                }
             }
         }
     }
@@ -800,14 +882,14 @@ final class Session {
         options.outputs.map {
             // (No other value begins with a zero.)
             guard $0.value.first == 0 else { return .named($0.value) }
-            return $0.value == [UInt8](Arguments.remoteName.utf8) ? .remote : .nothing
+            return $0.value == Arguments.remoteName.commandLineBytes ? .remote : .nothing
         }
     }
 
     // MARK: One URL
 
     private func transferOne(_ item: Item) -> Int32 {
-        var info = TransferInfo()
+        var info = TransferInfo(), item = item
         var fileName: [UInt8]?
         let etagFile: FileDescriptorOwner?
         // (Without its file there's no transfer to write about.)
@@ -816,20 +898,20 @@ final class Session {
             return error.code.rawValue
         }
         do throws(TransferError) {
-            if var prepared = try prepare(item, &fileName) {
+            if var prepared = try prepare(&item, &fileName) {
                 defer { prepared.closeUpload() }
                 prepared.etagFile = etagFile
                 var target = Output(prepared.destination, prepared.settings, messages)
-                try perform(prepared.url, prepared.transfer, &target, &info)
+                try perform(&item, prepared, &target, &info)
                 fileName = target.fileName
                 complete(prepared, &target, &info)
             }
-            finish(item.url, item.number, info, nil, fileName)
+            finish(item, info, nil, fileName)
             return 0
         } catch {
-            // `--fail-with-body` has its message, everything else is said here.
             messages.show(error)
-            finish(item.url, item.number, info, error, fileName)
+            if error.code == .badArgument, info.started == 0 { hasMistake = true }
+            finish(item, info, error, fileName)
             return error.code.rawValue
         }
     }
@@ -844,14 +926,15 @@ final class Session {
     }
 
     /// `-w`, and the files that go with every transfer.
-    func finish(_ url: [UInt8], _ number: Int, _ info: TransferInfo, _ error: TransferError?, _ fileName: [UInt8]?) {
+    func finish(_ item: Item, _ info: TransferInfo, _ error: TransferError?, _ fileName: [UInt8]?) {
         saveKeptFiles()
         guard let format else { return }
         var info = info
         if info.ended == 0 { info.ended = now() }
-        var context = WriteOutContext(info: info, exitCode: error?.code.rawValue ?? 0, errorMessage: [UInt8]((error?.message ?? "").utf8),
-                                      url: url, urlNumber: number, fileName: fileName)
-        context.referer = transfer.request.referer
+        let context = WriteOutContext(
+            info: info, exitCode: error?.code.rawValue ?? 0, errorMessage: (error?.message ?? "").commandLineBytes, url: item.url, urlNumber: item.number,
+            transferNumber: item.transferNumber, fileName: fileName, referer: referer(info), version: [UInt8]("swurl/\(SwurlVersion.version)".utf8), pathAsIs: options.pathAsIs
+        )
         for segment in WriteOut.expand(format, context) {
             switch segment.destination {
             case .standardOutput: writeAll(STDOUT_FILENO, segment.bytes)
@@ -867,6 +950,9 @@ final class Session {
             }
         }
     }
+
+    /// The `Referer` that was sent last: a redirect's (`;auto`), or the one that was given.
+    private func referer(_ info: TransferInfo) -> [UInt8] { info.referer.isEmpty ? transfer.request.referer : info.referer }
 
     /// A transfer that's ready to go: what's asked for, and where the answer goes.
     struct Prepared: ~Copyable {
@@ -893,9 +979,10 @@ final class Session {
     /// Opens what one transfer sends, and settles where its response goes.
     ///
     /// - Returns: `nil` if there's nothing to do (`--skip-existing`).
-    func prepare(_ item: Item, _ fileName: inout [UInt8]?) throws(TransferError) -> Prepared? {
-        var url = try parse(item.url)
-        var transfer = transfer
+    func prepare(_ item: inout Item, _ fileName: inout [UInt8]?) throws(TransferError) -> Prepared? {
+        let trace = messages.trace?.separate()
+        number(&item, trace)
+        var transfer = transfer, url = try parse(item.url, &transfer)
         let output = item.output
         if let upload = item.upload { try prepareUpload(upload, &url, &transfer.request) }
         var isPrepared = false
@@ -907,24 +994,32 @@ final class Session {
         if case let .file(path) = destination {
             fileName = path
             if manners.skipsExisting, FileIO.exists(path) {
-                messages.note("skips transfer, \"\(String(decoding: path, as: UTF8.self))\" exists locally")
+                messages.note("skips transfer, \"\(CommandLineText.string(path))\" exists locally")
+                transferNumbers.giveBack()
+                item.transferNumber = -1
                 return nil
             }
         }
-        settings.trace = messages.trace?.numbered(item.number)
+        if case let .nothing(name) = destination { fileName = name }
+        settings.isWebSocket = transfer.isWebSocket
+        settings.trace = trace
         transfer.sentBody = messages.trace?.style == .plain ? nil : settings.trace
         if case .remote = output { settings.takesServerName = manners.takesServerName }
         settings.resumeOffset = try resumeOffset(destination)
-        if settings.resumeOffset > 0, transfer.request.kind == .post || transfer.request.kind == .put {
+        // (`-C -` even where there's nothing to go on with.)
+        let findsOffset = manners.continueAt == "-"
+        if settings.resumeOffset > 0 || findsOffset, transfer.request.kind == .post || transfer.request.kind == .put {
             throw TransferError(.badArgument, "HTTP upload cannot be resumed")
         }
+        // (Not where the file has more bytes than came: curl goes on from where it began then.)
+        settings.resumesTries = findsOffset && settings.resumeOffset > 0 && !transfer.request.acceptsCompression && !transfer.request.acceptsTransferCompression
         // (Changed, the options are this transfer's own.)
         if settings.resumeOffset > 0 { transfer.request.resumeOffset = settings.resumeOffset }
 
         // The terminal: no binary, no progress over the body.
         let isStandard = if case .standardOutput = destination { true } else { false }
         let isSilent = manners.isSilent, showsBar = manners.showsBar, hidesMeter = manners.hidesMeter
-        if isStandard, !isSilent || settings.showsHeaders { settings.guardsTerminal = isTerminal() }
+        if isStandard { settings.guardsTerminal = isTerminal() }
         settings.stylesHeaders = settings.guardsTerminal && !manners.hidesStyles && settings.showsHeaders
         let asksForTerminal = if case .named([UInt8(ascii: "-")]) = output { true } else { false }
         if !hidesMeter || showsBar, !isSilent, !settings.guardsTerminal {
@@ -939,7 +1034,6 @@ final class Session {
 
     /// What's written beside a response that's there.
     func complete(_ prepared: borrowing Prepared, _ target: inout Output, _ info: inout TransferInfo) {
-        if manners.setsAttributes { target.describeFile(prepared.url, referer: prepared.transfer.request.referer, type: info.contentType) }
         if let etag = target.etag { Self.save(etag, to: prepared.etagFile) }
         if target.isUnmodified { info.status = 304 }
     }
@@ -949,7 +1043,7 @@ final class Session {
         guard let bytes = manners.etagSave else { return nil }
         if bytes == [UInt8(ascii: "-")] { return FileDescriptorOwner(borrowing: STDOUT_FILENO) }
         guard !manners.createsDirectories || createDirectories(of: bytes), let file = try? FileDescriptorOwner(opening: bytes, O_WRONLY | O_CREAT) else {
-            messages.warning("Failed creating file for saving etags: \"\(String(decoding: bytes, as: UTF8.self))\". Skip this transfer")
+            messages.warning("Failed creating file for saving etags: \"\(CommandLineText.string(bytes))\". Skip this transfer")
             throw TransferError(.readError, "no transfer performed")
         }
         return file
@@ -964,14 +1058,19 @@ final class Session {
         }
     }
 
-    private func parse(_ text: [UInt8]) throws(TransferError) -> HTTPURL {
+    private func parse(_ text: [UInt8], _ transfer: inout TransferOptions) throws(TransferError) -> HTTPURL {
         var text = text
         if let scheme = manners.defaultScheme, HTTPURL.scheme(of: text.span.bytes) == nil { text = scheme + text }
+        if let webSocket = HTTPURL.text(ofWebSocket: text) {
+            text = webSocket
+            transfer.isWebSocket = true
+            try chooseWebSocketProxies(&transfer)
+        }
         do {
-            return try HTTPURL(parsing: text.span.bytes, options: manners.parsing)
+            return try HTTPURL(inAnyScript: text.span.bytes, options: manners.parsing)
         } catch {
             if error == .unsupportedScheme, let scheme = HTTPURL.scheme(of: text.span.bytes) {
-                throw TransferError(.unsupportedProtocol, "Protocol \"\(String(decoding: scheme, as: UTF8.self))\" not supported")
+                throw TransferError(.unsupportedProtocol, "Protocol \"\(CommandLineText.string([UInt8](copying: scheme)))\" not supported")
             }
             throw .rejectedURL(error)
         }
@@ -988,7 +1087,7 @@ final class Session {
 
     /// `-T`: the body, and the file's name at the end of a URL that names a folder.
     private func prepareUpload(_ path: [UInt8], _ url: inout HTTPURL, _ request: inout RequestOptions) throws(TransferError) {
-        request.kind = .put
+        request.commandKind = .put
         if path == [UInt8(ascii: "-")] || path == [UInt8(ascii: ".")] {
             request.body = .stream(descriptor: STDIN_FILENO)
             return
@@ -1003,7 +1102,7 @@ final class Session {
         var information = stat()
         // Unsafe: `fstat` fills the structure. Safe: it's one of its own.
         guard descriptor >= 0, unsafe fstat(descriptor, &information) == 0 else {
-            messages.error("cannot open '\(String(decoding: path, as: UTF8.self))'\nswurl: try 'swurl --help' for more information")
+            messages.error("cannot open '\(CommandLineText.string(path))'\nswurl: try 'swurl --help' for more information")
             throw .unreadable()
         }
         guard information.st_mode & S_IFMT == S_IFREG else {
@@ -1016,7 +1115,7 @@ final class Session {
     private func destination(_ output: OutputOption, _ url: HTTPURL, _ glob: URLGlob?, _ directory: [UInt8]) throws(TransferError) -> Output.Destination {
         switch output {
         case .standard: return .standardOutput
-        case .nothing: return .nothing
+        case .nothing: return .nothing(nil)
         case .remote:
             // The URL's last part (`/a/b/` names `b`), or curl's word for none.
             var path = [UInt8](copying: url.path)
@@ -1032,9 +1131,9 @@ final class Session {
             if name == [UInt8(ascii: "-")] { return .standardOutput }
             var path = name
             if let glob {
-                do { path = try glob.substituting(into: name) } catch { throw TransferError(.failedInitialization, error.message) }
+                do { path = try glob.substituting(into: name) } catch { throw TransferError(error.code, error.message) }
             }
-            if path == [UInt8]("/dev/null".utf8) { return .nothing }
+            if path == [UInt8]("/dev/null".utf8) { return .nothing(path) }
             return .file(path.first == UInt8(ascii: "/") && directory.isEmpty ? path : directory + path)
         }
     }
@@ -1081,7 +1180,6 @@ final class Session {
         mutating func next(after failure: TransferError?, _ info: TransferInfo, _ output: inout Output, _ session: Session) -> UInt64? {
             guard remaining > 0, let reason = session.passingProblem(failure, info.status) else { return nil }
             let messages = session.messages
-            let code = failure?.code ?? (session.manners.failsWithBody && info.status >= 400 ? .httpError : nil)
             var wait = delay
             let asked = output.retryDelay(unixTime: Int(Timestamp.now.seconds))
             // At most what curl waits, 49 days: a server's number can be any.
@@ -1093,7 +1191,7 @@ final class Session {
                 return nil
             }
             guard limit == 0 || elapsed < limit else { return nil }
-            if let code { messages.error(code.rawValue, (failure ?? .httpError(info.status)).message) }
+            if let failure { messages.error(failure.code.rawValue, failure.message) }
             let seconds = wait / 1_000_000_000, milliseconds = wait / 1_000_000 % 1000
             let fraction = milliseconds == 0 ? "" : "." + String(1000 + milliseconds).dropFirst()
             messages.warning("Problem \(reason). Retrying in \(seconds)\(fraction) second\(wait == 1_000_000_000 ? "" : "s"). \(remaining) retr\(remaining > 1 ? "ies" : "y") left.")
@@ -1104,33 +1202,39 @@ final class Session {
         }
     }
 
-    private func perform(_ url: HTTPURL, _ transfer: TransferOptions, _ output: inout Output, _ info: inout TransferInfo) throws(TransferError) {
-        var tries = Tries(self)
+    private func perform(_ item: inout Item, _ prepared: borrowing Prepared, _ output: inout Output, _ info: inout TransferInfo) throws(TransferError) {
+        var tries = Tries(self), transfer = prepared.transfer
         while true {
             var failure: TransferError?
             let retries = info.retryCount
             info = TransferInfo()
             info.retryCount = retries
-            do throws(TransferError) { try client.perform(url, transfer, handler: &output, info: &info) } catch { failure = error }
+            do throws(TransferError) { try client.perform(prepared.url, transfer, handler: &output, info: &info) } catch { failure = error }
             if info.ended == 0 || failure != nil { info.ended = now() }
             output.endProgress(info)
+            failure = failure ?? refusal(info)
             if let wait = tries.next(after: failure, info, &output, self) {
                 sleep(nanoseconds: wait)
                 info.retryCount += 1
+                transfer.request.resumeOffset = output.settings.resumeOffset
+                number(&item, output.settings.trace)
                 continue
             }
-            return try conclude(failure, info, &output)
+            return try conclude(failure, prepared.url, info, &output)
         }
     }
 
+    /// `--fail-with-body`: a response that came whole, and is a failure all the same, in everything that follows from one.
+    func refusal(_ info: TransferInfo) -> TransferError? { manners.failsWithBody && info.status >= 400 ? .httpError(info.status) : nil }
+
     /// What the last try came to, once its output is as it should be.
-    func conclude(_ failure: TransferError?, _ info: TransferInfo, _ output: inout Output) throws(TransferError) {
+    func conclude(_ failure: TransferError?, _ url: HTTPURL, _ info: TransferInfo, _ output: inout Output) throws(TransferError) {
         if let failure {
             if manners.removesOnError { output.removeFile() }
             throw failure
         }
+        if manners.setsAttributes { output.describeFile(url, referer: referer(info), type: info.contentType) }
         try output.succeed()
-        if manners.failsWithBody, info.status >= 400 { throw .httpError(info.status) }
     }
 
     /// Why a try may be worth repeating, in curl's words; `nil` if it isn't.
@@ -1159,7 +1263,7 @@ final class Session {
 extension SecretBytes {
     /// An option's text. (Its own bytes stay: the command has them, a `String`, until it ends.)
     convenience init(_ text: String) {
-        var bytes = [UInt8](text.utf8)
+        var bytes = text.commandLineBytes
         self.init(clearing: &bytes)
     }
 }
@@ -1168,6 +1272,6 @@ extension Credentials {
     /// `user:password`; `nil` without a colon.
     init?(_ text: String) {
         guard let colon = text.utf8.firstIndex(of: UInt8(ascii: ":")) else { return nil }
-        self.init(user: [UInt8](text.utf8[..<colon]), password: SecretBytes(String(text[text.utf8.index(after: colon)...])))
+        self.init(user: text[..<colon].commandLineBytes, password: SecretBytes(commandLine: text[text.utf8.index(after: colon)...]))
     }
 }

@@ -1,4 +1,5 @@
 import Bytes
+import BytesTestSupport
 import HTTP1
 import HTTPPayload
 import Testing
@@ -159,6 +160,94 @@ import Testing
         var output: [UInt8] = []
         let cut = Array(coded.dropLast(1))
         #expect(throws: HTTPPayloadError.malformed) { _ = try decoder.transform(cut.span.bytes, appending: &output, flush: .finish) }
+    }
+
+    /// Up to five codings, whatever each of them holds back: blocks larger than what's between two (noise in zstd's), a trailer that comes by
+    /// itself, a second member of the outermost.
+    @Test(arguments: [[HTTPContentCoding.gzip, .gzip], [.gzip, .zstd], [.zstd, .gzip], [.brotli, .deflate], [.gzip, .gzip, .gzip], [.deflate, .zstd, .brotli], [.gzip, .zstd, .deflate, .brotli, .gzip]])
+    func severalCodings(codings: [HTTPContentCoding]) throws {
+        let names = codings.map(\.token.description).joined(separator: ", ")
+        var random = SplitMix64(seed: 7), decoder = try HTTPContentDecoder(contentEncoding: Array(names.utf8).span.bytes)
+        for (size, isNoise) in [(0, false), (1, false), (5_000, true), (70_000, false), (70_000, true)] {
+            let body = (0..<size).map { isNoise ? UInt8(truncatingIfNeeded: random.next()) : UInt8($0 / 7 & 0x3F) }
+            var coded = try codings.dropLast().reduce(body) { try ContentCodingTests.encode($0, $1) }
+            let last = codings.last!, middle = coded.count / 3
+            let isConcatenated = last == .gzip || last == .zstd
+            coded = try isConcatenated ? ContentCodingTests.encode(Array(coded[..<middle]), last) + ContentCodingTests.encode(Array(coded[middle...]), last) : ContentCodingTests.encode(coded, last)
+            // (At once, in reads, and so that the outermost's last bytes come alone.)
+            for (step, room) in [(coded.count, 1 << 17), (1_000, 300), (coded.count - 5, 4_096), (coded.count - 1, 100_000)] {
+                let (decoded, consumed) = try Self.decode(coded, framing: .length(coded.count), encoding: names, step: step, room: room)
+                #expect(decoded == body && consumed == coded.count, "\(names), \(size) bytes in steps of \(step)")
+            }
+            let wire = Self.chunked(coded, size: 900)
+            #expect(try Self.decode(wire, framing: .chunked, encoding: names, step: 1_460, room: 16_384).body == body)
+            #expect(throws: (any Error).self, "a cut body") { _ = try Self.decode(Array(coded.dropLast()), framing: .untilClose, encoding: names, step: 1_000, room: 4_096, closes: true) }
+            #expect(throws: (any Error).self, "more than the body") {
+                _ = try Self.decode(coded + [1, 2, 3], framing: .length(coded.count + 3), encoding: names, step: 1_000, room: 4_096)
+            }
+            // The same decoder for each of them.
+            decoder.reset()
+            var output = [UInt8](repeating: 0, count: size + 1)
+            let progress = try output.withOutputRawSpan(overwritingFrom: 0) { span throws(HTTPPayloadError) in try decoder.decode(coded.span.bytes, into: &span) }
+            #expect(progress.status == .finished && progress.produced == size && output[..<size].elementsEqual(body))
+            try decoder.finish()
+        }
+        // For another body: fewer codings, and more.
+        for coding in [codings[0], .brotli] {
+            try decoder.reset(applied: coding)
+            let coded = try ContentCodingTests.encode(Array("hello".utf8), coding)
+            var output = [UInt8](repeating: 0, count: 100)
+            #expect(try output.withOutputRawSpan(overwritingFrom: 0) { span throws(HTTPPayloadError) in try decoder.decode(coded.span.bytes, into: &span) }.produced == 5)
+            try decoder.reset(contentEncoding: Array(names.utf8).span.bytes)
+        }
+    }
+
+    /// A member may end where the bytes do that are kept between two pieces, with the next one's in the same piece (`http-body`, a fuzz target, found that one
+    /// refused). Cut in a block's header, all of that is kept, and 902 bytes at most: so with members of about that size, for every cut there.
+    @Test func membersEndAnywhere() throws {
+        var random = SplitMix64(seed: 3), count = 0
+        let noise = (0..<1300).map { _ in UInt8(truncatingIfNeeded: random.next()) & 0x3F }
+        for size in 1000..<noise.count {
+            let body = Array(noise[..<size]), one = try ContentCodingTests.encode(body, .gzip), all = one + one
+            guard 902...922 ~= one.count else { continue }
+            count += 1
+            for cut in 1..<60 {
+                var decoder = try HTTPBodyDecoder(framing: .length(all.count), content: HTTPContentDecoder(applied: .gzip)), output = [UInt8](repeating: 0, count: 3000), used = 0, made = 0
+                for end in [cut, all.count] {
+                    while used < end {
+                        let progress = try output.withOutputRawSpan(overwritingFrom: made) { span throws(HTTPPayloadError) in try decoder.transform(all.span.bytes.extracting(used..<end), into: &span, flush: .none) }
+                        used += progress.consumed
+                        made += progress.produced
+                        try #require(progress.consumed > 0, "\(one.count) bytes, cut at \(cut)")
+                    }
+                }
+                #expect(made == 2 * size && output[..<made].elementsEqual(body + body), "\(one.count) bytes, cut at \(cut)")
+            }
+        }
+        #expect(count > 10)
+    }
+
+    /// Bytes after a stream that nothing follows are an error however they come.
+    @Test(arguments: [HTTPContentCoding.deflate, .brotli]) func nothingFollows(coding: HTTPContentCoding) throws {
+        let coded = try ContentCodingTests.encode(Array(Self.body.prefix(3000)), coding) + [1, 2, 3]
+        for step in 1...coded.count {
+            #expect(throws: HTTPPayloadError.malformed, "in steps of \(step)") { _ = try Self.decode(coded, framing: .length(coded.count), encoding: "\(coding.token)", step: step, room: 5000) }
+        }
+    }
+
+    /// Empty members that another coding makes small: nothing in the end, and far more on the way than the body may have.
+    @Test func whatGoesBetweenTwoCodingsIsLimited() throws {
+        let member = try ContentCodingTests.encode([], .gzip)
+        let inner = [UInt8](repeatElement(member, count: 40_000).joined()), coded = try ContentCodingTests.encode(inner, .gzip)
+        func decode(limit: Int) throws -> Int {
+            var decoder = try HTTPContentDecoder(contentEncoding: Array("gzip, gzip".utf8).span.bytes, maximumDecodedByteCount: limit)
+            var output = [UInt8](repeating: 0, count: 100)
+            let progress = try output.withOutputRawSpan(overwritingFrom: 0) { span throws(HTTPPayloadError) in try decoder.decode(coded.span.bytes, into: &span) }
+            try decoder.finish()
+            return progress.produced
+        }
+        #expect(try decode(limit: inner.count) == 0)
+        #expect(throws: HTTPPayloadError.tooLarge) { _ = try decode(limit: 100_000) }
     }
 
     @Test func resetsBetweenBodies() throws {

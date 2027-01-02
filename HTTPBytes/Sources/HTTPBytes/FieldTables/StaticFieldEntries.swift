@@ -98,9 +98,9 @@ package struct StaticFieldEntries: BitwiseCopyable, @unchecked Sendable {
     }
 
     /// Entry `index` (the caller checks it's below the table's slot count).
-    @inlinable @inline(__always)
+    @unsafe @inlinable @inline(__always)
     package subscript(index: Int) -> StaticFieldEntry {
-        // Unsafe: an unchecked read. Safe: the caller checked the index (HPACK: 1 ≤ index ≤ 61; QPACK: index < 99).
+        // Unsafe: an unchecked read. Safe: whoever calls this says why the index is in the table (HPACK: 1 ≤ index ≤ 61; QPACK: index < 99).
         unsafe entries[index]
     }
 
@@ -112,7 +112,7 @@ package struct StaticFieldEntries: BitwiseCopyable, @unchecked Sendable {
     }
 
     /// The next static index with entry `index`'s name, or ``noIndex``.
-    @inlinable @inline(__always)
+    @unsafe @inlinable @inline(__always)
     package func next(afterIndex index: Int) -> Int {
         // Unsafe: an unchecked read. Safe: callers pass indexes of entries (below the slot count).
         Int(unsafe nextWithName[index])

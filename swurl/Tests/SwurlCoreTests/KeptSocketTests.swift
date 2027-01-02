@@ -283,7 +283,7 @@ import Testing
         let first = try Self.front(connectionCount: 1), context = Self.context()
         try Self.visit(first, context)
         let kept = try #require(Self.sockets(to: first.port).first), oldPort = first.clientPorts
-        first.stop()
+        first.stop(leavesPort: true)
         // (The kernel tells of it with the next receive.)
         var byte: UInt8 = 0
         #expect(send(kept, &byte, 1, 0) == 1)

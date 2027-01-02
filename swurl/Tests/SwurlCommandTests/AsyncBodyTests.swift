@@ -142,6 +142,19 @@ import Testing
         _ = server.stop()
     }
 
+    /// There's room for all of it: a task that was cancelled writes nothing more.
+    @Test func cancelledWithRoom() async {
+        let body = AsyncBody(capacity: 100)
+        let writing = Task(executorPreference: OwnThreads.executor) { () async -> AsyncBody.Failure? in
+            withUnsafeCurrentTask { $0!.cancel() }
+            do throws(AsyncBody.Failure) { try await body.write([1].span.bytes) } catch { return error }
+            return nil
+        }
+        #expect(await writing.value == .cancelled)
+        // (And the request with it, as some of the bytes may be missing.)
+        await #expect(throws: AsyncBody.Failure.finished) { try await body.write([1].span.bytes) }
+    }
+
     /// Pieces of any size share the buffer, whether or not anybody reads.
     @Test func filled() async throws {
         let body = AsyncBody(capacity: 10000)

@@ -340,6 +340,11 @@ public struct HTTPContentDisposition: ~Escapable {
         var outer = HTTPParameters(parameterBytes)
         var index = 0
         while let parameter = try outer.next() {
+            if index == RepeatedKeys.most {
+                // All of them, these too.
+                try Self.checkParameters(parameterBytes)
+                return
+            }
             var inner = HTTPParameters(parameterBytes)
             var earlier = 0
             while earlier < index, let previous = try inner.next() {
@@ -348,6 +353,23 @@ public struct HTTPContentDisposition: ~Escapable {
             }
             index &+= 1
         }
+    }
+
+    /// What the initializer checks, for many parameters: their names are noted and sorted.
+    @usableFromInline
+    static func checkParameters(_ bytes: RawSpan) throws(HTTPFieldValueError) {
+        var parameters = HTTPParameters(bytes), names = RepeatedKeys(ignoringCase: true), failure: HTTPFieldValueError?
+        do throws(HTTPFieldValueError) {
+            while let parameter = try parameters.next() {
+                // (A name is never empty, and always part of `bytes`.)
+                names.append(start: bytes.byteOffsets(of: parameter.name)!.lowerBound, byteCount: parameter.name.byteCount)
+            }
+        } catch { failure = error }
+        let count = names.places.count
+        names.merge(in: bytes)
+        // (One that comes twice was before what can't be read.)
+        guard names.places.count == count else { throw .invalidParameter }
+        if let failure { throw failure }
     }
 
     /// The parameters, in order.

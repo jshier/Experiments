@@ -57,7 +57,7 @@ package extension TLSClientHandshake {
     var rememberedTransportParameters: [UInt8]? { work.isEmpty ? nil : earlyData?.quicTransportParameters }
 
     /// EncryptedExtensions' early_data: nothing in it, and only as an answer to a ClientHello that offered some with the ticket the server took.
-    internal mutating func acceptEarlyData(_ contents: RawSpan) throws(TLSAlert) {
+    internal mutating func acceptEarlyData(_ contents: RawSpan) throws(TLSFailure) {
         guard contents.isEmpty else { throw .decodeError }
         guard isResumed, let suite = earlyData?.suite, suite == cipherSuite else { throw .illegalParameter }
         isEarlyDataAccepted = true

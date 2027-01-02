@@ -1,0 +1,11 @@
+# What `Tools/check --only asan,tsan` runs, separated by tabs: package, `asan` or `tsan`, its test targets (`*`: all of them).
+#
+# AddressSanitizer: the libraries that read what comes from the network with unsafe code. swurl itself has little of that (system calls), and HTTP is theirs.
+Bytes	asan	*
+HTTPBytes	asan	*
+#
+# ThreadSanitizer: what has threads, locks, and tasks of its own. Bytes' other tests have one thread each, as HTTPBytes' have; BytesJSONAsync is BytesAsync's loops.
+# Not swurl's SwurlCommandTests: they start the program, curl, and servers (`mise run test`), and a sanitizer sees only its own process. The engine's are in
+# SwurlCoreTests. Not BytesCompression's and Disk's, whose threads `Tools/fuzz --sanitize thread` has.
+Bytes	tsan	BytesSocketsTests BytesAsyncTests
+swurl	tsan	SwurlCoreTests

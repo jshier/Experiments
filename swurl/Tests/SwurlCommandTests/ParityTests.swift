@@ -22,11 +22,22 @@ struct ParityTests {
     @Test(arguments: Parity.reviewFindings) func reviewFindings(_ parity: Parity) throws { try parity.check() }
     @Test(arguments: Parity.proxies) func proxies(_ parity: Parity) throws { try parity.check() }
 
+    @Test(arguments: Parity.surveyed) func surveyed(_ parity: Parity) throws { try parity.check() }
+
+    @Test(arguments: Parity.commandCases) func command(_ parity: Parity) throws { try parity.check() }
+
+    @Test(arguments: Parity.protocols) func protocols(_ parity: Parity) throws { try parity.check() }
+
+    @Test(arguments: Parity.webSockets) func webSockets(_ parity: Parity) throws { try parity.check() }
+
     @Test(arguments: Parity.parallel) func parallel(_ parity: Parity) throws { try parity.check() }
+
+    @Test(.enabled(if: Parity.hasRealm, "needs a Kerberos realm (Tests/Servers/kerberos, by mise run test)"), arguments: Parity.negotiated)
+    func negotiated(_ parity: Parity) throws { try parity.check() }
 
     @Test func everyExceptionIsACase() {
         let cases = [Parity.commandLines, Parity.urls, Parity.requests, Parity.uploads, Parity.redirects, Parity.framing, Parity.codings, Parity.connectionUse, Parity.outputs, Parity.reviewed,
-                     Parity.conditions, Parity.credentials, Parity.configuration, Parity.proxies, Parity.operations, Parity.small, Parity.headless, Parity.signatures, Parity.reviewFindings, Parity.parallel]
+                     Parity.conditions, Parity.credentials, Parity.configuration, Parity.proxies, Parity.operations, Parity.small, Parity.headless, Parity.signatures, Parity.reviewFindings, Parity.surveyed, Parity.commandCases, Parity.protocols, Parity.webSockets, Parity.negotiated, Parity.parallel]
         let names = cases.joined().map(\.name)
         // Names are how exceptions find their cases.
         #expect(Set(names).count == names.count)
@@ -41,10 +52,11 @@ struct ParityBulkTests {
 
     /// The whole table again through `-Z`'s engine, a transfer at a time so that they come in order.
     @Test(arguments: [Parity.commandLines, Parity.urls, Parity.requests, Parity.uploads, Parity.redirects, Parity.framing, Parity.codings, Parity.connectionUse, Parity.outputs, Parity.reviewed,
-                      Parity.conditions, Parity.credentials, Parity.configuration, Parity.proxies, Parity.operations, Parity.small, Parity.headless, Parity.signatures, Parity.reviewFindings])
+                      Parity.conditions, Parity.credentials, Parity.configuration, Parity.proxies, Parity.operations, Parity.small, Parity.headless, Parity.signatures, Parity.reviewFindings, Parity.surveyed, Parity.commandCases, Parity.protocols, Parity.webSockets])
     func throughParallel(_ table: [Parity]) throws {
-        // (Speeds, a race with a server that closes, and what each program makes of a file it opens twice.)
-        let others = ["-#", "closed without saying so", "--next with -D of the same file"]
+        // (Speeds, a race with a server that closes, what each program makes of a file it opens twice, and tries of several files: each comes after the next file's first, and by then
+        // curl has forgotten how far it was.)
+        let others = ["-#", "closed without saying so", "--next with -D of the same file", "--retry -C - of two"]
         for var parity in table where !others.contains(parity.name) {
             parity.arguments = ["-Z", "--parallel-max", "1"] + parity.arguments
             try parity.check(allowsFewer: true)

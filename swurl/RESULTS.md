@@ -2,6 +2,54 @@
 
 `mise run compare` makes the first tables, `mise run libraries` the second, and `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2027-01-02: the library's own ways (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3 to 9)
+
+Items 42 to 49 and 51 to 53 of `../Writeups/Network-Survey-2027-01-01.md`.
+
+- **A request by tasks that brings no options: 9 → 6 mallocs** (gate lowered). An `AsyncClient` has its defaults made once; options of one's own are still made for each request by whoever makes them.
+- **Ten names at once by DNS over HTTPS** (`-Z`, a server that takes 50 ms for an answer): 120 → 80 ms, where brew's curl takes 70 to 80; 10 TLS connections to that server → 1.
+- **The roots' files are asked about once a second**, not for each connection: with 140 files of a `--capath` that was 3.6 M instructions of every resumed connection.
+- **A launch** (`--version`, `Tools/build-cli`'s program, the least of 41 in turns, twice) takes 27.68 M instructions, 27.42 before all 53 items, and 33.8 M as released (1.0.0). Ten symbols more are looked up (738), and the program is 0.4 MB larger. Five more went with two small changes, which
+  the instructions don't show. `swing` takes 20.7 M now (27.9 released), `swerf` 23.9 (33.4), `unwrap` 36.2 (36.7), each with its standard descriptors opened first.
+
+## 2027-01-02: a hop apart from the options (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 8 to 12)
+
+What's decided for one request has a structure of its own (`Hop`), made anew for each, where the transfer's options were changed and put back. Instructions of a whole run, the kernel's among them, the least of 25 in turns (of 4 with 20,000 requests), all on one kept connection:
+
+| | before | after |
+|---|---|---|
+| 100 requests | 40.51 M | 40.43 M (−0.2%) |
+| 20,000 requests | 1,673 M | 1,660 M (−0.8%) |
+| the same, `-Z --parallel-max 1` | 2,017 M | 2,001 M (−0.8%) |
+
+`Request_head` (2,609 instructions) and the mallocs (none for `GET_small`, 9 for `GET_small_tasks`) are as they were. As a structure that can be copied it was copied, in the initializers and on the way out of them: 640 instructions more for each request, 0.8%. So it's `~Copyable`, and whoever needs
+another says so (`Hop(copying:)`). And `var options = options` in the course's initializer copied all of the options twice: only the transfers that change them do that now.
+
+## 2027-01-02: what 41 repairs cost (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3)
+
+Items 1 to 41 of `../Writeups/Network-Survey-2027-01-01.md`, together, against the program before them (`cc631305`). A launch (`Tools/build-cli`'s program, `--version`, 41 in turns): 27.55 → 27.57 M instructions at the least, 27.61 → 27.63 M in the median. Stripped it
+has 5.58 MB, 5.45 before.
+
+- **A request's head: 2,662 → 2,609 instructions** (gate lowered), with a question more: whether it has credentials, and is to be cleared. Asked of every field and of the proxy for each request it was 2,922. Now the options know it from when their fields are set, and what's asked of
+  the proxy is kept beside it: a look into an optional of 333 bytes copies them all.
+- **Mallocs of a request by tasks: 11 → 9** (gate lowered).
+- **The thread that all WebSockets share waits for none of them any more**: while a closure had a message, or a large one was being encrypted, all others' news waited too, 4.6 s in one test under ThreadSanitizer. For that each call of a WebSocket's looks once more after letting go
+  of its lock (a fence and a load; not measured by itself).
+- `./footprint` is within every limit (idle tasks' WebSocket at rest 2.9 KB, limit 5), and all thresholds hold.
+
+## 2027-01-02: `ws:` and `--negotiate` in the command (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 13 to 20)
+
+Whoever asks for neither pays nothing for them: the GSS framework is loaded at the first need (`NegotiationTests` looks at what a launch loads), and the program imports as many symbols as before (742). `Tools/build-cli`'s program before and after, in turn, the least of 25 runs each, twice, on loopback, M instructions:
+
+| | before | after |
+|---|--:|--:|
+| `--version` | 27.8, 27.9 | 27.7, 27.9 |
+| A GET of 3 bytes | 29.3, 28.9 | 29.3, 29.2 |
+| 100 on one connection | 36.6, 36.2 | 36.4, 36.6 |
+| 100 with `-Z` | 47.8, 48.0 | 48.2, 47.7 |
+
+(Not stripped or signed, unlike the launches below.)
+
 ## 2027-01-01: tasks on the client's own thread (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7 to 30)
 
 `AsyncClient` needed 1.5 to 3 times the CPU time of the blocking client and up to 2.5 times that of Rust's on one thread. Nearly all of it was threads that wake each other: a task leaves a request and wakes the client's thread, which has the response and wakes a thread for the task. Rust's clients run their
@@ -29,7 +77,7 @@ Three rounds, everybody in turn, `LibraryBenchmarks` itself, load 9 to 16: media
 - **On one thread ours needs the least CPU, or within 2% of it, in 10 of 14 rows**; before it was behind in 13. It still is with 16 connections over HTTP/1.1 (23.0 ms, hyper 15.1; the least of three 19.1 and 14.3, and reqwest, which does as much as ours, 25.2), with 100 small ones and POSTs over HTTP/3 (1.21 and 1.17
   times, with no more instructions), and with 10 KB (1.04).
 - **A question asked of every stream for every request** (also without the executor): `isAllHeldBack` made an array of all transfers on a connection and sorted it, for each request that waited for a stream and each that left one. With 100 at a time over HTTP/3 that was 30% of the time: 310 → 194 M instructions.
-- **Mallocs**: 11 a request by tasks with the options of who gives none, four fewer than with the same code before: the four options that are nearly always `nil` have no object of their own now (`SharedOptional`); 8 with options that are made once. A gate has them, and the system calls: six with the server's two (`Allocations:GET_small_tasks`).
+- **Mallocs**: 11 a request (9 since 2027-01-02: a request's lock is a `Mutex` in it, where it was an object with memory of its own) by tasks with the options of who gives none, four fewer than with the same code before: the four options that are nearly always `nil` have no object of their own now (`SharedOptional`); 8 with options that are made once. A gate has them, and the system calls: six with the server's two (`Allocations:GET_small_tasks`).
 - `./footprint` is within every limit, most of them far: an idle `AsyncWebSocket` at rest 2.8 KB (limit 5), a loop's server peer 1.6 (1.8).
 
 What didn't pay:

@@ -209,6 +209,7 @@ import Security
         }
     }
 
+    #if HardwareCrypto && arch(arm64) && !Portable
     /// The lanes' products and squares at their limbs' extremes, against the same in 128-bit integers: what whole exponentiations meet by chance only.
     @Test(arguments: [(40, 29, 38), (60, 28, 57), (80, 28, 76)]) func productsAtTheExtremes(count: Int, bits: Int, top: Int) {
         var generator = SplitMix64(seed: UInt64(count))
@@ -271,6 +272,7 @@ import Security
             }
         }
     }
+    #endif
 
     @Test(arguments: [16, 24, 32]) func random(count: Int) {
         var generator = SplitMix64(seed: UInt64(1_000 + count))

@@ -58,6 +58,18 @@ import Testing
         #expect(nul.output == "hello\n0123456789", "\(nul)")
     }
 
+    /// Started without standard input, output, and errors (by a daemon, say), it works as with `/dev/null` for them: no archive or file gets one's number, and what there is to say.
+    @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .systemTools("zip"), .timeLimit(.minutes(1)))
+    func withoutStandardDescriptors() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let tar = try Self.tree(in: directory.url), output = directory.url.path(percentEncoded: false)
+        #expect(try Self.run(#""$UNWRAP" extract -v -d "$O" "$T" -- d/a.txt d/c.txt <&- >&- 2>&-"#, tar, ["O": output]).status == 0)
+        #expect(try Data(contentsOf: directory.url.appending(path: "d/c.txt")) == Data("0123456789".utf8))
+        let nunzip = try URL(filePath: #require(UnwrapExecutable.path)).deletingLastPathComponent().appending(path: "nunzip")
+        #expect(try Self.run(#"cd "$O" && zip -q a.zip d/a.txt && "$N" -p a.zip <&- >&- 2>&-"#, tar, ["N": nunzip.path(percentEncoded: false), "O": output]).status == 0)
+    }
+
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func listsAsJSONLines() throws {
         let directory = try TemporaryDirectory()

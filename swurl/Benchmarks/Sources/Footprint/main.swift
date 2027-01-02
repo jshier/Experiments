@@ -3,6 +3,7 @@ import BytesQUICTestSupport
 import BytesSockets
 import Darwin
 import SwurlCore
+import Synchronization
 import WebSocketDeflate
 
 // What a connection costs in memory, and a message in instructions: `mise run footprint` runs every kind, each in a process of its own, and compares with
@@ -126,12 +127,12 @@ func broadcast(to peerCount: Int) throws {
     for _ in 0..<peerCount {
         let handover = Handover()
         Task.detached {
-            handover.client = try? WebSocketClient(address, offer)
+            handover.make(address, offer)
             mailbox.stop()
         }
         server.run(&received)
-        check(handover.client != nil, "no connection")
-        _ = clients.adopt(handover.client.take()!)
+        guard let client = handover.take() else { fatalError("no connection") }
+        _ = clients.adopt(client)
     }
     // (As such messages are: 1 KB of JSON, a third of it once it's compressed.)
     let message = "[" + (0..<16).map { "{\"symbol\":\"S\($0 * 7_919 % 1_000)\",\"price\":\($0 * 104_729 % 100_000),\"size\":\($0 * 31 % 97),\"time\":\(1_700_000_000 + $0)}" }.joined(separator: ",") + "]"
@@ -148,8 +149,11 @@ func broadcast(to peerCount: Int) throws {
 }
 
 /// A client made by one thread for another, which looks once it's told.
-final class Handover: @unchecked Sendable {
-    var client: WebSocketClient?
+final class Handover: Sendable {
+    private let client = Mutex<WebSocketClient?>(nil)
+
+    func make(_ url: String, _ options: WebSocketClientOptions = WebSocketClientOptions()) { client.withLock { $0 = try? WebSocketClient(url, options) } }
+    func take() -> WebSocketClient? { client.withLock { $0.take() } }
 }
 
 final class Blocking {
@@ -204,12 +208,12 @@ case "work":
     var loop = try WebSocketLoop(), trips = Trips()
     let address = try "ws://127.0.0.1:\(loop.listen(on: .loopback(v6: false, port: 0)))/", mailbox = loop.mailbox, handover = Handover()
     Task.detached {
-        handover.client = try? WebSocketClient(address)
+        handover.make(address)
         mailbox.stop()
     }
     loop.run(&trips)
-    check(handover.client != nil, "no connection")
-    trips.client = loop.adopt(handover.client.take()!)
+    guard let client = handover.take() else { fatalError("no connection") }
+    trips.client = loop.adopt(client)
     for (name, size, tripCount) in [("16 B", 16, 400_000), ("1 KB", 1 << 10, 200_000)] {
         let message = [UInt8](repeating: 0x61, count: size)
         // The one in the middle of several: a few percent more or less are the kernel's, by how many messages it takes at once.

@@ -267,7 +267,7 @@ private func registerHeldRows() {
 }
 
 /// Each row timed, and its instructions and allocations counted.
-private func registerCountedRows(_ rows: [(name: String, gate: String, run: () -> Int)], isTimed: Bool = true) {
+func registerCountedRows(_ rows: [(name: String, gate: String, run: () -> Int)], isTimed: Bool = true) {
     let configuration = Benchmark.Configuration(
         metrics: [.instructions, .mallocCountTotal],
         warmupIterations: 2,

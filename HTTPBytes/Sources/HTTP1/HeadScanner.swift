@@ -162,7 +162,8 @@ func tokenEndNearEnd(_ bytes: RawSpan, from start: Int) -> Int {
         return nibbles == 0 ? count : start &+ nibbles.trailingZeroBitCount &>> 2
     }
     var position = start
-    while position < count, isTokenCharacter(bytes.byte(position)) {
+    // (Unsafe: an unchecked read. Safe: compared first.)
+    while position < count, unsafe isTokenCharacter(bytes.byte(position)) {
         position &+= 1
     }
     return position
@@ -213,13 +214,14 @@ func exactFieldLine(_ whole: RawSpan, at start: Int, checked: Int, mark: Int, al
     let bytes = headPrefix(whole, limit: limit)
     let count = bytes.byteCount
     guard start < count else { return .needsMore(checked: start, mark: 0) }
-    let first = bytes.byte(start)
+    // (Unsafe, in all of this: unchecked reads. Safe: each offset is compared with `count` first, or is before `stop`, which was found in the bytes.)
+    let first = unsafe bytes.byte(start)
     var colon = mark
     var scanFrom = checked
     if colon == 0 {
         if first == .cr {
             guard start &+ 1 < count else { return .needsMore(checked: start, mark: 0) }
-            guard bytes.byte(start &+ 1) == .lf else { throw .invalidLineEnding }
+            guard unsafe bytes.byte(start &+ 1) == .lf else { throw .invalidLineEnding }
             return .end(next: start &+ 2)
         }
         if first == .lf {
@@ -229,7 +231,7 @@ func exactFieldLine(_ whole: RawSpan, at start: Int, checked: Int, mark: Int, al
         // The name's bytes before `checked` are token characters (checked by an earlier call).
         colon = tokenEnd(bytes, from: Swift.max(start, checked))
         guard colon < count else { return .needsMore(checked: colon, mark: 0) }
-        guard bytes.byte(colon) == .colon, colon > start else {
+        guard unsafe bytes.byte(colon) == .colon, colon > start else {
             if colon == start, first == .space || first == .tab { throw .obsoleteLineFolding }
             throw .invalidFieldName
         }
@@ -242,11 +244,11 @@ func exactFieldLine(_ whole: RawSpan, at start: Int, checked: Int, mark: Int, al
     guard let next = try lineEnd(bytes, at: stop, allowsBareLineFeed: allowsBareLineFeed, otherwise: .invalidFieldValue)
     else { return .needsMore(checked: stop, mark: colon) }
     var valueStart = colon &+ 1
-    while valueStart < stop, case let byte = bytes.byte(valueStart), byte == .space || byte == .tab {
+    while valueStart < stop, case let byte = unsafe bytes.byte(valueStart), byte == .space || byte == .tab {
         valueStart &+= 1
     }
     var valueEnd = stop
-    while valueEnd > valueStart, case let byte = bytes.byte(valueEnd &- 1), byte == .space || byte == .tab {
+    while valueEnd > valueStart, case let byte = unsafe bytes.byte(valueEnd &- 1), byte == .space || byte == .tab {
         valueEnd &-= 1
     }
     return .field(nameEnd: colon, valueStart: valueStart, valueEnd: valueEnd, next: next)
@@ -258,10 +260,11 @@ func exactFieldLine(_ whole: RawSpan, at start: Int, checked: Int, mark: Int, al
 func lineEnd(_ bytes: RawSpan, at stop: Int, allowsBareLineFeed: Bool, otherwise error: HTTP1Error) throws(HTTP1Error) -> Int? {
     let count = bytes.byteCount
     guard stop < count else { return nil }
-    switch bytes.byte(stop) {
+    // (Unsafe, here and below: unchecked reads. Safe: compared first.)
+    switch unsafe bytes.byte(stop) {
     case .cr:
         guard stop &+ 1 < count else { return nil }
-        guard bytes.byte(stop &+ 1) == .lf else { throw .invalidLineEnding }
+        guard unsafe bytes.byte(stop &+ 1) == .lf else { throw .invalidLineEnding }
         return stop &+ 2
     case .lf:
         guard allowsBareLineFeed else { throw .invalidLineEnding }
@@ -279,12 +282,13 @@ func lineEnd(_ bytes: RawSpan, at stop: Int, allowsBareLineFeed: Bool, otherwise
 func walkedField(_ bytes: RawSpan, at start: Int, stop: Int) -> (nameEnd: Int, valueStart: Int, valueEnd: Int)? {
     // At most `stop`: CR isn't a token character. A byte follows `stop`.
     let nameEnd = tokenEnd(bytes, from: start)
-    let pair = bytes.word(nameEnd, as: UInt16.self)
+    // (Unsafe: unchecked reads. Safe: two bytes from `nameEnd` on are there; after `: ` there's at least the CR; and `stop` is past the name.)
+    let pair = unsafe bytes.word(nameEnd, as: UInt16.self)
     // The usual field: `: `, and a value without whitespace around it (before `stop`, bytes at or below 0x20 are spaces: every
     // other control is a stop). `valueStart <= stop`, a byte of the line: an empty value reads its CR and is trimmed.
     if _fastPath(pair == 0x203A && nameEnd > start) {
         let valueStart = nameEnd &+ 2
-        if _fastPath(bytes.byte(valueStart) > .space && bytes.byte(stop &- 1) > .space) { return (nameEnd, valueStart, stop) }
+        if unsafe _fastPath(bytes.byte(valueStart) > .space && bytes.byte(stop &- 1) > .space) { return (nameEnd, valueStart, stop) }
     }
     guard pair & 0xFF == 0x3A, nameEnd > start else { return nil }
     let value = trimmedValue(bytes, from: nameEnd &+ 1, to: stop)
@@ -297,10 +301,11 @@ func walkedField(_ bytes: RawSpan, at start: Int, stop: Int) -> (nameEnd: Int, v
 @usableFromInline
 func trimmedValue(_ bytes: RawSpan, from start: Int, to stop: Int) -> (start: Int, end: Int) {
     var valueStart = start, valueEnd = stop
-    while valueStart < stop, bytes.byte(valueStart) <= .space {
+    // (Unsafe: unchecked reads. Safe: both stay between `start` and `stop`.)
+    while valueStart < stop, unsafe bytes.byte(valueStart) <= .space {
         valueStart &+= 1
     }
-    while valueEnd > valueStart, bytes.byte(valueEnd &- 1) <= .space {
+    while valueEnd > valueStart, unsafe bytes.byte(valueEnd &- 1) <= .space {
         valueEnd &-= 1
     }
     return (valueStart, valueEnd)
@@ -312,31 +317,31 @@ extension RawSpan {
     /// every field's colon, value start and end, and line end.
     ///
     /// - Precondition: `0 <= offset < byteCount` (asserted in debug builds).
-    @inlinable @inline(__always)
+    @unsafe @inlinable @inline(__always)
     func byte(_ offset: Int) -> UInt8 {
         assert(offset >= 0 && offset < byteCount, "byte offset out of bounds")
-        // Unsafe: an unchecked load. Safe: the precondition above, which every caller establishes.
+        // Unsafe: an unchecked load. Safe: the precondition above, which every caller says how it meets.
         return unsafe unsafeLoad(fromUncheckedByteOffset: offset, as: UInt8.self)
     }
 
     /// The `T` at `offset`, unchecked, as `byte(_:)`.
     ///
     /// - Precondition: `0 <= offset` and `offset + MemoryLayout<T>.size <= byteCount` (asserted in debug builds).
-    @inlinable @inline(__always)
+    @unsafe @inlinable @inline(__always)
     func word<T: FixedWidthInteger & BitwiseCopyable>(_ offset: Int, as type: T.Type) -> T {
         assert(offset >= 0 && offset &+ MemoryLayout<T>.size <= byteCount, "word offset out of bounds")
-        // Unsafe: an unchecked load. Safe: the precondition above, which every caller establishes.
+        // Unsafe: an unchecked load. Safe: the precondition above, which every caller says how it meets.
         return T(littleEndian: unsafe unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: T.self))
     }
 
     /// The bytes from `start` to `end`, unchecked (no range precondition either: a `Range` checks its bounds' order).
     ///
     /// - Precondition: `0 <= start <= end <= byteCount` (asserted in debug builds).
-    @inlinable @inline(__always)
+    @unsafe @inlinable @inline(__always)
     @_lifetime(copy self)
     func slice(_ start: Int, _ end: Int) -> RawSpan {
         assert(start >= 0 && start <= end && end <= byteCount, "range out of bounds")
-        // Unsafe: an unchecked slice. Safe: the precondition above, which every caller establishes.
+        // Unsafe: an unchecked slice. Safe: the precondition above, which every caller says how it meets.
         return unsafe extracting(unchecked: Range(uncheckedBounds: (start, end)))
     }
 }
@@ -383,7 +388,8 @@ extension HeadScanner {
         let count = bytes.byteCount
         let stop = nextStop(bytes, from: start)
         // `_fastPath`, here and in what this calls: the calls on the other paths then don't take registers from this one.
-        if _fastPath(stop &+ 1 < count && bytes.word(stop, as: UInt16.self) == .crlf) {
+        // (Unsafe: an unchecked read. Safe: both bytes were compared first.)
+        if unsafe _fastPath(stop &+ 1 < count && bytes.word(stop, as: UInt16.self) == .crlf) {
             if let (nameEnd, valueStart, valueEnd) = walkedField(bytes, at: start, stop: stop) {
                 return .field(nameEnd: nameEnd, valueStart: valueStart, valueEnd: valueEnd, next: stop &+ 2)
             }

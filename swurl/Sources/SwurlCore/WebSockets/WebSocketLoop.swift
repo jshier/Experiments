@@ -2,6 +2,7 @@ public import Bytes
 public import BytesSockets
 internal import Darwin
 public import HTTPBytes
+internal import Synchronization
 public import WebSocket
 public import WebSocketDeflate
 
@@ -461,11 +462,13 @@ extension WebSocketPeer {
 // MARK: - Other threads
 
 /// What other threads tell a loop.
-public final class WebSocketMailbox: @unchecked Sendable {
-    // (`@unchecked`: what changes is only used with the lock.)
-    private let lock = ThreadLock()
-    private var descriptors: [Int32] = [], work: [@Sendable (inout WebSocketSet) -> Void] = []
-    private var isStopped = false, isClosed = false
+public final class WebSocketMailbox: Sendable {
+    private struct State: Sendable {
+        var descriptors: [Int32] = [], work: [@Sendable (inout WebSocketSet) -> Void] = []
+        var isStopped = false, isClosed = false
+    }
+
+    private let state = Mutex(State())
     private let waker: EventQueue.Waker
 
     init(_ waker: EventQueue.Waker) { self.waker = waker }
@@ -474,44 +477,44 @@ public final class WebSocketMailbox: @unchecked Sendable {
     ///
     /// - Returns: Whether the loop is still there.
     @discardableResult
-    public func perform(_ body: @escaping @Sendable (inout WebSocketSet) -> Void) -> Bool { put { work.append(body) } }
+    public func perform(_ body: @escaping @Sendable (inout WebSocketSet) -> Void) -> Bool { put { $0.work.append(body) } }
 
     /// Has ``WebSocketLoop/run(until:_:)`` return.
-    public func stop() { _ = put { isStopped = true } }
+    public func stop() { _ = put { $0.isStopped = true } }
 
     /// A connection to serve, accepted elsewhere.
     ///
     /// - Returns: Whether the loop takes it: if not, it's still the caller's.
-    func take(_ descriptor: Int32) -> Bool { put { descriptors.append(descriptor) } }
+    func take(_ descriptor: Int32) -> Bool { put { $0.descriptors.append(descriptor) } }
 
-    private func put(_ change: () -> Void) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !isClosed else { return false }
-        // (Who put something in before has woken it, and it hasn't looked yet.)
-        let isFirst = descriptors.isEmpty && work.isEmpty && !isStopped
-        change()
-        // (With the lock: once it's closed, the queue may be gone.)
-        if isFirst { waker.wake() }
-        return true
+    private func put(_ change: (inout State) -> Void) -> Bool {
+        state.withLock { state in
+            guard !state.isClosed else { return false }
+            // (Who put something in before has woken it, and it hasn't looked yet.)
+            let isFirst = state.descriptors.isEmpty && state.work.isEmpty && !state.isStopped
+            change(&state)
+            // (With the lock: once it's closed, the queue may be gone.)
+            if isFirst { waker.wake() }
+            return true
+        }
     }
 
     func empty(_ isStopping: inout Bool) -> (descriptors: [Int32], work: [@Sendable (inout WebSocketSet) -> Void]) {
-        lock.lock()
-        defer { lock.unlock() }
-        isStopping = isStopped
-        isStopped = false
-        defer { (descriptors, work) = ([], []) }
-        return (descriptors, work)
+        state.withLock { state in
+            isStopping = state.isStopped
+            state.isStopped = false
+            defer { (state.descriptors, state.work) = ([], []) }
+            return (state.descriptors, state.work)
+        }
     }
 
     func close() {
-        lock.lock()
-        defer { lock.unlock() }
-        isClosed = true
-        for descriptor in descriptors { Darwin.close(descriptor) }
-        descriptors = []
-        work = []
+        let left = state.withLock { state in
+            state.isClosed = true
+            defer { (state.descriptors, state.work) = ([], []) }
+            return state.descriptors
+        }
+        for descriptor in left { Darwin.close(descriptor) }
     }
 }
 
@@ -533,7 +536,8 @@ public final class WebSocketMailbox: @unchecked Sendable {
 /// All peers' bytes are received in one buffer, and messages given to the handler where they are in it. So a WebSocket that says nothing costs only what it must
 /// remember, two kilobytes (three for a client's; `./footprint` measures them), and only a frame that's cut gets memory of its own, until the rest has come.
 ///
-/// For more than one core, run a loop on each of several threads, and have the one that listens share what it accepts (``listen(on:backlog:sharingWith:)``).
+/// ``start(_:_:didEnd:)`` has it run on a thread of its own. For more than one core, start one for each, and have the one that listens share what it accepts
+/// (``listen(on:backlog:sharingWith:)``).
 ///
 /// A server's peers aren't encrypted: put it behind something that is.
 public struct WebSocketLoop: ~Copyable {
@@ -1164,5 +1168,57 @@ public struct WebSocketLoop: ~Copyable {
             }
         }
         flushWaiting(&handler)
+    }
+}
+
+// MARK: - On a thread of its own
+
+/// What a loop's thread takes with it, once.
+private protocol WebSocketThreadWork: Sendable { func run() }
+
+private final class WebSocketThread<Handler: WebSocketHandler & ~Copyable>: WebSocketThreadWork {
+    private struct Parts: ~Copyable {
+        var loop: WebSocketLoop, handler: Handler
+        let didEnd: (consuming WebSocketLoop, consuming Handler) -> Void
+
+        consuming func run() {
+            loop.run(&handler)
+            didEnd(loop, handler)
+        }
+    }
+
+    private let parts: Mutex<Parts?>
+
+    init(_ loop: consuming sending WebSocketLoop, _ handler: consuming sending Handler, _ didEnd: sending @escaping (consuming WebSocketLoop, consuming Handler) -> Void) {
+        parts = Mutex(Parts(loop: loop, handler: handler, didEnd: didEnd))
+    }
+
+    func run() { parts.withLock { $0.take() }?.run() }
+}
+
+public extension WebSocketLoop {
+    /// Runs a loop on a thread of its own, until ``WebSocketMailbox/stop()``: it goes on whether or not anybody has the mailbox.
+    ///
+    /// ```swift
+    /// var loop = try WebSocketLoop()
+    /// let port = try loop.listen(on: .loopback(v6: false, port: 0))
+    /// let mailbox = try WebSocketLoop.start(loop, Echo())
+    /// …
+    /// mailbox.stop()
+    /// ```
+    ///
+    /// - Parameter didEnd: Called on that thread once the loop has been told to stop, with the loop and the handler: to go on with ``turn(until:_:)`` until the clients are gone, or to take
+    ///   what the handler has gathered. What's still open when it lets go of the loop is cut.
+    /// - Returns: The loop's mailbox.
+    /// - Throws: ``WebSocketFailure/transfer(_:)`` if there's no thread to be had; the loop is gone then.
+    @discardableResult
+    static func start<Handler: WebSocketHandler & ~Copyable>(
+        _ loop: consuming sending WebSocketLoop, _ handler: consuming sending Handler,
+        didEnd: sending @escaping (_ loop: consuming WebSocketLoop, _ handler: consuming Handler) -> Void = { _, _ in }
+    ) throws(WebSocketFailure) -> WebSocketMailbox {
+        let mailbox = loop.mailbox, work: any WebSocketThreadWork = WebSocketThread(loop, handler, didEnd)
+        // (A stack like the main thread's: what the handler does is anybody's guess.)
+        guard startDetachedThread(quality: QOS_CLASS_USER_INITIATED, stackByteCount: 8 << 20, { work.run() }) else { throw .transfer(.noThread) }
+        return mailbox
     }
 }

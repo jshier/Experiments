@@ -43,7 +43,7 @@ public struct ResponseReader: ~Copyable {
         /// `--ignore-content-length`.
         public var ignoresLength = false
         /// `--http0.9`: an answer without a head is all body.
-        var acceptsHeadless = false
+        package var acceptsHeadless = false
         /// The connection has answered before, with a head: every answer has one.
         var isReused = false
         /// ``ResponseReader/strictHosts`` learns from `Strict-Transport-Security`.
@@ -80,11 +80,20 @@ public struct ResponseReader: ~Copyable {
 
     /// curl's limit on a response's heads.
     static let maximumHeadByteCount = 300 << 10
+    /// And on how many fields one has.
+    private static let maximumFieldCount = 5000
+
+    /// (There may be any number of extensions, each line's short, and trailers are limited as heads are.)
+    private static var chunkedDecoder: HTTP1ChunkedDecoder {
+        var decoder = HTTP1ChunkedDecoder(maximumTotalExtensionByteCount: .max, allowsBareLineFeed: true, allowsLooseSizeLines: true, maximumTrailerCount: maximumFieldCount)
+        decoder.maximumTrailerSectionByteCount = maximumHeadByteCount
+        return decoder
+    }
 
     public internal(set) var phase = Phase.head
     private var parser: HTTP1ResponseParser
     private var framing = HTTP1Framing()
-    private var chunks = HTTP1ChunkedDecoder(allowsBareLineFeed: true)
+    private var chunks = Self.chunkedDecoder
     /// The head of a response that came as events, written out.
     var headText: [UInt8] = []
     /// How long that is, or would be.
@@ -111,7 +120,7 @@ public struct ResponseReader: ~Copyable {
     /// The head being read has been put right once.
     private var isRepaired = false
     /// The final head's `Set-Cookie` values.
-    public private(set) var cookies: [[UInt8]] = []
+    public internal(set) var cookies: [[UInt8]] = []
     /// A 100 (Continue) came.
     public private(set) var continues = false
     /// The final status, once its head has been read: 0 before.
@@ -124,8 +133,8 @@ public struct ResponseReader: ~Copyable {
     private var isAbandoned = false
     /// A `Content-Length` too large to be one.
     private var hasUnusableLength = false
-    /// What has come so far could be the start of an HTTP/1 response.
-    private var isHTTP = true
+    /// What has come so far could be the start of an HTTP/1 response; and whether that's to be looked at: once, and again after fewer than five bytes.
+    private var isHTTP = true, isUndecided = true
     /// The fields that come are trailers (a response that comes as events).
     var isReadingTrailers = false
     /// Whether any byte of a response has been seen.
@@ -134,7 +143,7 @@ public struct ResponseReader: ~Copyable {
     public init() {
         var options = HTTP1ParserOptions()
         options.maximumHeadByteCount = Self.maximumHeadByteCount
-        options.maximumFieldCount = 5000 // curl's
+        options.maximumFieldCount = Self.maximumFieldCount
         // As curl: real servers end lines with a bare LF, and nothing here forwards a message to a parser that would
         // see its end elsewhere.
         options.allowsBareLineFeed = true
@@ -171,7 +180,7 @@ public struct ResponseReader: ~Copyable {
         allowsReuse = false
         isAbandoned = false
         hasBegun = false
-        isHTTP = true
+        (isHTTP, isUndecided) = (true, true)
         hasUnusableLength = false
     }
 
@@ -199,30 +208,31 @@ public struct ResponseReader: ~Copyable {
             throw error
         }
         try handler.flush()
-        // A head that fills the buffer needs a larger one (the parser has its own limit). Moving it is safe now: nothing refers
+        // A head that fills the buffer needs a larger one (the parser has its own limit), and so does a trailer. Moving it is safe now: nothing refers
         // to it.
-        if case .head = phase, buffer.isFull { buffer.reserveCapacity(buffer.capacity &* 2) }
+        switch phase {
+        case .head, .chunked: if buffer.isFull { buffer.reserveCapacity(buffer.capacity &* 2) }
+        default: break
+        }
     }
 
     /// Goes through the bytes there are. Those consumed stay where they are until the caller receives again.
     private mutating func processAvailable(_ buffer: inout ByteBuffer, handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo) throws(TransferError) {
-        if !hasBegun, !buffer.isEmpty {
+        if isUndecided, !buffer.isEmpty {
+            isUndecided = false
             let count = Swift.min(buffer.unreadByteCount, 5)
             isHTTP = buffer.unread.extracting(first: count).bytesEqual(("HTTP/" as StaticString).bytes.extracting(first: count))
-            begin(&info)
+            if !hasBegun { begin(&info) }
         }
         while true {
             switch phase {
-            case .head where !isHTTP && (expectations.isReused || expectations.acceptsHeadless):
-                guard !expectations.isReused else { throw .invalidStatusLine }
-                // (Only a head could have answered that.)
-                guard !expectations.isHead else { throw .emptyReply }
-                info.expectedDownload = -1
-                phase = .untilClose
+            case .head where !isHTTP: try beginHeadless(&info)
             case .head:
                 switch try readHead(buffer.unread, handler: &handler, info: &info) {
                 case let .end(byteCount): buffer.consume(byteCount)
-                case .needsMore: return
+                case .needsMore:
+                    if buffer.unreadByteCount < 5, headsByteCount == 0 { isUndecided = true }
+                    return
                 case let .needsRepair(byteCount):
                     // What's shown is what was sent.
                     headText.removeAll(keepingCapacity: true)
@@ -250,6 +260,17 @@ public struct ResponseReader: ~Copyable {
             case .streamed, .done: return
             }
         }
+    }
+
+    /// The body begins with the first byte, if an answer without a head will do. Otherwise it fails at once: nothing that comes makes a head of it.
+    @inline(never)
+    private mutating func beginHeadless(_ info: inout TransferInfo) throws(TransferError) {
+        guard !expectations.isReused else { throw .invalidStatusLine }
+        guard expectations.acceptsHeadless else { throw .headless }
+        // (Only a head could have answered that.)
+        guard !expectations.isHead else { throw .emptyReply }
+        info.expectedDownload = -1
+        phase = .untilClose
     }
 
     mutating func begin(_ info: inout TransferInfo) {
@@ -502,27 +523,30 @@ public struct ResponseReader: ~Copyable {
             phase = .untilClose
         case .chunked:
             info.expectedDownload = -1
-            chunks = HTTP1ChunkedDecoder(allowsBareLineFeed: true)
+            chunks = Self.chunkedDecoder
             phase = .chunked
         }
         if !expectations.decodes.isEmpty, case .deliver = disposition, !isDone {
-            if expectations.decodes.contains(.transfer) { addTransferCodings(isStreamed: isStreamed) }
+            if expectations.decodes.contains(.transfer) { try addTransferCodings(isStreamed: isStreamed) }
             if !contentEncoding.isEmpty { try prepareDecoder() }
         }
     }
 
     /// The codings of the way go on top of the content's own, if those are to be decoded.
     @inline(never)
-    private mutating func addTransferCodings(isStreamed: Bool) {
-        var codings = expectations.decodes.contains(.content) ? contentEncoding : []
+    private mutating func addTransferCodings(isStreamed: Bool) throws(TransferError) {
+        var codings = expectations.decodes.contains(.content) ? contentEncoding : [], count = 0
         defer { contentEncoding = codings }
         guard !isStreamed else { return }
         HTTPList.forEachElement(of: transferEncoding.span.bytes) {
             let name = HTTPToken.prefix($0, upTo: 0x3B)
+            count += 1
             guard !name.equalsIgnoringASCIICase("chunked"), !name.equalsIgnoringASCIICase("identity") else { return }
             if !codings.isEmpty { codings.append(UInt8(ascii: ",")) }
             codings.append(copying: name)
         }
+        // (`chunked` counts.)
+        guard count <= 5 else { throw Self.tooManyCodings("transfer") }
     }
 
     /// How a body is framed that's coded for the way: an error, unless that was asked for, or it's kept as it comes.
@@ -592,6 +616,8 @@ public struct ResponseReader: ~Copyable {
             case let .trailer(field): try handler.receiveTrailer(field)
             case .end:
                 phase = .done
+                // (Who writes sizes so may have meant another end than this one.)
+                if chunks.hasLooseSizeLines { allowsReuse = false }
                 try finishBody(handler: &handler)
                 break loop
             case .needsMore: break loop
@@ -606,6 +632,9 @@ public struct ResponseReader: ~Copyable {
             TransferError(.receiveError, "chunk hex-length char not a hex digit: 0x\(String(bytes.byte(at: 0), radix: 16))")
         case .invalidChunkSize, .chunkExtensionsTooLong: TransferError(.receiveError, "invalid chunk size in chunked-encoding")
         case .invalidChunkEnd: TransferError(.receiveError, "Malformed encoding found in chunked-encoding")
+        // Trailers.
+        case .headTooLarge: TransferError(.receiveError, "Too large trailers in chunked-encoding: more than \(maximumHeadByteCount) bytes")
+        case .tooManyFields, .invalidFieldName, .invalidFieldValue, .invalidLineEnding, .obsoleteLineFolding: headError(error, bytes)
         default: TransferError(.receiveError, "Failed reading the chunked-encoded stream")
         }
     }
@@ -632,7 +661,7 @@ public struct ResponseReader: ~Copyable {
                 try decoder!.decoder.reset(contentEncoding: contentEncoding.span.bytes)
             }
         } catch {
-            throw Self.unknownCoding
+            throw Self.unusableCoding(error)
         }
         decoded.reserveCapacity(256 << 10)
         isDecoding = true
@@ -657,7 +686,11 @@ public struct ResponseReader: ~Copyable {
             }
             // The output filled up: there may be more, from no more input.
             if progress.status == .needsOutput { continue }
-            guard position < bytes.byteCount, progress.status != .finished, progress.consumed > 0 || progress.produced > 0 else { return }
+            guard position < bytes.byteCount, progress.status != .finished, progress.consumed > 0 || progress.produced > 0 else {
+                // (Nothing follows what's finished.)
+                if progress.status == .finished, position < bytes.byteCount || decoder!.decoder.hasBytesAfterEnd { throw Self.invalidCoding }
+                return
+            }
         }
     }
 
@@ -677,7 +710,11 @@ public struct ResponseReader: ~Copyable {
     }
 
     // (What the reader of a streamed body says, too.)
-    static var unknownCoding: TransferError { TransferError(.badContentEncoding, "Unrecognized content encoding type") }
+    static func unusableCoding(_ error: HTTPPayloadError) -> TransferError {
+        error == .tooManyCodings ? tooManyCodings("content") : TransferError(.badContentEncoding, "Unrecognized content encoding type")
+    }
+
+    private static func tooManyCodings(_ kind: String) -> TransferError { TransferError(.badContentEncoding, "Reject response exceeding limit of 5 \(kind) encodings") }
     static var invalidCoding: TransferError { TransferError(.badContentEncoding, "Error while processing content unencoding: invalid data") }
     static func unfinishedCoding(_ contentEncoding: [UInt8]) -> TransferError {
         TransferError(.badContentEncoding, "\(codingName(contentEncoding)) stream ended before completion")

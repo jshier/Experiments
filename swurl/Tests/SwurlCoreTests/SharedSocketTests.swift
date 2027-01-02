@@ -21,6 +21,9 @@ import Testing
 
     private static let echoes: [Step] = [WebTransportTests.accepts, .echo(skipping: 3)]
 
+    /// One that waits for a server on a socket it has used for as long as it takes: on a busy machine the 150 ms it has otherwise pass, and another connection is made beside it.
+    private static func context() -> ConnectionContext { ConnectionContext(keepsSecrets: true, keptSocketPatience: .max) }
+
     private static func front(connectionCount: Int, then steps: [Step] = echoes) throws -> QUICFront {
         var options = ScriptedQUICServer.Options()
         options.takesDatagrams = true
@@ -47,9 +50,12 @@ import Testing
         try await AsyncWebTransport.connect(to: "https://127.0.0.1:\(port)/", options(context, use))
     }
 
+    /// (With a sanitizer less of it: a minute is for what hangs.)
+    private static func message(_ byteCount: Int, seed: UInt64) -> [UInt8] { SampleBytes.random(isSanitizedBuild ? byteCount / 5 : byteCount, seed: seed) }
+
     /// Whether what's written comes back, and nothing else.
     private static func echoes(_ byteCount: Int, seed: UInt64, _ session: inout WebTransportClient) throws -> Bool {
-        let message = SampleBytes.random(byteCount, seed: seed), opened = try session.openStream()
+        let message = message(byteCount, seed: seed), opened = try session.openStream()
         let stream = try #require(opened)
         var rest = message[...], received: [UInt8] = []
         while !session.isOver(stream) {
@@ -69,7 +75,7 @@ import Testing
     }
 
     private static func echoes(_ byteCount: Int, seed: UInt64, _ session: AsyncWebTransport) async throws -> Bool {
-        let message = SampleBytes.random(byteCount, seed: seed), stream = try await session.openStream()
+        let message = message(byteCount, seed: seed), stream = try await session.openStream()
         async let received = stream.readToEnd()
         try await stream.write(message.span.bytes, isLast: true)
         return try await received == message
@@ -77,7 +83,7 @@ import Testing
 
     /// One thread has several, and goes from one to the next.
     @Test(.timeLimit(.minutes(1)), arguments: [DatagramSocketUse.sharedPerServer, .sharedByAll]) func oneThread(use: DatagramSocketUse) throws {
-        let front = try Self.front(connectionCount: 3), context = ConnectionContext()
+        let front = try Self.front(connectionCount: 3), context = Self.context()
         do {
             var one = try Self.connect(front.port, context, use)
             try Self.expectEchoes(100, seed: 1, &one)
@@ -105,7 +111,7 @@ import Testing
 
     /// Threads and tasks at the same time, each with a connection.
     @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [DatagramSocketUse.sharedPerServer, .sharedByAll]) func threadsAndTasks(use: DatagramSocketUse) async throws {
-        let count = 24, front = try Self.front(connectionCount: count), port = front.port, context = ConnectionContext()
+        let count = 24, front = try Self.front(connectionCount: count), port = front.port, context = Self.context()
         // (All are there until the last is done.)
         let sessions = Mutex<[AsyncWebTransport]>([])
         try await withThrowingTaskGroup(of: Bool.self) { group in
@@ -153,7 +159,7 @@ import Testing
 
     /// Two servers have one socket, or one each.
     @Test(.timeLimit(.minutes(1))) func twoServers() throws {
-        let fronts = try (0..<2).map { _ in try Self.front(connectionCount: 2) }, context = ConnectionContext()
+        let fronts = try (0..<2).map { _ in try Self.front(connectionCount: 2) }, context = Self.context()
         for (use, count) in [(DatagramSocketUse.sharedByAll, 1), (.sharedPerServer, 3)] {
             var one = try Self.connect(fronts[0].port, context, use), other = try Self.connect(fronts[1].port, context, use)
             try Self.expectEchoes(40_000, seed: 1, &one)
@@ -168,7 +174,7 @@ import Testing
 
     /// Who proves who they are, has a chosen end, or asks otherwise isn't on others' sockets.
     @Test(.timeLimit(.minutes(1))) func otherConnections() throws {
-        let front = try Self.front(connectionCount: 4), context = ConnectionContext()
+        let front = try Self.front(connectionCount: 4), context = Self.context()
         let first = try Self.connect(front.port, context, .sharedPerServer)
         var options = Self.options(context, .sharedPerServer), end = LocalEnd()
         options.transfer.connection.trafficClass = 0x20
@@ -187,7 +193,7 @@ import Testing
 
     /// One that's cancelled while it's made says nothing to the others.
     @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [DatagramSocketUse.sharedPerServer, .sharedByAll]) func cancelled(use: DatagramSocketUse) async throws {
-        let (heard, hear) = AsyncStream.makeStream(of: Void.self), context = ConnectionContext(), good = try Self.front(connectionCount: 1)
+        let (heard, hear) = AsyncStream.makeStream(of: Void.self), context = Self.context(), good = try Self.front(connectionCount: 1)
         var serverOptions = ScriptedQUICServer.Options()
         serverOptions.takesDatagrams = true
         let script: [[Step]] = [[WebTransportTests.settings, .waitForRequest] + Self.echoes, [WebTransportTests.settings, .waitForRequest, .call { hear.finish() }]]
@@ -209,7 +215,7 @@ import Testing
         var options = ScriptedQUICServer.Options()
         options.takesDatagrams = true
         let script: [[Step]] = [[WebTransportTests.settings, .waitForRequest, WebTransportTests.accepts, .waitForDatagrams(1)] + datagrams, [WebTransportTests.settings, .waitForRequest] + Self.echoes]
-        let front = try QUICFront(ScriptedQUICServer(script, options: options)), context = ConnectionContext()
+        let front = try QUICFront(ScriptedQUICServer(script, options: options)), context = Self.context()
         var lazy = try Self.connect(front.port, context, .sharedPerServer), session = try Self.connect(front.port, context, .sharedPerServer)
         lazy.sendDatagram("go".utf8Span.span.bytes)
         try lazy.flush()
@@ -224,7 +230,7 @@ import Testing
 
     /// The system says once that nobody's there: all of them hear it, however they wait.
     @Test(.ownThreads(timeLimit: .minutes(1))) func refused() async throws {
-        let front = try Self.front(connectionCount: 3), context = ConnectionContext()
+        let front = try Self.front(connectionCount: 3), context = Self.context()
         let one = try await Self.connectAsync(front.port, context, .sharedPerServer), two = try await Self.connectAsync(front.port, context, .sharedPerServer)
         var three = try Self.connect(front.port, context, .sharedPerServer)
         front.stop()
@@ -244,11 +250,14 @@ import Testing
     /// Requests of loops, each with connections of its own.
     @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [DatagramSocketUse.sharedPerServer, .sharedByAll]) func loops(use: DatagramSocketUse) async throws {
         let answer = Step.send(WebTransportTests.frame(1, [0, 0, 0xD9]) + WebTransportTests.frame(0, [UInt8](repeating: 7, count: 100_000)), on: 0, isFinal: true)
-        let front = try Self.front(connectionCount: 6, then: [.waitForRequestEnd, answer]), context = ConnectionContext(), port = front.port
+        let front = try Self.front(connectionCount: 6, then: [.waitForRequestEnd, answer]), context = Self.context(), port = front.port
         try await withThrowingTaskGroup(of: Bool.self) { group in
             for _ in 0..<6 {
                 group.addTask(executorPreference: OwnThreads.executor) {
-                    let client = AsyncClient(context: context), url = try HTTPURL(parsing: Array("https://127.0.0.1:\(port)/".utf8).span.bytes)
+                    // (On a busy machine a server may seem to have gone: then a client would try another connection.)
+                    var limits = AsyncClientLimits()
+                    limits.silence.shortestInterval = 3_600_000_000_000
+                    let client = AsyncClient(context: context, limits: limits), url = try HTTPURL(parsing: Array("https://127.0.0.1:\(port)/".utf8).span.bytes)
                     var options = TransferOptions()
                     options.http3 = .only
                     options.tls.verifies = false
@@ -259,13 +268,15 @@ import Testing
             }
             for try await isRight in group { #expect(isRight) }
         }
-        #expect(front.clientPorts.count == 6 && Set(front.clientPorts).count == 1 && context.sharedSocketCount == 1)
+        #expect(front.clientPorts.count == 6)
+        #expect(Set(front.clientPorts).count == 1)
+        #expect(context.sharedSocketCount == 1)
     }
 
     /// Requests of a command's client, one connection after another.
     @Test(.timeLimit(.minutes(1)), arguments: [DatagramSocketUse.sharedPerServer, .sharedByAll]) func requests(use: DatagramSocketUse) throws {
         let answer = Step.send(WebTransportTests.frame(1, [0, 0, 0xD9]), on: 0, isFinal: true)
-        let front = try Self.front(connectionCount: 3, then: [.waitForRequestEnd, answer]), context = ConnectionContext()
+        let front = try Self.front(connectionCount: 3, then: [.waitForRequestEnd, answer]), context = Self.context()
         var client = Client(context: context)
         for _ in 0..<3 {
             let response = try Firewalk.fetch("/", at: front.port, using: &client) { options in

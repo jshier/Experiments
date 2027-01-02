@@ -36,34 +36,34 @@ struct Messages {
         print("swurl: \(message)\n")
     }
 
-    /// `Warning: …`, wrapped at the terminal's width as curl does it (79 columns).
+    /// `Warning: …`, wrapped at the terminal's width as curl does it (79 columns without one).
     func warning(_ message: String) {
-        if !isSilent { printWrapped(message, prefix: "Warning: ", width: 70) }
+        if !isSilent { printWrapped(message, prefix: "Warning: ", width: TerminalWidth.columns - 9) }
     }
 
-    /// Something wrong with a file of options or a variable, wrapped where curl wraps it, whose name is a letter shorter.
+    /// Something wrong with a file of options or a variable, wrapped where curl wraps it, whose name is a letter shorter; in a terminal, where there's room.
     func problem(_ message: String) {
-        if !isSilent || showsErrors { printWrapped(message, prefix: "swurl: ", width: 73) }
+        if !isSilent || showsErrors { printWrapped(message, prefix: "swurl: ", width: TerminalWidth.known.map { $0 - 7 } ?? 73) }
     }
 
     private func printWrapped(_ message: String, prefix: String, width: Int) {
-        var rest = message[...]
-        var text = ""
+        // (However narrow the terminal is.)
+        let width = max(width, 12)
+        // (In bytes, as curl counts them: what isn't ASCII makes a line shorter, never longer.)
+        var rest = message.commandLineBytes[...], text: [UInt8] = []
         while !rest.isEmpty {
-            text += prefix
-            if rest.utf8.count > width {
-                let limit = rest.index(rest.startIndex, offsetBy: width)
-                let cut = rest[..<limit].lastIndex(of: " ").map { rest.index(after: $0) } ?? limit
-                text += rest[..<cut]
-                rest = rest[cut...]
-            } else {
-                text += rest
-                rest = ""
+            text += prefix.utf8
+            var end = rest.endIndex
+            if rest.count > width {
+                let limit = rest.startIndex + width
+                end = rest[..<limit].lastIndex(of: 0x20).map { $0 + 1 } ?? limit
             }
-            text += "\n"
+            text += rest[..<end]
+            text.append(0x0A)
+            rest = rest[end...]
         }
-        print(text)
+        writeAll(descriptor, text)
     }
 
-    func print(_ text: String) { writeAll(descriptor, [UInt8](text.utf8)) }
+    func print(_ text: String) { writeAll(descriptor, text.commandLineBytes) }
 }

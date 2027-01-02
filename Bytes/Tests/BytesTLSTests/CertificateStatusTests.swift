@@ -65,7 +65,7 @@ struct CertificateStatusTests {
 
     @Test func tls13() throws {
         let status = Self.status(Self.response)
-        func check(_ blocks: [[(type: UInt16, contents: [UInt8])]], asks: Bool = true, _ expected: [UInt8]?, _ alert: TLSAlert? = nil) throws {
+        func check(_ blocks: [[(type: UInt16, contents: [UInt8])]], asks: Bool = true, _ expected: [UInt8]?, _ alert: TLSFailure? = nil) throws {
             let result = try outcome13(blocks, asks: asks)
             #expect(result.status == expected)
             #expect(result.error == alert.map { .failed($0) })
@@ -124,7 +124,7 @@ struct CertificateStatusTests {
 
     @Test func tls12() throws {
         let status = Self.status(Self.response)
-        func check(_ announced: [UInt8]?, _ statuses: [[UInt8]], asks: Bool = true, after: TLSHandshakeType = .certificate, _ expected: [UInt8]?, _ alert: TLSAlert? = nil) throws {
+        func check(_ announced: [UInt8]?, _ statuses: [[UInt8]], asks: Bool = true, after: TLSHandshakeType = .certificate, _ expected: [UInt8]?, _ alert: TLSFailure? = nil) throws {
             let result = try outcome12(announced: announced, statuses, asks: asks, after: after)
             #expect(result.status == expected)
             #expect(result.error == alert.map { .failed($0) })

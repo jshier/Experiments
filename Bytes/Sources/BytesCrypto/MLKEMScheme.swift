@@ -37,7 +37,7 @@ enum MLKEMScheme {
 
     /// Fills two vectors from the system's secure generator.
     static func random(into output: MLKEMMemory) {
-        var generator = SystemRandomNumberGenerator()
+        var generator = SystemGenerator()
         for index in 0..<4 {
             output.setWord(index, generator.next())
         }

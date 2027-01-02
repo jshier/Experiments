@@ -307,7 +307,8 @@ public struct HPACKEncoder: ~Copyable {
         // A whole match: the static table's entries for the name, then the dynamic table.
         if staticIndex > 0 {
             var index = staticIndex
-            while index <= 61, case let entry = statics[index], entry.knownName == knownName {
+            // (Unsafe: an unchecked read. Safe: 1 to 61.)
+            while index <= 61, case let entry = unsafe statics[index], entry.knownName == knownName {
                 if Int(entry.valueCount) == valueCount, unsafe equalBytes(entry.value, value, valueCount) {
                     return output.integer(index, mask: 0x7F, flags: 0x80)
                 }

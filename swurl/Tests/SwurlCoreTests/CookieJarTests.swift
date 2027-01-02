@@ -25,18 +25,18 @@ import Testing
     @discardableResult
     static func receive(
         _ field: String, into jar: inout CookieJar, host: String = "www.example.com", path: String = "/x/y/z",
-        isSecure: Bool = false, now: Int = now
+        isSecure: Bool = false, isProxied: Bool = false, now: Int = now
     ) -> Bool {
         jar.receive(setCookie: Array(field.utf8).span.bytes, host: Array(host.utf8).span.bytes, path: Array(path.utf8).span.bytes,
-                    isSecure: isSecure, now: now)
+                    isSecure: isSecure, isProxied: isProxied, now: now)
     }
 
     static func sent(
-        _ jar: CookieJar, to host: String = "www.example.com", path: String = "/x/y/z", isSecure: Bool = false, now: Int = now,
+        _ jar: CookieJar, to host: String = "www.example.com", path: String = "/x/y/z", isSecure: Bool = false, isProxied: Bool = false, now: Int = now,
         extra: String = ""
     ) -> String? {
         var output = Array("<".utf8)
-        let isSent = jar.write(for: Array(host.utf8).span.bytes, path: Array(path.utf8).span.bytes, isSecure: isSecure, now: now,
+        let isSent = jar.write(for: Array(host.utf8).span.bytes, path: Array(path.utf8).span.bytes, isSecure: isSecure, isProxied: isProxied, now: now,
                                appending: Array(extra.utf8), to: &output)
         #expect(isSent == (output.count > 1))
         return isSent ? String(decoding: output.dropFirst(), as: UTF8.self) : nil
@@ -194,10 +194,10 @@ import Testing
 
         // Behind a proxy it's another machine.
         var proxied = CookieJar()
-        proxied.usesProxy = true
-        #expect(!Self.receive("s=1; Secure", into: &proxied, host: host))
-        #expect(Self.receive("s=1; Secure", into: &proxied, host: host, isSecure: true))
-        #expect(Self.sent(proxied, to: host) == nil)
+        #expect(!Self.receive("s=1; Secure", into: &proxied, host: host, isProxied: true))
+        #expect(Self.receive("s=1; Secure", into: &proxied, host: host, isSecure: true, isProxied: true))
+        #expect(Self.sent(proxied, to: host, isProxied: true) == nil)
+        #expect(Self.sent(proxied, to: host) == "s=1")
     }
 
     // MARK: Domains
@@ -389,14 +389,14 @@ import Testing
                 let field = template.utf8.map { $0 == UInt8(ascii: "@") ? byte : $0 }
                 var jar = CookieJar()
                 let host = Array("www.example.com".utf8), path = Array("/x/y".utf8)
-                jar.receive(setCookie: field.span.bytes, host: host.span.bytes, path: path.span.bytes, isSecure: false, now: Self.now)
+                jar.receive(setCookie: field.span.bytes, host: host.span.bytes, path: path.span.bytes, isSecure: false, isProxied: false, now: Self.now)
                 // Never a line more, a field more, or a control character in a request.
                 let lines = jar.serialized(now: Self.now).split(separator: 0x0A).dropFirst(3)
                 #expect(lines.count == jar.count || template.contains("Max-Age"))
                 let fieldCounts = lines.map { line in line.count { $0 == 0x09 } + 1 }
                 #expect(fieldCounts == [Int](repeating: 7, count: lines.count))
                 var sent: [UInt8] = []
-                jar.write(for: host.span.bytes, path: path.span.bytes, isSecure: false, now: Self.now, to: &sent)
+                jar.write(for: host.span.bytes, path: path.span.bytes, isSecure: false, isProxied: false, now: Self.now, to: &sent)
                 #expect(!Self.hasControl(sent))
                 if isControl, byte != 0x09 { #expect(jar.count == 0, "\(template) \(byte)") }
 
@@ -406,7 +406,7 @@ import Testing
                 var read = CookieJar()
                 read.load(file.span.bytes, now: Self.now)
                 sent = []
-                read.write(for: host.span.bytes, path: path.span.bytes, isSecure: true, now: Self.now, to: &sent)
+                read.write(for: host.span.bytes, path: path.span.bytes, isSecure: true, isProxied: false, now: Self.now, to: &sent)
                 #expect(!Self.hasControl(sent))
             }
         }
@@ -418,7 +418,7 @@ import Testing
         for count in 0...field.count {
             var jar = CookieJar()
             let isStored = jar.receive(setCookie: field.span.bytes.extracting(0..<count), host: host.span.bytes, path: field.span.bytes.extracting(0..<0),
-                                       isSecure: false, now: Self.now)
+                                       isSecure: false, isProxied: false, now: Self.now)
             // Refused: before the `=`, and with part of a domain (`Domain=.exa`).
             let isWhole = count >= 5 && !(20...30).contains(count)
             #expect(isStored == isWhole, "\(count)")

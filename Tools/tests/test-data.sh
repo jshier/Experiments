@@ -743,6 +743,16 @@ attach_image() {
         perl -ne 'if (m{^(/dev/disk\d+)\s} && !$done++) { print "$1\n" }'
 }
 detach_image() { hdiutil detach -quiet "$1" 2> /dev/null || hdiutil detach -quiet -force "$1"; }
+# Whether the image is attached, as 0 or how often it's listed: waits (at most 10 s) until it isn't, since a detached image whose
+# mount point's directory was renamed can stay listed for seconds, its devices gone (macOS 27.3.1).
+image_listed() {
+    local tries
+    for ((tries = 0; tries < 100; tries++)); do
+        hdiutil info | grep -q "$work/image.sparseimage" || break
+        sleep 0.1
+    done
+    hdiutil info | grep -c "$work/image.sparseimage" | tr -d ' '
+}
 
 # A leftover holding a mounted disk image (a generator's, its fetch killed outright): it is unmounted and detached before
 # the removal, which never reaches into the volume (its file is still there when the image is attached again). (Mounts
@@ -764,7 +774,7 @@ check "the repository reached through /System/Volumes/Data" "$(ls "$alternate/To
 check "a leftover with a disk image mounted inside, through that path: fetch" \
     "$("$alternate/Tools/test-data" fetch plain > /dev/null 2> "$log"; echo $?)" 0
 check "  unmounted and detached, the leftover removed" \
-    "$(said 'unmounted ') $(said 'detached /dev/disk') $(said 'removed .mounted.generate.AbC123') $(listed .mounted.generate.AbC123) $(hdiutil info | grep -c "$work/image.sparseimage" | tr -d ' ')" \
+    "$(said 'unmounted ') $(said 'detached /dev/disk') $(said 'removed .mounted.generate.AbC123') $(listed .mounted.generate.AbC123) $(image_listed)" \
     "1 1 1 no 0"
 device="$(attach_image "$work/image.sparseimage" "$work/remount" -readonly)"
 check "  the volume's file untouched" "$(cat "$work/remount/file" 2>&1)" "on the volume"
@@ -857,7 +867,7 @@ check "  refused, nothing claimed, the volume's file there" \
     "1 0 0 on the volume"
 check "a leftover that is a mount point: fetch" "$(TESTDATA_ALLOW_LINK=1 fetch plain)" 0
 check "  unmounted and detached, the leftover removed" \
-    "$(said 'unmounted .*mp.generate.AbC123') $(said 'detached /dev/disk') $(said 'removed .mp.generate.AbC123') $(listed .mp.generate.AbC123) $(hdiutil info | grep -c "$work/image.sparseimage" | tr -d ' ')" \
+    "$(said 'unmounted .*mp.generate.AbC123') $(said 'detached /dev/disk') $(said 'removed .mp.generate.AbC123') $(listed .mp.generate.AbC123) $(image_listed)" \
     "1 1 1 no 0"
 device="$(attach_image "$work/image.sparseimage" "$work/remount" -readonly)"
 check "  the volume's file untouched" "$(cat "$work/remount/sub/file" 2>&1)" "on the volume"

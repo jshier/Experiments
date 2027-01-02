@@ -81,7 +81,9 @@ struct EarlyDataTests {
     }
 
     /// What does something, or has a body, waits for the handshake, unlike curl's; and nothing goes early that wasn't asked to.
-    @Test(arguments: ["--tls-earlydata -d a=b", "--tls-earlydata -X DELETE", "--tls-earlydata -X FETCH", "--tls-earlydata -d a -G -X POST", "--tls-earlydata --no-tls-earlydata", ""])
+    @Test(arguments: ["--tls-earlydata -d a=b", "--tls-earlydata -X DELETE", "--tls-earlydata -X FETCH", "--tls-earlydata -d a -G -X POST", "--tls-earlydata --no-tls-earlydata", "",
+                      // (Chunks that the user announced, the last of them alone.)
+                      "--tls-earlydata -H Transfer-Encoding:chunked", "-Z --parallel-max 1 --tls-earlydata -H Transfer-Encoding:chunked"])
     func notSent(_ options: String) throws {
         #expect(try !run(ParityPrograms.swurl, "\(options) --http1.1 -o /dev/null -o /dev/null -w %{tls_earlydata}:%header{early}, {}/last {}/last").contains("1"))
     }

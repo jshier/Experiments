@@ -2,13 +2,15 @@ import Bytes
 import BytesCrypto
 import BytesQUIC
 import BytesQUICTestSupport
+import BytesSecretScan
 import BytesTestSupport
 import BytesTLS
 import BytesTLSTestSupport
 import Foundation
 
-enum Operation: String, CaseIterable {
+enum Operation: String, CaseIterable, ScannedOperation {
     case tls13, tls13AES256 = "tls13-aes256", tls13ChaCha = "tls13-chacha", tls13Unread = "tls13-refused", tls12, tls12Failed = "tls12-failed", ticket = "tls-ticket", quic, quicClosed = "quic-closed"
+    case tls13Logged = "tls13-logged", tls12Logged = "tls12-logged" // With a key log, which doesn't keep what it's given.
     case hmac, hkdf, pbkdf2, scrypt, blake2s, blake2sp
     case gcm, chacha, ctr, cbc, quicMask = "quic-mask"
     case p256Sign = "p256-sign", p256ECDH = "p256-ecdh", p384Sign = "p384-sign", p384ECDH = "p384-ecdh", p521Sign = "p521-sign", p521ECDH = "p521-ecdh"
@@ -27,52 +29,19 @@ enum Operation: String, CaseIterable {
         default: 32
         }
     }
+
+    func prepare(_ preparation: inout Preparation) throws { try preparation.prepare(self) }
 }
 
 // MARK: - The other process: secrets, and the server's side
 
-/// What an operation is given, and what's to be looked for afterwards.
-struct Preparation {
-    private var lines: [String] = []
-
-    /// `isHeld`: a connection needs it while it lasts.
-    private mutating func add(_ name: String, _ bytes: some Collection<UInt8>, isHeld: Bool = false) {
-        var bytes = Array(bytes)
-        while bytes.count % 8 != 0 {
-            bytes.append(0)
-        }
-        lines.append("\(isHeld ? "held" : "secret")\t\(name)\t" + Self.hex(Self.masked(bytes)))
-    }
-
-    /// A value's own memory: a key schedule, a keyed hash's state.
-    private mutating func add<Value: BitwiseCopyable>(_ name: String, of value: Value, isHeld: Bool = false) {
-        withUnsafeBytes(of: value) { bytes in add(name, Array(bytes), isHeld: isHeld) }
-    }
-
-    private mutating func input(_ bytes: [UInt8]) { lines.append("input\t" + Self.hex(bytes)) }
-
-    static func hex(_ bytes: [UInt8]) -> String {
-        var text: [UInt8] = []
-        text.append(asciiHexadecimalOf: bytes.span.bytes, uppercase: false)
-        return String(decoding: text, as: UTF8.self)
-    }
-
-    static func masked(_ bytes: [UInt8]) -> [UInt8] {
-        bytes.indices.map { bytes[$0] ^ UInt8(truncatingIfNeeded: Needles.mask >> (8 * ($0 % 8))) }
-    }
-
-    func write() {
-        for line in lines {
-            print(line)
-        }
-    }
-
-    init(_ operation: Operation) throws {
+private extension Preparation {
+    mutating func prepare(_ operation: Operation) throws {
         switch operation {
-        case .tls13, .tls13Unread: try prepareTLS13(.aes128GCMSHA256)
+        case .tls13, .tls13Unread, .tls13Logged: try prepareTLS13(.aes128GCMSHA256)
         case .tls13AES256: try prepareTLS13(.aes256GCMSHA384)
         case .tls13ChaCha: try prepareTLS13(.chaCha20Poly1305SHA256)
-        case .tls12: try prepareTLS12()
+        case .tls12, .tls12Logged: try prepareTLS12()
         case .tls12Failed: try prepareTLS12(isFinishedBad: true)
         case .ticket: try prepareTicket()
         case .quic, .quicClosed: prepareQUIC()
@@ -84,7 +53,7 @@ struct Preparation {
     }
 
     /// A traffic secret, and the keys and states made from it.
-    private mutating func add(_ name: String, _ secret: TLSSecret, isHeld: Bool = false) {
+    mutating func add(_ name: String, _ secret: TLSSecret, isHeld: Bool = false) {
         add(name, secret.bytes.copied, isHeld: isHeld)
         let keys = TLSTrafficKeys(secret: secret)
         add(name + ": keys", keys.key.span.bytes.copied, isHeld: isHeld)
@@ -95,7 +64,7 @@ struct Preparation {
         }
     }
 
-    private mutating func prepareTLS13(_ suite: TLSCipherSuite) throws {
+    mutating func prepareTLS13(_ suite: TLSCipherSuite) throws {
         var options = TestServer.Options()
         options.suite = suite
         options.applicationProtocol = "http/1.1"
@@ -117,7 +86,7 @@ struct Preparation {
     }
 
     /// A session for a later connection, which is kept while the one it came on is gone.
-    private mutating func prepareTicket() throws {
+    mutating func prepareTicket() throws {
         var options = TestServer.Options()
         options.applicationProtocol = "http/1.1"
         var server = TestServer(options), handshake = Operation.handshake { $0.requestsTickets = true }
@@ -139,7 +108,7 @@ struct Preparation {
         add("binder key", schedule.secret("res binder", transcriptHash: TLSTranscript(suite: options.suite).hash.bytes).bytes.copied)
     }
 
-    private mutating func prepareTLS12(isFinishedBad: Bool = false) throws {
+    mutating func prepareTLS12(isFinishedBad: Bool = false) throws {
         var options = TLS12TestServer.Options()
         options.applicationProtocol = "http/1.1"
         var server = TLS12TestServer(options), handshake = Operation.handshake()
@@ -159,7 +128,7 @@ struct Preparation {
         }
     }
 
-    private mutating func prepareQUIC() {
+    mutating func prepareQUIC() {
         let link = QUICTestLink(tls: Operation.quicTLS)
         link.recorded = []
         precondition(link.connect())
@@ -181,7 +150,7 @@ struct Preparation {
     }
 
     /// The key's DER, and its five secret integers as they're used: limbs, least significant first.
-    private mutating func prepareRSA() {
+    mutating func prepareRSA() {
         let der = try! PEM.decode(RSATimingKeys.bits2048A, label: "PRIVATE KEY")
         input(Self.masked(der))
         // PKCS #8: a sequence of the version, the algorithm, and an octet string with PKCS #1's sequence of integers.
@@ -209,7 +178,7 @@ struct Preparation {
     }
 
     /// The key, and a message with each padding: found as it is, and as it's computed with, in limbs.
-    private mutating func prepareRSADecryption() {
+    mutating func prepareRSADecryption() {
         prepareRSA()
         let publicKey = try! RSA.PrivateKey(pemRepresentation: RSATimingKeys.bits2048A).publicKey
         var generator = SplitMix64(seed: 0x5EC2E7)
@@ -221,7 +190,7 @@ struct Preparation {
         }
     }
 
-    private mutating func preparePKCS12() {
+    mutating func preparePKCS12() {
         let file = [UInt8](Data(base64Encoded: PKCS12Fixture.file)!), password = Array(PKCS12Fixture.password.utf8)
         input(Self.masked(password))
         input(file)
@@ -233,7 +202,7 @@ struct Preparation {
         add("key, reversed", key.reversed())
     }
 
-    private mutating func preparePrimitive(_ operation: Operation) {
+    mutating func preparePrimitive(_ operation: Operation) {
         var generator = SplitMix64(seed: 0x5EC2E7)
         var secret = (0..<operation.secretByteCount).map { _ in UInt8(truncatingIfNeeded: generator.next() >> 24) }
         // Below every curve's order.
@@ -274,7 +243,7 @@ struct Preparation {
             let text = privateKey.pemRepresentation
             var broken = Array(text.utf8)
             broken[broken.count - 40] = 0x21
-            lines[0] = "input\t" + Self.hex(Self.masked(Array((text + text).utf8)))
+            replaceFirstInput(Self.masked(Array((text + text).utf8)))
             input(Self.masked(Array(text.utf8) + broken))
         case .rsaEncrypt: input(try! RSA.PrivateKey(pemRepresentation: RSATimingKeys.bits2048A).publicKey.derRepresentation)
         case .tripleDES: TripleDES(key: key).rounds.withUnsafeBytes { add("round keys", Array($0)) }
@@ -305,6 +274,11 @@ extension Operation {
     /// What `encapsulate` encapsulates: half the secret.
     static func message(_ secret: RawSpan) -> SIMD4<UInt64> { SIMD4((0..<4).map { secret.unsafeLoadUnaligned(fromByteOffset: 8 * $0, as: UInt64.self) }) }
 
+    /// A key log that only looks at its lines.
+    static func log(_ configuration: inout TLSClientConfiguration) {
+        configuration.keyLog = { line in precondition(line.byteCount > 100) }
+    }
+
     /// - Parameter configure: For what isn't in every connection.
     static func handshake(_ configure: (inout TLSClientConfiguration) -> Void = { _ in }) -> TLSClientHandshake {
         var configuration = TLSClientConfiguration(serverName: "example.com", applicationProtocols: [Array("http/1.1".utf8)], offersPostQuantumKeyExchange: false)
@@ -315,12 +289,13 @@ extension Operation {
 
     static var quicTLS: TLSClientConfiguration { QUICTestLink.tlsConfiguration(offersPostQuantumKeyExchange: false) }
 
-    /// Runs with what the other process made; `reach` names a phase and has memory scanned there.
     func perform(_ inputs: [[UInt8]], _ reach: (String) -> Void) {
         switch self {
         case .tls13, .tls13AES256, .tls13ChaCha: Self.tls13(inputs, reach)
         case .tls13Unread: Self.tls13Refused(inputs)
         case .tls12: Self.tls12(inputs, reach)
+        case .tls13Logged: Self.tls13(inputs, isLogged: true, reach)
+        case .tls12Logged: Self.tls12(inputs, isLogged: true, reach)
         case .tls12Failed: Self.tls12Failed(inputs, reach)
         case .ticket: Self.ticket(inputs, reach)
         case .quic: Self.quic(inputs, isClosed: false, reach)
@@ -333,8 +308,8 @@ extension Operation {
         }
     }
 
-    @inline(never) private static func tls13(_ inputs: [[UInt8]], _ reach: (String) -> Void) {
-        var connection = TLSClientConnection(handshake())
+    @inline(never) private static func tls13(_ inputs: [[UInt8]], isLogged: Bool = false, _ reach: (String) -> Void) {
+        var connection = TLSClientConnection(handshake { if isLogged { log(&$0) } })
         var output = [UInt8](repeating: 0, count: 1 << 16)
         let request: [UInt8] = [1, 2, 3], input0 = inputs[0], input1 = inputs[1]
         output.withOutputRawSpan { span in
@@ -391,8 +366,8 @@ extension Operation {
         }
     }
 
-    @inline(never) private static func tls12(_ inputs: [[UInt8]], _ reach: (String) -> Void) {
-        var connection = TLSClientConnection(handshake())
+    @inline(never) private static func tls12(_ inputs: [[UInt8]], isLogged: Bool = false, _ reach: (String) -> Void) {
+        var connection = TLSClientConnection(handshake { if isLogged { log(&$0) } })
         var output = [UInt8](repeating: 0, count: 1 << 16)
         let request: [UInt8] = [1, 2, 3], input0 = inputs[0], input1 = inputs[1], input2 = inputs.last!
         output.withOutputRawSpan { span in
@@ -616,7 +591,7 @@ extension Operation {
                 sink ^= cache.keys(for: id) { InlineArray { secret.byte(at: $0) } }[0]
             }
         case .secretBytes: sink ^= SecretBytes(copying: secret).withBytes { $0.byte(at: 0) }
-        case .tls13, .tls13AES256, .tls13ChaCha, .tls13Unread, .tls12, .tls12Failed, .ticket, .quic, .quicClosed: break
+        case .tls13, .tls13AES256, .tls13ChaCha, .tls13Unread, .tls13Logged, .tls12, .tls12Failed, .tls12Logged, .ticket, .quic, .quicClosed: break
         }
         blackHole(sink ^ key[0])
     }

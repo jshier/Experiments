@@ -691,7 +691,11 @@ enum WebSocketScript {
 
     /// Only the first of several has to wake the loop; none may be left.
     @Test func `work from many threads`() throws {
-        struct Count: WebSocketHandler { mutating func didReceive(_: WebSocketMessage, from _: WebSocketID, _: inout WebSocketSet) {} }
+        struct Count: WebSocketHandler {
+            // (A value without a size has no address of its own: ThreadSanitizer takes an `inout` of one for changes of whatever is there, and crashes.)
+            let size: UInt8 = 0
+            mutating func didReceive(_: WebSocketMessage, from _: WebSocketID, _: inout WebSocketSet) {}
+        }
         var loop = try WebSocketLoop(), count = Count()
         final class Total: Sendable { let count = Atomic<Int>(0) }
         let total = Total(), mailbox = loop.mailbox

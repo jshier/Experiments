@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesCrypto
 internal import BytesSockets
 internal import BytesTLS
 internal import HTTP2
@@ -10,7 +11,8 @@ internal import HTTPBytes
 extension Client {
     /// Whether doing it twice does no harm (RFC 9110 §9.2.1), and there's nothing to send but its head.
     static func isSafe(_ request: RequestOptions, _ kind: RequestKind) -> Bool {
-        guard kind == .get || kind == .head, case .none = request.body else { return false }
+        // (Chunks that the user announced are a body, if only the last one.)
+        guard kind == .get || kind == .head, case .none = request.body, request.header("Transfer-Encoding") == nil else { return false }
         guard let method = request.customMethod else { return true }
         let names: [StaticString] = ["GET", "HEAD", "OPTIONS", "TRACE"]
         return names.contains { method.span.bytes.bytesEqual($0.bytes) }
@@ -25,14 +27,15 @@ extension Client {
     ) throws(ExchangeFailure) -> Bool {
         connection.isDeferred = false
         let deadline = deadline.earlier(connection.setupDeadline)
-        let expected = connection.tls!.session.earlyApplicationProtocol, name = connection.route.securedName ?? [], tls = options.tls
+        let expected = connection.tls!.session.earlyApplicationProtocol, name = connection.route.securedName ?? [], tls = connection.route.security
         let isSent = connection.tls!.session.sendEarlyData(request)
         if isSent { handler.didSecure("SSL sending \(request.byteCount) bytes of early data") }
         do throws(TransferError) {
             try connection.finishSecuring(until: Self.setupDeadline(deadline)) { chain throws(Connection.CertificateRefusal) in
-                try self.verify(chain, status: connection.tls!.session.certificateStatus, host: name, tls)
+                try self.verify(chain, status: connection.tls!.session.certificateStatus, host: name, tls, for: options)
             }
         } catch {
+            showCertificates(options, handler: &handler, info: &info)
             // RFC 8446, D.3: a server that has forgotten TLS 1.3 meanwhile fails at the early data, which it couldn't read. It says so by the version it chooses, or
             // by an alert. (Anyone on the way can say that too: such a request may be made twice, and is at most.) One that just goes may have done what was asked.
             let isUnread = switch connection.securingFailure {
@@ -45,6 +48,7 @@ extension Client {
         info.secured = now()
         if connection.isResumed { info.didResumeSession() }
         handler.didSecure(connection.tlsSummary)
+        showCertificates(of: connection, options, handler: &handler, info: &info)
         let isTaken = isSent && connection.tls!.session.isEarlyDataAccepted
         if isSent {
             handler.didSecure(isTaken ? "Server accepted \(request.byteCount) bytes of TLS early data." : "Server rejected TLS early data.")
@@ -63,8 +67,12 @@ extension Client {
     func secureDeferredHTTP2(
         _ state: HTTP2State, _ connection: Connection, _ options: TransferOptions, deadline: Deadline, handler: inout some TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(ExchangeFailure) {
-        var bytes: [UInt8] = []
         if state.connection.wantsTime { state.connection.measureRoundTrip(now: now()) }
+        // (The request in it may have credentials. It's as large as all that's there from the start: if it grew, they'd stay where it was.)
+        var bytes: [UInt8] = [], byteCount = 0
+        defer { secureZero(&bytes) }
+        for index in 0..<state.connection.segmentCount { byteCount &+= state.connection.segment(at: index).bytes.byteCount }
+        bytes.reserveCapacity(byteCount)
         while state.connection.hasOutput {
             let count = Self.appendSegment(state.connection, to: &bytes)
             _ = state.connection.didSend(count)

@@ -57,6 +57,8 @@ enum SecureParity {
         "-sSk -Z --http1.1 --parallel-max 5 -o /dev/null -w %{http_code}/ {}/get?x=[1-40]", "-sSkL -Z -o /dev/null -w %{num_redirects} {}/redirect/3?[1-20]",
         "-sSk -Z -d @file -o /dev/null -w %{size_upload}/ {}/post?[1-20]", "-sSk -Z -T file -o /dev/null -w %{size_upload}/ {}/put?[1-20]",
         "-sSk -Z --compressed -o /dev/null -w %{http_code}/ {}/gzip?[1-20]",
+        // (A WebSocket that says back what it's told, and never closes.)
+        "-sSk -m 1 -T small {w}/websocket/echo", "-sSk -Z -m 1 -T small {w}/websocket/echo", "-sSk {w}/get", "-sS {w}/websocket",
     ]
 
     /// About an `https` proxy itself: `{P}`.
@@ -143,7 +145,7 @@ enum SecureParity {
     }
 
     /// Those about HTTP/3 as well, which nobody chooses by ALPN and which has one version of TLS. (curl says less there about a list it refuses.)
-    static let http3Cases = cases.filter { line in !["{x}", "--http1.1", "--no-alpn", "--tls-max", " -Z", " nonsense ", " : ", ":foo ", "--sigalgs"].contains { line.contains($0) } }.map { "--http3-only " + $0 } + parallelHTTP3Cases
+    static let http3Cases = cases.filter { line in !["{x}", "--http1.1", "--no-alpn", "--tls-max", " -Z", " nonsense ", " : ", ":foo ", "--sigalgs", "{w}"].contains { line.contains($0) } }.map { "--http3-only " + $0 } + parallelHTTP3Cases
 
     /// `-Z` over HTTP/3, where all share a connection: what's written is the same for all, whatever their order. (Not a gzip body's size: Firewalk's
     /// has the request's fields, which Caddy passes on in another order each time.)
@@ -183,6 +185,14 @@ struct SecureParityTests {
         let curl = try outcome(#require(ParityPrograms.curl), line, SecureParity.port)
         let swurl = try outcome(#require(ParityPrograms.swurl), line, SecureParity.port)
         #expect(swurl == curl)
+    }
+
+    /// An alternative service is for the host that named it: where it redirects to is asked as if there weren't any. (curl asks there by HTTP/3 alone, too, and fails.)
+    @Test(.enabled(if: SecureParity.isRunningHTTP3, "no HTTP/3 server is running (mise run test starts Caddy)"), arguments: ["", "-Z "])
+    func alternativeIsForOneHop(_ options: String) throws {
+        func lastLine(_ line: String) throws -> Substring? { try outcome(#require(ParityPrograms.swurl), options + line, SecureParity.port)[0].split(separator: "\n").last }
+        #expect(try lastLine("-sSk --alt-svc alternatives -w \n%{http_version}:%{num_connects} {l}/get") == "3:1")
+        #expect(try lastLine("-sSkL --alt-svc alternatives -w \n%{http_version}:%{num_connects} {l}/redirect-to?url={}/get") == "2:2")
     }
 
     @Test(.enabled(if: SecureParity.isRunningProxy, "no https proxy is running (mise run test starts nginx)"), arguments: SecureParity.proxyCases)
@@ -227,6 +237,7 @@ struct SecureParityTests {
             }
         }
         try Data((0..<25000).flatMap { String(10_000_000 + $0).utf8 }).write(to: directory.url.appending(path: "file"))
+        if line.contains("{w}") { try Data("hello".utf8).write(to: directory.url.appending(path: "small")) }
         if line.contains("--hsts") {
             try Data("localhost \"20991231 10:00:00\"\n.sub.test \"unlimited\"\n# x\nbad\n".utf8).write(to: directory.url.appending(path: "hosts"))
             try Data("localhost \"20191231 10:00:00\"\n".utf8).write(to: directory.url.appending(path: "old"))
@@ -240,7 +251,7 @@ struct SecureParityTests {
             for (path, lines) in files { try Data(lines.map { $0 + end }.joined().utf8).write(to: directory.url.appending(path: path)) }
         }
         let arguments: [String] = line.split(separator: " ").map {
-            String($0).replacing("{n}", with: "https://a.name.test:\(port)").replacing("{3}", with: "https://localhost:\(SecureParity.http3Port)").replacing("{l}", with: "https://localhost:\(port)").replacing("{L}", with: "http://localhost:\(port)").replacing("{}", with: "https://127.0.0.1:\(port)").replacing("{x}", with: "https://127.0.0.1:\(SecureParity.expiredPort)")
+            String($0).replacing("{n}", with: "https://a.name.test:\(port)").replacing("{3}", with: "https://localhost:\(SecureParity.http3Port)").replacing("{l}", with: "https://localhost:\(port)").replacing("{L}", with: "http://localhost:\(port)").replacing("{w}", with: "wss://127.0.0.1:\(port)").replacing("{}", with: "https://127.0.0.1:\(port)").replacing("{x}", with: "https://127.0.0.1:\(SecureParity.expiredPort)")
         }
         let input: [UInt8]? = line.contains("-T -") ? Array(repeating: 0x62, count: 100_000) : nil
         let result = try Program.run(

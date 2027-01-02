@@ -1,5 +1,6 @@
 internal import Bytes
 public import BytesSockets
+internal import BytesSocketsAsync
 internal import Darwin
 internal import Synchronization
 public import WebSocket
@@ -18,7 +19,7 @@ internal import WebSocketDeflate
 ///
 /// Pings are answered, and the server's Close is seen, only while somebody receives.
 public final class AsyncWebSocket: @unchecked Sendable {
-    // (`@unchecked`: `state` is only used with the lock.)
+    // (`@unchecked`: `state` is only used with the lock. Not in a `Mutex`: what a message is given to runs with the lock, and is told apart by its thread.)
     /// From this much waiting for the server on, whoever sends waits too.
     private static let highWater = 1 << 20
 
@@ -36,6 +37,22 @@ public final class AsyncWebSocket: @unchecked Sendable {
         var isRestAwaited = false
         /// Whether the shared thread was asked to look at what comes over HTTP/3.
         var isLookAwaited = false
+        /// Who's to be woken once the lock is let go of.
+        var wakes: Wakes = []
+    }
+
+    private struct Wakes: OptionSet {
+        let rawValue: UInt8
+        static var receivers: Self { Self(rawValue: 1) }
+        static var senders: Self { Self(rawValue: 2) }
+        /// Everybody, for good.
+        static var end: Self { Self(rawValue: 4) }
+    }
+
+    private struct DueCalls: OptionSet {
+        let rawValue: UInt8
+        static var ready: Self { Self(rawValue: 1) }
+        static var time: Self { Self(rawValue: 2) }
     }
 
     /// How long what comes over HTTP/3 may wait to be acknowledged while nobody receives, in nanoseconds: less than the 25 ms that QUIC allows by default.
@@ -49,6 +66,9 @@ public final class AsyncWebSocket: @unchecked Sendable {
     private let readiness: SocketReadiness
     /// The thread that a message is given to its closure on, for that long: whoever calls from there has the lock already.
     private let givingThread = Atomic<UInt>(0)
+    /// What the shared thread came with (``DueCalls``), for whoever has the lock: it doesn't wait for one WebSocket, whose closure may take its time with a message, as all
+    /// others wait for it. Set before looking whether the lock is free, and looked at after letting go of it, so that one of the two sees the other.
+    private let dueCalls = Atomic<UInt8>(0)
     /// What the server agreed to.
     public let response: WebSocketUpgradeResponse
 
@@ -95,8 +115,29 @@ public final class AsyncWebSocket: @unchecked Sendable {
     private func withState<Value, Failure: Error>(_ body: (inout State) throws(Failure) -> Value) throws(Failure) -> Value {
         precondition(!isGivingHere, "A WebSocket is used from the closure it gives a message to, which has to return first")
         lock.lock()
-        defer { lock.unlock() }
+        // (When `body` throws, too.)
+        defer {
+            unlock()
+            atomicMemoryFence(ordering: .sequentiallyConsistent)
+            if dueCalls.load(ordering: .relaxed) != 0 { takeDueCalls() }
+        }
         return try body(&state)
+    }
+
+    /// Lets go of the lock, and wakes those who are to be. (After it: a task may go on at once, or its cancellation handler need what the resuming has.)
+    @inline(__always)
+    private func unlock() {
+        let wakes = state.wakes
+        state.wakes = []
+        lock.unlock()
+        if !wakes.isEmpty { wake(wakes) }
+    }
+
+    @inline(never)
+    private func wake(_ wakes: Wakes) {
+        if wakes.contains(.end) { return readiness.end() }
+        if wakes.contains(.receivers) { readiness.wake() }
+        if wakes.contains(.senders) { readiness.wakeSenders() }
     }
 
     /// Whether the caller is in a closure that's given a message.
@@ -111,7 +152,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
     private func fail(_ state: inout State, _ failure: WebSocketFailure) {
         guard state.failure == nil else { return }
         state.failure = failure
-        readiness.end()
+        state.wakes.insert(.end)
     }
 
     // MARK: - Sending
@@ -120,8 +161,10 @@ public final class AsyncWebSocket: @unchecked Sendable {
     ///
     /// It returns when the system has it; or, if the server doesn't take messages as fast as they're sent, once less than a megabyte waits for it, which then goes by itself.
     /// - Parameter payload: The message: text must be UTF-8.
-    /// - Throws: ``WebSocketFailure``. After ``WebSocketFailure/timedOut`` and ``WebSocketFailure/cancelled`` the message is still going.
+    /// - Throws: ``WebSocketFailure``. After ``WebSocketFailure/timedOut`` the message is still going; after ``WebSocketFailure/cancelled`` too, unless the task was cancelled
+    ///   before: then nothing was sent. (`withTaskCancellationShield` is for a last word.)
     public func send(_ payload: RawSpan, as kind: WebSocketMessageKind, until deadline: Deadline = .none) async throws(WebSocketFailure) {
+        if Task.isCancelled { throw .cancelled }
         try await waitUntilTaken(since: withState { state throws(WebSocketFailure) in
             if let failure = state.failure { throw failure }
             try state.client.queue(payload, as: kind)
@@ -163,6 +206,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
 
     /// Sends a ping of at most 125 bytes, as a message is sent. The server's pong is seen while somebody receives, and shows in ``roundTrip``.
     public func sendPing(_ payload: RawSpan = RawSpan(), until deadline: Deadline = .none) async throws(WebSocketFailure) {
+        if Task.isCancelled { throw .cancelled }
         try await waitUntilTaken(since: withState { state throws(WebSocketFailure) in
             if let failure = state.failure { throw failure }
             try state.client.queuePing(payload)
@@ -187,17 +231,17 @@ public final class AsyncWebSocket: @unchecked Sendable {
             // (Receiving goes on, and finds the end, or what came before it.)
             state.client.giveUpSending(error)
             state.isDrained = false
-            if state.waitingReceiverCount > 0 { readiness.wake() }
+            if state.waitingReceiverCount > 0 { state.wakes.insert(.receivers) }
             if state.hasWaitingSenders {
                 state.hasWaitingSenders = false
-                readiness.wakeSenders()
+                state.wakes.insert(.senders)
             }
             awaitTime(state)
             throw error
         }
         if state.hasWaitingSenders, state.client.socket.outputByteCount <= Self.highWater {
             state.hasWaitingSenders = false
-            readiness.wakeSenders()
+            state.wakes.insert(.senders)
         }
         awaitRest(&state)
         awaitTime(state)
@@ -212,7 +256,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
             let count = state.client.receiveMeanwhile()
             if count > 0 {
                 state.isDrained = false
-                if state.waitingReceiverCount > 0 { readiness.wake() }
+                if state.waitingReceiverCount > 0 { state.wakes.insert(.receivers) }
             } else if count < 0, errno == EAGAIN {
                 // (The socket has room, so that's at once; but others have the lock meanwhile.)
                 if state.client.transport.hasUntold { return readiness.watchWriting() }
@@ -221,17 +265,33 @@ public final class AsyncWebSocket: @unchecked Sendable {
         } while try !state.client.pushNow()
     }
 
+    /// The shared thread's turn, or that of whoever has the lock.
     private func act(on call: SocketReadiness.Call) {
-        withState { state in
-            switch call {
-            case .ready:
-                guard state.failure == nil else { return }
+        dueCalls.bitwiseOr((call == .time ? DueCalls.time : .ready).rawValue, ordering: .relaxed)
+        atomicMemoryFence(ordering: .sequentiallyConsistent)
+        takeDueCalls()
+    }
+
+    /// As the shared thread does once a time has come, for tests.
+    package func actOnTime() { act(on: .time) }
+    /// Whether it came with something that nobody has done yet, for tests.
+    package var hasDueCalls: Bool { dueCalls.load(ordering: .relaxed) != 0 }
+
+    /// Does what the shared thread came with, unless somebody has the lock: they do it once they're done.
+    @inline(never)
+    private func takeDueCalls() {
+        while dueCalls.load(ordering: .relaxed) != 0, lock.lockIfFree() {
+            let calls = DueCalls(rawValue: dueCalls.exchange(0, ordering: .relaxed))
+            if calls.contains(.ready), state.failure == nil {
                 if state.client.hasUnsent { try? push(&state) }
                 if state.waitingReceiverCount == 0 { lookLater(&state) }
-            case .time:
+            }
+            if calls.contains(.time) {
                 rest(&state, at: now())
                 tick(&state)
             }
+            unlock()
+            atomicMemoryFence(ordering: .sequentiallyConsistent)
         }
     }
 
@@ -259,7 +319,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
         // (What has come stays where it is, and the server waits, unless somebody receives.)
         if tunnel.tick() {
             state.isDrained = false
-            if state.waitingReceiverCount > 0 { readiness.wake() }
+            if state.waitingReceiverCount > 0 { state.wakes.insert(.receivers) }
         }
         if state.client.hasUnsent { try? push(&state) } else { awaitTime(state) }
         awaitArrival(&state)
@@ -291,16 +351,22 @@ public final class AsyncWebSocket: @unchecked Sendable {
 
     // MARK: - Receiving
 
-    /// Waits for the next message, and gives it to `body` where it was received: nothing is copied. While `body` runs, nobody else can use the WebSocket: keep it short. Nor can `body`: sending from it is ``WebSocketFailure/inUse``.
+    /// Waits for the next message, and gives it to `body` where it was received: nothing is copied. While `body` runs, nobody else can use the WebSocket: keep it short. Nor can `body` itself: a call from there ends the program, as it would wait for itself.
     ///
     /// - Returns: What `body` returned, or `nil` once the server has closed (``closeCode``).
     /// - Throws: ``WebSocketFailure``. After ``WebSocketFailure/timedOut`` and ``WebSocketFailure/cancelled`` it can be called again; what has come of a message is kept.
     public func receive<Value>(until deadline: Deadline = .none, _ body: (WebSocketMessage) -> Value) async throws(WebSocketFailure) -> Value? {
+        // (Though there may be a message: a server that always has one would keep the task for ever.)
+        if Task.isCancelled { throw .cancelled }
         var hasWaited = false
         while true {
             var value: Value?
             let step = try withState { state throws(WebSocketFailure) in
-                if hasWaited { state.waitingReceiverCount -= 1 }
+                if hasWaited {
+                    state.waitingReceiverCount -= 1
+                    // (What woke this task is news, and told once: another that came by meanwhile, without having waited, may have noted that there was nothing.)
+                    state.isDrained = false
+                }
                 let step = try receive(&state) { value = body($0) }
                 if step == .wait { state.waitingReceiverCount += 1 } else { lookLater(&state) }
                 return step
@@ -401,7 +467,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
     /// Tells others that wait of what this one has received and not used: no event does.
     @inline(__always)
     private func wakeOthers(_ state: inout State) {
-        if state.waitingReceiverCount > 0, state.client.socket.isClosed || !state.isDrained || !state.client.received.isEmpty { readiness.wake() }
+        if state.waitingReceiverCount > 0, state.client.socket.isClosed || !state.isDrained || !state.client.received.isEmpty { state.wakes.insert(.receivers) }
     }
 
     // MARK: - Closing
@@ -412,6 +478,8 @@ public final class AsyncWebSocket: @unchecked Sendable {
 
     /// Closes: says so, and waits for the server's answer. Messages that still come are dropped.
     ///
+    /// What was sent before goes first. So it waits in a task that was cancelled, too, which is where it's mostly called: until the server has answered, or `deadline`.
+    ///
     /// - Parameter deadline: By when the answer must have come. In five seconds, unless it's given.
     public func close(_ code: WebSocketCloseCode = .normal, reason: String = "", until deadline: Deadline? = nil) async {
         let deadline = Deadline.closing(deadline)
@@ -420,7 +488,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
             if state.failure == nil { try? push(&state) }
         }
         // (By then, whatever the server still has to say.)
-        while now() < deadline.time, await (try? receive(until: deadline) { _ in true }) == true {}
+        await withTaskCancellationShield { while now() < deadline.time, await (try? receive(until: deadline) { _ in true }) == true {} }
         withState { state in
             guard state.failure == nil else { return }
             fail(&state, .closing)

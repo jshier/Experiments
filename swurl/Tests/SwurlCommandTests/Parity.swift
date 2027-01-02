@@ -52,14 +52,17 @@ struct Parity: Sendable, CustomTestStringConvertible {
     var input: [UInt8]?
     var files: [String: [UInt8]]
     var environment: [String: String]
+    /// A line for `/bin/sh` in which `"$@"` is the program and its arguments: for what those can't say (descriptors that are closed, pipes with names, bytes that are no text).
+    var shell: String?
     var quirks: [Quirk]
 
     /// - Parameters:
     ///   - command: The arguments, separated by spaces; `'…'` keeps some together.
     ///   - servers: Empty: one that answers ten requests on each of three connections with `ok`.
+    ///   - shell: ``shell``.
     init(
         _ name: String, _ command: String, _ servers: Script..., address: ScriptedServer.Address = .ipv4, input: [UInt8]? = nil,
-        files: [String: [UInt8]] = [:], environment: [String: String] = [:], quirks: [Quirk] = []
+        files: [String: [UInt8]] = [:], environment: [String: String] = [:], shell: String? = nil, quirks: [Quirk] = []
     ) {
         self.name = name
         arguments = Self.split(command)
@@ -68,6 +71,7 @@ struct Parity: Sendable, CustomTestStringConvertible {
         self.input = input
         self.files = files
         self.environment = environment
+        self.shell = shell
         self.quirks = quirks
     }
 
@@ -132,8 +136,12 @@ enum ParityPrograms {
         return access(path, X_OK) == 0 ? path : nil
     }()
 
-    /// Beside the test bundle (`….xctest/Contents/MacOS/…`).
+    /// Whether dyld says what the program loads when it's asked: not with the Hardened Runtime, which what `SWURL_PARITY_PROGRAM` names may have.
+    static var showsLibraries: Bool { ProcessInfo.processInfo.environment["SWURL_PARITY_PROGRAM"] == nil }
+
+    /// Beside the test bundle (`….xctest/Contents/MacOS/…`), or what `SWURL_PARITY_PROGRAM` names: a build from before a fix, to see its cases fail; or one signed as it's released.
     static let swurl: String? = {
+        if let path = ProcessInfo.processInfo.environment["SWURL_PARITY_PROGRAM"] { return path }
         var info = Dl_info()
         guard dladdr(#dsohandle, &info) != 0, let name = info.dli_fname else { return nil }
         let parts = String(cString: name).split(separator: "/").dropLast(4)
@@ -246,8 +254,9 @@ extension Parity {
         }
 
         // `-q`: no ~/.curlrc, whatever is at home.
+        let filled = ["-q"] + arguments.map { fill($0) }
         let result = try Program.run(
-            program, ["-q"] + arguments.map { fill($0) },
+            shell == nil ? program : "/bin/sh", shell.map { ["-c", fill($0), "sh", program] + filled } ?? filled,
             environment: ["HOME": "\(root)/home", "PATH": "/usr/bin:/bin"].merging(environment.mapValues { fill($0) }) { $1 }, isWholeEnvironment: true, input: input.map { fill($0) }, directory: "\(root)/work", timeout: .milliseconds(timeout)
         )
 
@@ -258,16 +267,18 @@ extension Parity {
             for (name, value) in names where !value.isEmpty { text = Self.replacingNumber(value, with: name, in: text) }
             // (The connection's own port, in HAProxy's line.)
             text = text.replacing(#/(PROXY TCP.*) \d+ \{/#) { "\($0.1) PORT {" }
+            // (Random, and the answer with it.)
+            text = text.replacing(#/(Sec-WebSocket-(?:Key|Accept): )[A-Za-z0-9+\/=]{24,28}/#) { "\($0.1){random}" }
             return Self.withoutProduct(text)
         }
         for server in running {
             // One that sent nothing isn't counted: whether the server ever saw it is a race its client can win.
             let connections = server.stop().filter { !$0.isEmpty }
             outcome.connections.append(connections.count)
-            outcome.requests.append(connections.map { normal(Self.judgingDigests(Self.requests(in: $0, headsOnly: quirks.contains { if case .unreadBody = $0 { true } else { false } }))) })
+            outcome.requests.append(connections.map { normal(Self.judgingTokens(Self.judgingDigests(Self.requests(in: $0, headsOnly: quirks.contains { if case .unreadBody = $0 { true } else { false } })))) })
         }
-        outcome.output = result.outputBytes.count < 1 << 16 ? bytes(normal(result.output)) : result.outputBytes
-        outcome.messages = messages(normal(Self.judgingDigests(result.errors)))
+        outcome.output = result.outputBytes.count < 1 << 16 ? bytes(normal(Self.text(result.outputBytes))) : result.outputBytes
+        outcome.messages = messages(normal(Self.judgingDigests(Self.text(result.errorBytes))))
         outcome.files = try Self.tree(root, normal, times: quirks.contains { if case .times = $0 { true } else { false } })
         outcome.exitCode = result.exitCode
         if quirks.contains(where: { if case .unordered = $0 { true } else { false } }) {
@@ -279,6 +290,12 @@ extension Parity {
     }
 
     // MARK: What isn't compared
+
+    /// Bytes as text that says what they are, those that are none too: `\xFF`.
+    private static func text(_ bytes: some Collection<UInt8>) -> String {
+        if let text = String(validating: bytes, as: UTF8.self) { return text }
+        return bytes.map { $0 < 0x80 ? String(UnicodeScalar($0)) : "\\x" + String($0, radix: 16, uppercase: true) }.joined()
+    }
 
     /// Replaces a port where it stands by itself: its digits may be in a longer number too, such as a body's hash.
     private static func replacingNumber(_ number: String, with name: String, in text: String) -> String {
@@ -321,11 +338,11 @@ extension Parity {
                 hideBoundaries(in: &headBytes)
                 hideBoundaries(in: &body)
             }
-            text += String(decoding: headBytes, as: UTF8.self)
+            text += Self.text(headBytes)
             if headsOnly { return text }
-            text += (body.count > 1 << 16 ? "\(body.count) bytes, hash \(body.hashValue)" : String(decoding: body, as: UTF8.self)) + "\n===\n"
+            text += (body.count > 1 << 16 ? "\(body.count) bytes, hash \(body.hashValue)" : Self.text(body)) + "\n===\n"
         }
-        return text + String(decoding: received[used...], as: UTF8.self)
+        return text + Self.text(received[used...])
     }
 
     /// curl's boundaries are 24 dashes and 22 letters and digits, those of nested parts too.
@@ -380,15 +397,27 @@ extension Parity {
         return text
     }
 
-    /// Every file under `root`, with its contents.
+    /// A file's extended attributes, but the one that the system gives every file a program makes.
+    private static func attributes(_ path: String, _ normal: (String) -> String) -> String {
+        var names = [CChar](repeating: 0, count: 4096)
+        let count = listxattr(path, &names, names.count, XATTR_NOFOLLOW)
+        guard count > 0 else { return "" }
+        let listed = names.prefix(count).split(separator: 0).map { String(decoding: $0.map(UInt8.init(bitPattern:)), as: UTF8.self) }
+        return listed.filter { $0 != "com.apple.provenance" }.sorted().map { name in
+            var value = [UInt8](repeating: 0, count: 4096)
+            return " [\(name): \(normal(text(value.prefix(max(0, getxattr(path, name, &value, value.count, 0, XATTR_NOFOLLOW))))))]"
+        }.joined()
+    }
+
+    /// Every file under `root`, with its contents and attributes.
     private static func tree(_ root: String, _ normal: (String) -> String, times: Bool) throws -> [String] {
         try FileManager.default.subpathsOfDirectory(atPath: root).sorted().map { path in
             var information = stat()
             lstat("\(root)/\(path)", &information)
             guard information.st_mode & S_IFMT == S_IFREG else { return "\(path)/" }
             let contents = try [UInt8](Data(contentsOf: URL(filePath: "\(root)/\(path)")))
-            let text = contents.count > 1 << 16 ? "\(contents.count) bytes, hash \(contents.hashValue)" : normal(String(decoding: contents, as: UTF8.self))
-            return "\(path) \(String(information.st_mode & 0o777, radix: 8))\(times ? " \(information.st_mtimespec.tv_sec)" : ""): \(text)"
+            let text = contents.count > 1 << 16 ? "\(contents.count) bytes, hash \(contents.hashValue)" : normal(Self.text(contents))
+            return "\(path) \(String(information.st_mode & 0o777, radix: 8))\(times ? " \(information.st_mtimespec.tv_sec)" : "")\(attributes("\(root)/\(path)", normal)): \(text)"
         }
     }
 }

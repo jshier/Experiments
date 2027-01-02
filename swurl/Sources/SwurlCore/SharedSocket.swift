@@ -1,7 +1,9 @@
 package import Bytes
 internal import BytesQUIC
 package import BytesSockets
+internal import BytesSocketsAsync
 package import Darwin
+internal import Synchronization
 
 // Several connections over QUIC at the same time on one UDP socket. Each has a connection ID, which the server puts in every packet, and a ``SocketLine``: its inbox, and a way to be told
 // that something is there.
@@ -21,7 +23,7 @@ package final class SharedSocket: @unchecked Sendable {
     /// connected; if it isn't, it says `EAGAIN`.
     fileprivate let sendingLock = ThreadLock()
 
-    // (`@unchecked`: what follows is only used with the lock.)
+    // (`@unchecked`: what follows is only used with the lock, and so is what its lines have. Not in a `Mutex`, as that one lock is for both.)
     private let lock = ThreadLock()
     private var lines: [UInt64: SocketLine] = [:]
     private var incoming: DatagramBatch
@@ -450,7 +452,7 @@ package final class SocketLine: @unchecked Sendable {
 /// The sockets that connections of a ``ConnectionContext`` have in common, by what they're for.
 ///
 /// Nothing runs by itself: one that nobody has used for five seconds is closed when the store is next used, or ends, and so are the oldest where more than four are without a connection.
-package final class SharedSocketStore: @unchecked Sendable {
+package final class SharedSocketStore: Sendable {
     enum Key {
         case server(SocketStore.Key)
         case all(family: Int32, trafficClass: Int32)
@@ -465,57 +467,50 @@ package final class SharedSocketStore: @unchecked Sendable {
     }
 
     // (`@unchecked`: what changes is only used with the lock.)
-    private let lock = ThreadLock()
-    private var entries: [(key: Key, socket: SharedSocket)] = []
+    private let state = Mutex<[(key: Key, socket: SharedSocket)]>([])
     let time: @Sendable () -> UInt64
 
     /// - Parameter time: As ``SocketStore/init(time:)``'s.
     init(time: @escaping @Sendable () -> UInt64) { self.time = time }
 
-    private func withLock<Value>(_ body: (SharedSocketStore) -> Value) -> Value {
-        lock.lock()
-        defer { lock.unlock() }
-        return body(self)
-    }
-
     /// A place on the socket for `key`, if there's one that's good; or else on the one that `open` makes.
     ///
     /// - Returns: `nil` with `errno` if there's none.
     func join(_ key: Key, to address: SocketAddress?, opening open: () -> SharedSocket?) -> SocketLine? {
-        var old: [SharedSocket] = []
-        // (Closed after the lock is let go of.)
-        defer { withExtendedLifetime(old) {} }
-        lock.lock()
-        defer { lock.unlock() }
-        old = removeOld()
-        if let index = entries.firstIndex(where: { $0.key.isSame(as: key) }) {
-            if let line = entries[index].socket.join(to: address) { return line }
-            // (Those who are on it keep it.)
-            old.append(entries.remove(at: index).socket)
+        let (line, old) = state.withLock { entries -> (SocketLine?, [SharedSocket]) in
+            var old = removeOld(&entries)
+            if let index = entries.firstIndex(where: { $0.key.isSame(as: key) }) {
+                if let line = entries[index].socket.join(to: address) { return (line, old) }
+                // (Those who are on it keep it.)
+                old.append(entries.remove(at: index).socket)
+            }
+            guard let socket = open(), let line = socket.join(to: address) else { return (nil, old) }
+            entries.append((key, socket))
+            return (line, old)
         }
-        guard let socket = open(), let line = socket.join(to: address) else { return nil }
-        entries.append((key, socket))
+        // (Closed after the lock is let go of.)
+        withExtendedLifetime(old) {}
         return line
     }
 
-    func closeOld() { withExtendedLifetime(withLock { $0.removeOld() }) {} }
+    func closeOld() { withExtendedLifetime(state.withLock { removeOld(&$0) }) {} }
 
     /// Forgets all, or those without a connection: each is closed with its last one.
     ///
     /// - Returns: Whether any was closed by that.
     @discardableResult
     func closeAll(isIdle: Bool = false) -> Bool {
-        let removed = withLock { store in
-            let removed = store.entries.filter { !isIdle || $0.socket.lineCount == 0 }
-            store.entries.removeAll { entry in removed.contains { $0.socket === entry.socket } }
+        let removed = state.withLock { entries in
+            let removed = entries.filter { !isIdle || $0.socket.lineCount == 0 }
+            entries.removeAll { entry in removed.contains { $0.socket === entry.socket } }
             return removed
         }
         return removed.contains { $0.socket.lineCount == 0 }
     }
 
-    var count: Int { withLock(\.entries.count) }
+    var count: Int { state.withLock { $0.count } }
 
-    private func removeOld() -> [SharedSocket] {
+    private func removeOld(_ entries: inout [(key: Key, socket: SharedSocket)]) -> [SharedSocket] {
         guard !entries.isEmpty else { return [] }
         let time = time(), idle = entries.compactMap { entry in entry.socket.idleSince.map { (since: $0, socket: entry.socket) } }.sorted { $0.since > $1.since }
         guard !idle.isEmpty else { return [] }

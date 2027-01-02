@@ -1,5 +1,7 @@
 internal import Bytes
 internal import BytesCrypto
+internal import BytesSockets
+internal import BytesSocketsAsync
 internal import Darwin
 internal import FileBytes
 internal import HTTP1
@@ -15,7 +17,7 @@ struct Upload: ~Copyable {
         case progress
         /// The socket is full.
         case blocked
-        /// Nothing to send until ``sourceDescriptor`` has more: then ``readSource()``. (Or until ``supplied`` was woken.)
+        /// Nothing to send until ``descriptorToWaitFor()`` has more: then ``readSource()``. (Or until ``supplied`` was woken.)
         case needsSource
         case done
     }
@@ -30,6 +32,8 @@ struct Upload: ~Copyable {
     private var position = 0
     /// The form's file being sent, or -1.
     private var partDescriptor: Int32 = -1
+    /// Who says when a stream with a name has something, and whether that was looked into: of the part being sent.
+    private var pipeWatch: NamedPipeWatch?, isPipeKnown = false
     /// Bytes ready to go: the head at first, then what was read from a source.
     private var staged: ByteBuffer
     /// There are credentials in the head: it's cleared once it's sent.
@@ -48,12 +52,16 @@ struct Upload: ~Copyable {
     /// Room for a chunk's framing: 16 digits, two CR LFs.
     private static let chunkOverhead = 24
 
+    /// Whose messages the body is, each read one, with the answers this end owes the server between them.
+    private let webSocket: WebSocketExchange?
+
     private let observer: any SentBodyObserver?
     /// How much of a body in memory `observer` has seen.
     private var shownCount = 0
 
-    init(head: RawSpan, body: RequestBody, isChunked: Bool, isHeadSecret: Bool = false, supplied: SuppliedBody? = nil, observer: any SentBodyObserver? = nil) {
+    init(head: RawSpan, body: RequestBody, isChunked: Bool, isHeadSecret: Bool = false, supplied: SuppliedBody? = nil, webSocket: WebSocketExchange? = nil, observer: any SentBodyObserver? = nil) {
         self.isHeadSecret = isHeadSecret
+        self.webSocket = webSocket
         self.observer = observer
         self.body = body
         self.supplied = supplied
@@ -103,6 +111,7 @@ struct Upload: ~Copyable {
                 isStreamEnded = false
                 if partDescriptor >= 0 { close(partDescriptor) }
                 partDescriptor = -1
+                (pipeWatch, isPipeKnown) = (nil, false)
             }
             // A form without segments is its bytes.
             return form.segments.isEmpty && position < form.bytes.count ? .bytes(form.bytes, position..<form.bytes.count) : .end
@@ -130,6 +139,7 @@ struct Upload: ~Copyable {
 
     /// Sends some more: what's staged, with a chunk or a stretch of the body after it.
     mutating func send(on connection: Connection) throws(SocketFailure) -> Step {
+        if let webSocket { return try sendMessages(of: webSocket, on: connection) }
         let source = try source()
         if isChunked {
             // Framed, a stretch at a time.
@@ -187,6 +197,29 @@ struct Upload: ~Copyable {
         }
     }
 
+    /// The same for a WebSocket: ``Step/done`` says that there's nothing more for now, as the server may still want answers.
+    private mutating func sendMessages(of webSocket: WebSocketExchange, on connection: Connection) throws(SocketFailure) -> Step {
+        if !webSocket.hasOutput, webSocket.takesMessages {
+            switch try source() {
+            case let .bytes(bytes, range):
+                let part = range.lowerBound..<Swift.min(range.upperBound, range.lowerBound &+ Self.chunkByteCount)
+                stageMessage(bytes.span.bytes.extracting(part), webSocket)
+            case .file, .stream: return .needsSource
+            case .supplied, .end: break
+            }
+        }
+        guard webSocket.hasOutput else { return try Self.finished(on: connection) }
+        let count = try webSocket.push(on: connection)
+        guard count >= 0 else { return try Self.failed() }
+        return .progress
+    }
+
+    private mutating func stageMessage(_ bytes: RawSpan, _ webSocket: WebSocketExchange) {
+        webSocket.send(bytes)
+        observer?.willSendBody(bytes)
+        advance(bytes.byteCount)
+    }
+
     private mutating func consumeStaged(_ count: Int) {
         staged.consume(count)
         guard isHeadSecret, staged.isEmpty else { return }
@@ -221,14 +254,21 @@ struct Upload: ~Copyable {
 
     // MARK: Reading sources
 
-    /// The descriptor to wait for after ``Step/needsSource``, or -1. (A file is always ready.)
-    var sourceDescriptor: Int32 {
+    /// The descriptor to wait for after ``Step/needsSource``, or -1: each time it's waited for. (A file is always ready.)
+    mutating func descriptorToWaitFor() -> Int32 {
+        let stream: Int32
         switch body {
-        case let .stream(descriptor), let .file(descriptor, _, _): descriptor
-        case .multipart: partDescriptor >= 0 ? partDescriptor : STDIN_FILENO
-        case .source: supplied!.descriptor
-        default: -1
+        case let .stream(descriptor): stream = descriptor
+        case let .file(descriptor, _, _): return descriptor
+        case .multipart: stream = partDescriptor >= 0 ? partDescriptor : STDIN_FILENO
+        case .source: return supplied!.descriptor
+        default: return -1
         }
+        // (The end of a named pipe is nothing that `poll` or a queue would hear of.)
+        if !isPipeKnown { (pipeWatch, isPipeKnown) = (NamedPipeWatch(for: stream), true) }
+        guard let pipeWatch else { return stream }
+        pipeWatch.arm()
+        return pipeWatch.descriptor
     }
 
     /// Reads the source once (it has something, or has ended) and stages that, as a chunk if the body is chunked.
@@ -236,14 +276,17 @@ struct Upload: ~Copyable {
         let descriptor: Int32, limit: Int, fileOffset: Int
         switch try source() {
         case let .file(file, offset, count): (descriptor, limit, fileOffset) = (file, Swift.min(count, Self.readByteCount), offset)
-        case let .stream(stream): (descriptor, limit, fileOffset) = (stream, Self.readByteCount, -1)
+        case let .stream(stream):
+            pipeWatch?.disarm()
+            (descriptor, limit, fileOffset) = (pipeWatch?.pipe ?? stream, Self.readByteCount, -1)
         // (Read when it's sent.)
         case .bytes, .supplied, .end: return
         }
-        // A chunk's size comes before it: those bytes are read apart. The rest go where they're sent from.
-        var chunk = ByteBuffer(capacity: isChunked ? Self.chunkByteCount : 1)
+        // A chunk's size comes before it, and a message's header: those bytes are read apart. The rest go where they're sent from.
+        let isApart = isChunked || webSocket != nil
+        var chunk = ByteBuffer(capacity: isApart ? Self.chunkByteCount : 1)
         var count = 0
-        if isChunked {
+        if isApart {
             chunk.withFreeCapacity { room, written in
                 count = Self.readOnce(descriptor, limit, at: fileOffset, into: &room)
                 written = Swift.max(count, 0)
@@ -256,7 +299,7 @@ struct Upload: ~Copyable {
             }
             if let observer, count > 0 { observer.willSendBody(staged.unread.extracting(last: count)) }
         }
-        // A descriptor shared with a program that made it non-blocking: nothing yet.
+        // A named pipe, or a descriptor shared with a program that made it non-blocking: nothing yet.
         if count < 0, errno == EAGAIN { return }
         guard count >= 0 else { throw .source(errno) }
         if fileOffset < 0 { consumedStream = true }
@@ -266,7 +309,9 @@ struct Upload: ~Copyable {
             isStreamEnded = true
             return
         }
-        if isChunked {
+        if let webSocket {
+            stageMessage(chunk.unread, webSocket)
+        } else if isChunked {
             stageChunk(chunk.unread)
         } else {
             advance(count)
@@ -376,7 +421,8 @@ extension Upload {
         case let .file(file, offset, count): (descriptor, limit, fileOffset) = (file, count, offset)
         case let .stream(stream):
             guard isReady else { return .waits }
-            (descriptor, limit, fileOffset) = (stream, .max, -1)
+            pipeWatch?.disarm()
+            (descriptor, limit, fileOffset) = (pipeWatch?.pipe ?? stream, .max, -1)
         case let .supplied(supplied):
             let taken = try window.fill { room throws(SocketFailure) in try supplied.read(into: &room) }
             if !window.isEmpty { observer?.willSendBody(window.unread) }

@@ -415,7 +415,8 @@ public struct HPACKDecoder: ~Copyable {
                 var field: DecodedField
                 if index <= 61 {
                     guard index > 0 else { return fail(.invalidIndex) }
-                    let entry = statics[index]
+                    // (Unsafe: an unchecked read. Safe: 1 to 61.)
+                    let entry = unsafe statics[index]
                     field = unsafe DecodedField(
                         name: entry.name, nameCount: Int(entry.nameCount), value: entry.value, valueCount: Int(entry.valueCount),
                         knownName: entry.knownName, characters: 3, status: DecodedField.field
@@ -492,7 +493,8 @@ public struct HPACKDecoder: ~Copyable {
                 (known, characters) = (0xFF, 0)
             }
         } else if nameIndex <= 61 {
-            let entry = statics[nameIndex]
+            // (Unsafe: an unchecked read. Safe: 1 to 61; 0 has a name of its own.)
+            let entry = unsafe statics[nameIndex]
             known = entry.knownName
             unsafe name = entry.name
             nameCount = Int(entry.nameCount)

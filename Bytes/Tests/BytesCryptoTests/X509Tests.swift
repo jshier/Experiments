@@ -800,8 +800,22 @@ func crossCheckWithSecurity(_ certificate: borrowing X509Certificate, der: [UInt
         #expect(parsed.subject.commonName == "Test")
         #expect(parses(certificate(version: []))) // v1, no extensions.
         #expect(!parses(certificate(version: tlv(0xA0, tlv(0x02, [0x00]))))) // v1 written out (the default).
-        #expect(!parses(certificate(extensions: [tlv(0x30, tlv(0x06, [0x55, 0x1D, 0x0E]) + tlv(0x01, [0x00]) + tlv(0x04, tlv(0x04, [1])))]))) // critical FALSE.
-        #expect(!parses(certificate(extensions: [tlv(0x30, tlv(0x06, [0x55, 0x1D, 0x13]) + tlv(0x04, tlv(0x30, tlv(0x01, [0x00]))))]))) // cA FALSE.
+        // Two defaults that are taken though they're written out: critical and cA, FALSE. They mean what leaving them out does, and one is still all there may be.
+        func basicConstraints(critical: [UInt8] = [], _ contents: [UInt8]) -> [UInt8] {
+            certificate(extensions: [tlv(0x30, tlv(0x06, [0x55, 0x1D, 0x13]) + critical + tlv(0x04, tlv(0x30, contents)))])
+        }
+        let isFalse = tlv(0x01, [0x00]), isTrue = tlv(0x01, [0xFF])
+        let written = basicConstraints(critical: isFalse, isFalse + tlv(0x02, [0x00]))
+        let parsedWritten = try X509Certificate(derEncoded: written.span.bytes)
+        #expect(parsedWritten.basicConstraints == X509BasicConstraints(isCertificateAuthority: false, pathLengthConstraint: 0))
+        #expect(parsedWritten.extension(.basicConstraints)?.isCritical == false)
+        for (critical, contents) in [(isFalse, isTrue), (isTrue, isFalse)] {
+            let der = basicConstraints(critical: critical, contents), certificate = try X509Certificate(derEncoded: der.span.bytes)
+            #expect(certificate.extension(.basicConstraints)?.isCritical == (critical == isTrue) && certificate.basicConstraints?.isCertificateAuthority == (contents == isTrue))
+        }
+        for notBoolean in [tlv(0x01, [0x01]), tlv(0x01, []), tlv(0x01, [0, 0]), isFalse + isFalse, isFalse + isTrue] {
+            #expect(!parses(basicConstraints(critical: notBoolean, isTrue)) && !parses(basicConstraints(notBoolean)))
+        }
         #expect(parses(certificate(extensions: [tlv(0x30, tlv(0x06, [0x55, 0x1D, 0x13]) + tlv(0x04, tlv(0x30, [])))]))) // Neither: an end entity.
 
         #expect(!parses(certificate(version: [], extensions: [basic]))) // Extensions in v1.

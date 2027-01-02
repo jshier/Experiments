@@ -1,3 +1,5 @@
+internal import BytesCrypto
+internal import BytesQUIC
 internal import WebSocket
 internal import WebTransport
 
@@ -6,6 +8,37 @@ internal import WebTransport
 extension TransferError: CustomStringConvertible {
     /// What `swurl: (N) …` says.
     public var description: String { message }
+}
+
+extension TLSAlert {
+    /// What a server meant that ended the connection with it, and after that the alert's own name, for who looks it up. (What this side finds wrong is `TLSFailure`'s to say.)
+    var sentence: String {
+        let reason = switch self {
+        case .closeNotify: "the server closed the connection during the handshake"
+        case .handshakeFailure: "the server has nothing in common with what was offered (ciphers, curves, signatures), or wants a client certificate"
+        case .insufficientSecurity: "the server wants stronger ciphers than those offered"
+        case .protocolVersion, .inappropriateFallback: "the server has none of the versions of TLS offered"
+        case .noApplicationProtocol: "the server has none of the application protocols offered"
+        case .unrecognizedName: "the server has no site of that name"
+        case .certificateRequired: "the server wants a client certificate"
+        case .badCertificate, .unsupportedCertificate, .certificateUnknown: "the server doesn't accept the client's certificate"
+        case .certificateRevoked: "to the server the client's certificate is revoked"
+        case .certificateExpired: "to the server the client's certificate has expired, or isn't valid yet"
+        case .unknownCA: "the server doesn't know who issued the client's certificate"
+        case .accessDenied: "the server doesn't let this client in"
+        case .internalError: "the server has a problem of its own"
+        case .userCanceled: "the server gave the handshake up"
+        case .badRecordMAC, .decryptError: "the server can't decrypt or verify what it got: something in between may change what's sent"
+        case .unexpectedMessage, .recordOverflow, .decodeError, .illegalParameter, .missingExtension, .unsupportedExtension, .noRenegotiation, .badCertificateStatusResponse, .unknownPSKIdentity:
+            "the server can't go on with what it was sent"
+        }
+        return "\(reason) (\(self))"
+    }
+}
+
+extension QUICTransportErrorCode {
+    /// The TLS alert it stands for.
+    var alert: TLSAlert? { tlsAlertNumber.flatMap(TLSAlert.init(rawValue:)) }
 }
 
 extension WebSocketFailure: CustomStringConvertible {

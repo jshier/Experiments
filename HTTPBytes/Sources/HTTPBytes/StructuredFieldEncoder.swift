@@ -206,22 +206,18 @@ public enum HTTPStructuredFieldEncoder {
                     if let other = try earlier.next(), other.key.bytesEqual(member.key) { seen = true }
                 }
                 if seen { continue }
-                if !first { try writeMemberSeparator(to: &writer) }
-                first = false
                 var later = members
                 var last = member
+                var laterCount = 0
                 while let other = try later.next() {
+                    laterCount &+= 1
                     if other.key.bytesEqual(member.key) { last = other }
                 }
-                try capacity { () throws(BytesError) in try writer.write(member.key) }
-                switch last.value {
-                case let .item(item):
-                    try valueAfterKey(item.bareItem, to: &writer)
-                    try parameters(item.parameters, to: &writer)
-                case let .innerList(innerList):
-                    try capacity { () throws(BytesError) in try writer.write("=") }
-                    try Self.innerList(innerList, to: &writer)
-                }
+                // Too many to be compared with each other? (Nothing is written yet, and all of them are well formed.)
+                if index == 0, laterCount >= RepeatedKeys.most { return try longDictionary(dictionary, count: laterCount &+ 1, to: &writer) }
+                if !first { try writeMemberSeparator(to: &writer) }
+                first = false
+                try Self.member(last, to: &writer)
             }
         } catch {
             writer.rewind(to: start)
@@ -262,6 +258,59 @@ public enum HTTPStructuredFieldEncoder {
         try bareItem(value, to: &writer)
     }
 
+    /// A Dictionary's member.
+    @inlinable @inline(__always)
+    static func member(_ member: HTTPStructuredDictionaryMember, to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
+        try capacity { () throws(BytesError) in try writer.write(member.key) }
+        switch member.value {
+        case let .item(item):
+            try valueAfterKey(item.bareItem, to: &writer)
+            try parameters(item.parameters, to: &writer)
+        case let .innerList(innerList):
+            try capacity { () throws(BytesError) in try writer.write("=") }
+            try Self.innerList(innerList, to: &writer)
+        }
+    }
+
+    /// What ``writeDictionary(_:to:)`` does, for many members: their keys are noted and sorted, and then each is written once.
+    @usableFromInline
+    static func longDictionary(_ dictionary: HTTPStructuredDictionary, count: Int, to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
+        let bytes = dictionary.bytes
+        var keys = RepeatedKeys(count: count), position = dictionary.position, state = dictionary.state
+        while try StructuredFieldScan.memberFollows(bytes, &position, &state) {
+            let start = position
+            let member = try StructuredFieldScan.dictionaryMember(bytes, &position)
+            keys.append(start: start, byteCount: member.key.byteCount)
+            state = .afterMember
+        }
+        keys.merge(in: bytes)
+        for index in keys.places.indices {
+            if index > 0 { try writeMemberSeparator(to: &writer) }
+            var start = keys.places[index].last
+            try member(StructuredFieldScan.dictionaryMember(bytes, &start), to: &writer)
+        }
+    }
+
+    /// The same for an item's or an inner list's parameters.
+    @usableFromInline
+    static func longParameters(_ parameters: HTTPStructuredParameters, count: Int, to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
+        let bytes = parameters.bytes
+        var keys = RepeatedKeys(count: count), position = 0
+        while position < bytes.byteCount {
+            let start = StructuredFieldScan.spacesEnd(bytes, from: position &+ 1)
+            let parameter = try StructuredFieldScan.parameter(bytes, &position)
+            keys.append(start: start, byteCount: parameter.key.byteCount)
+        }
+        keys.merge(in: bytes)
+        for place in keys.places {
+            // (What's before the key, a `;` or a space, isn't looked at.)
+            var start = place.last &- 1
+            let parameter = try StructuredFieldScan.parameter(bytes, &start)
+            try capacity { () throws(BytesError) in try writer.write(";") }
+            try keyAndValue(parameter.key, parameter.value, to: &writer)
+        }
+    }
+
     @inlinable
     static func parameters(_ parameters: HTTPStructuredParameters, to writer: inout AlignedBytesWriter) throws(HTTPStructuredFieldError) {
         guard !parameters.isEmpty else { return }
@@ -279,9 +328,13 @@ public enum HTTPStructuredFieldEncoder {
             if seen { continue }
             var later = current
             var last = parameter
+            var laterCount = 0
             while let other = later.next() {
+                laterCount &+= 1
                 if other.key.bytesEqual(parameter.key) { last = other }
             }
+            // (As in `writeDictionary(_:to:)`.)
+            if index == 0, laterCount >= RepeatedKeys.most { return try longParameters(all, count: laterCount &+ 1, to: &writer) }
             try capacity { () throws(BytesError) in try writer.write(";") }
             try keyAndValue(parameter.key, last.value, to: &writer)
         }

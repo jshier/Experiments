@@ -121,7 +121,7 @@ struct TLSTicketFields {
 
     /// - Parameter body: The message's, without its header.
     /// - Throws: `.decodeError`, or `.illegalParameter` for an extension that's there twice.
-    init(_ body: RawSpan) throws(TLSAlert) {
+    init(_ body: RawSpan) throws(TLSFailure) {
         var reader = TLSMessageReader(body)
         lifetime = try reader.uint32()
         ageAdd = try reader.uint32()
@@ -183,7 +183,7 @@ extension TLSClientHandshake {
     }
 
     /// Handles a NewSessionTicket's body: skipped if none was asked for, else checked whether or not it's kept.
-    mutating func receiveTicket(_ body: RawSpan) throws(TLSAlert) {
+    mutating func receiveTicket(_ body: RawSpan) throws(TLSFailure) {
         guard requestsTickets else { return }
         var fields = try TLSTicketFields(body)
         // RFC 9001, 4.6.1: over QUIC it can't be anything else.
@@ -247,14 +247,14 @@ extension TLSClientConnection {
     /// Hands the record layer's tickets to the handshake, which knows what they're made from.
     mutating func receiveTickets() throws(TLSClientError) {
         for body in opener!.takeTickets() {
-            do throws(TLSAlert) { try handshake.receiveTicket(body.span.bytes) } catch { throw fail(.failed(error)) }
+            do throws(TLSFailure) { try handshake.receiveTicket(body.span.bytes) } catch { throw fail(.failed(error)) }
         }
     }
 }
 
 extension TLSMessageReader {
     @_lifetime(self: copy self)
-    mutating func uint32() throws(TLSAlert) -> UInt32 {
+    mutating func uint32() throws(TLSFailure) -> UInt32 {
         do throws(BytesError) { return try reader.read(UInt32.self) } catch { throw .decodeError }
     }
 }

@@ -37,14 +37,16 @@ extension Connection {
     /// Asks `socks`, whom the connection leads to, for a way to `host`.
     ///
     /// - Parameters:
-    ///   - options: How names are resolved, where that's done here.
+    ///   - family: The addresses wanted.
     ///   - mayTryOther: Whether another connection may be asked for the other family.
+    ///   - resolve: Gives `host`'s addresses of a family, where names are resolved here: by whoever resolves all the others (`--doh-url`).
     func passSocks(
-        _ socks: SocksRoute, to host: [UInt8], port: UInt16, options: ConnectionOptions, mayTryOther: Bool, deadline: Deadline
+        _ socks: SocksRoute, to host: [UInt8], port: UInt16, family: ConnectionOptions.Family, mayTryOther: Bool, deadline: Deadline,
+        resolve: (ConnectionOptions.Family) throws(SocketFailure) -> [SocketAddress]
     ) throws(SocketFailure) -> SocksOutcome {
         let outcome = switch socks.kind {
-        case .socks4, .socks4a: try passSocks4(socks, to: host, port: port, options: options, deadline: deadline)
-        default: try passSocks5(socks, to: host, port: port, options: options, mayTryOther: mayTryOther, deadline: deadline)
+        case .socks4, .socks4a: try passSocks4(socks, to: host, port: port, deadline: deadline, resolve: resolve)
+        default: try passSocks5(socks, to: host, port: port, family: family, mayTryOther: mayTryOther, deadline: deadline, resolve: resolve)
         }
         // What comes unasked would be taken for the server's first words, said before TLS could vouch for them.
         guard outcome != .open || received.isEmpty else { throw Self.failure("The SOCKS proxy answered with more than its reply") }
@@ -56,15 +58,12 @@ extension Connection {
     // MARK: Version 4
 
     private func passSocks4(
-        _ socks: SocksRoute, to host: [UInt8], port: UInt16, options: ConnectionOptions, deadline: Deadline
+        _ socks: SocksRoute, to host: [UInt8], port: UInt16, deadline: Deadline, resolve: (ConnectionOptions.Family) throws(SocketFailure) -> [SocketAddress]
     ) throws(SocketFailure) -> SocksOutcome {
         var request: [UInt8] = [4, 1, UInt8(port >> 8), UInt8(truncatingIfNeeded: port)]
         let user = socks.credentials?.user ?? []
         if socks.resolvesHere {
-            var options = options
-            options.family = .v4
-            let addresses = try Self.resolve(host, port, options, deadline)
-            guard let address = addresses.first(where: { $0.family == AF_INET }) else {
+            guard let address = try resolve(.v4).first(where: { $0.family == AF_INET }) else {
                 throw Self.failure("SOCKS4 connection to \(String(decoding: host, as: UTF8.self)) not supported")
             }
             request += address.bytes
@@ -98,7 +97,8 @@ extension Connection {
     // MARK: Version 5
 
     private func passSocks5(
-        _ socks: SocksRoute, to host: [UInt8], port: UInt16, options: ConnectionOptions, mayTryOther: Bool, deadline: Deadline
+        _ socks: SocksRoute, to host: [UInt8], port: UInt16, family: ConnectionOptions.Family, mayTryOther: Bool, deadline: Deadline,
+        resolve: (ConnectionOptions.Family) throws(SocketFailure) -> [SocketAddress]
     ) throws(SocketFailure) -> SocksOutcome {
         guard socks.resolvesHere || host.count <= 255 else {
             throw Self.failure("SOCKS5: the destination hostname is too long to be resolved remotely by the proxy.")
@@ -119,13 +119,13 @@ extension Connection {
         var request: [UInt8] = [5, 1, 0], other: ConnectionOptions.Family?
         let literal = SocketAddress(numeric: host, port: port)
         if socks.resolvesHere {
-            let addresses = try Self.resolve(host, port, options, deadline)
+            let addresses = try resolve(family)
             guard let address = addresses.first(where: { $0.family == AF_INET6 }) ?? addresses.first else {
                 throw Self.failure("Failed to resolve \"\(String(decoding: host, as: UTF8.self))\" for SOCKS5 connect.")
             }
             let isV6 = address.family == AF_INET6
             request += [isV6 ? 4 : 1] + address.bytes
-            if literal == nil, options.family == .any, addresses.contains(where: { $0.family != address.family }) { other = isV6 ? .v4 : .v6 }
+            if literal == nil, family == .any, addresses.contains(where: { $0.family != address.family }) { other = isV6 ? .v4 : .v6 }
         } else if let literal {
             request += [literal.family == AF_INET6 ? 4 : 1] + literal.bytes
         } else {
@@ -172,15 +172,6 @@ extension Connection {
     }
 
     // MARK: Parts
-
-    private static func resolve(_ host: [UInt8], _ port: UInt16, _ options: ConnectionOptions, _ deadline: Deadline) throws(SocketFailure) -> [SocketAddress] {
-        do { return try Resolver.addresses(of: host, port: port, options: options, deadline: deadline) } catch {
-            switch error {
-            case .timedOut: throw .timedOut
-            case .notFound: throw .transfer(TransferError(.couldNotResolveHost, "Could not resolve host: \(String(decoding: host, as: UTF8.self))"))
-            }
-        }
-    }
 
     private func sendSocks(_ bytes: [UInt8], _ deadline: Deadline) throws(SocketFailure) {
         do { try send(bytes.span.bytes, RawSpan(), until: deadline) } catch {

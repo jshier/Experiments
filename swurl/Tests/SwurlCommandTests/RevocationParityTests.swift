@@ -59,7 +59,7 @@ enum RevocationParity {
         ("--cacert root.pem --http3-only --crlfile empty.crl {good}", 82, 82, "curl says less of why over QUIC"),
     ]
 
-    fileprivate static func run(_ program: String, _ line: String) throws -> (output: String, errors: String, exitCode: Int32) {
+    static func run(_ program: String, _ line: String, environment: [String: String] = [:]) throws -> (output: String, errors: String, exitCode: Int32) {
         let port = try #require(port), folder = try #require(folder)
         var arguments: [String] = []
         for word in line.split(separator: " ", omittingEmptySubsequences: false).map(String.init) {
@@ -74,7 +74,7 @@ enum RevocationParity {
             }
         }
         let common = ["-q", "-sS", "--resolve", "*:\(port):127.0.0.1", "--resolve", "*:\(port + 1):127.0.0.1"]
-        let result = try Program.run(program, common + arguments, environment: ["HOME": folder], isWholeEnvironment: true, directory: folder, timeout: .seconds(20))
+        let result = try Program.run(program, common + arguments, environment: ["HOME": folder].merging(environment) { $1 }, isWholeEnvironment: true, directory: folder, timeout: .seconds(20))
         let errors = result.errors.replacing("swurl", with: "curl").replacing(" or 'curl --manual'", with: "")
             .replacing("openssl: ", with: "").replacing(#/after [0-9]+ /#, with: "after N ")
         return (result.output, errors, result.exitCode)

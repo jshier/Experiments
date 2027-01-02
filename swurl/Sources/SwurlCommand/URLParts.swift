@@ -37,7 +37,9 @@ struct URLParts {
                 zoneID = Array(zone)
                 inside = inside[..<percent]
             }
-            host = [0x5B] + inside + [0x5D]
+            // (In its usual form, too.)
+            let address = IPAddress(ipv6: Array(inside).span.bytes).map { [UInt8]("\($0)".utf8) }
+            host = [0x5B] + (address ?? Array(inside)) + [0x5D]
             let after = authority[(close + 1)...]
             if let first = after.first {
                 guard first == 0x3A else { return nil }
@@ -92,9 +94,13 @@ struct URLParts {
         byte.isASCIILetter || byte.isASCIIDigit || byte == 0x2B || byte == 0x2D || byte == 0x2E
     }
 
+    /// A name without its percent signs, or an IPv4 address in any of its forms (`127.1`) in the usual one.
     private static func decoded(_ text: ArraySlice<UInt8>) -> [UInt8] {
-        HTTPPercentEncoding.decodedLeniently(Array(text).span.bytes)
+        let name = HTTPPercentEncoding.decodedLeniently(Array(text).span.bytes)
+        return HTTPHost.looseIPv4Address(name.span.bytes).map { address($0) } ?? name
     }
+
+    private static func address(_ value: UInt32) -> [UInt8] { [UInt8]("\(IPAddress(ipv4: value))".utf8) }
 
     /// RFC 3986's `.` and `..` removal from a path that starts with `/`.
     private static func withoutDotSegments(_ path: ArraySlice<UInt8>) -> [UInt8] {

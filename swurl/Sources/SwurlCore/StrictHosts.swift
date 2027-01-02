@@ -3,22 +3,42 @@ internal import BytesSockets
 internal import Darwin
 internal import FileBytes
 internal import HTTPBytes
+internal import Synchronization
 
 /// `--hsts`: the hosts that have said they're only to be asked over TLS (RFC 6797), by curl 8.24's rules and in its file format. An `http` URL
 /// that leads to one becomes an `https` one before anything is sent.
 ///
-/// A class: the course of a transfer asks it and the response's reader adds to it. It's one command's, whose transfers are followed by one
-/// thread (hence `@unchecked`).
-public final class StrictHosts: @unchecked Sendable, KeptContents {
-    private struct Entry {
+/// A class: the course of a transfer asks it and the response's reader adds to it. Any number of clients may share one (``TransferOptions/strictHosts``), each with a thread
+/// of its own.
+public final class StrictHosts: Sendable, KeptContents {
+    private struct Entry: Sendable {
         var host: [UInt8]
         var includesSubdomains: Bool
         /// Seconds since 1970, or `.max`.
         var expires: Int
     }
 
-    private var entries: [Entry] = [] { didSet { changeCount &+= 1 } }
-    public private(set) var changeCount = 0
+    private struct List: Sendable {
+        private(set) var entries: [Entry] = [] { didSet { changeCount &+= 1 } }
+        private(set) var changeCount = 0
+
+        private func index(of host: [UInt8]) -> Int? { entries.firstIndex { $0.host.span.bytes.equalsIgnoringASCIICase(host.span.bytes) } }
+
+        mutating func removeExpired(_ now: Int) { if entries.contains(where: { $0.expires <= now }) { entries.removeAll { $0.expires <= now } } }
+
+        mutating func remove(_ host: [UInt8]) { if let index = index(of: host) { entries.remove(at: index) } }
+
+        /// Has what's known of the host replaced, or changed by `merge`, if there's something.
+        mutating func add(_ entry: Entry, merging merge: (inout Entry) -> Void) {
+            if let index = index(of: entry.host) { return merge(&entries[index]) }
+            // The oldest makes room.
+            if entries.count == maximumCount { entries.removeFirst() }
+            entries.append(entry)
+        }
+    }
+
+    private let list = Mutex(List())
+    public var changeCount: Int { list.withLock { $0.changeCount } }
     private static let maximumCount = 1000
     /// Two years: what a server asks for beyond is as if it had asked for this.
     private static let maximumAge = 2 * 365 * 24 * 3600
@@ -30,13 +50,15 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
 
     /// Whether `host` is one of these, or under one that speaks for its subdomains.
     package func contains(_ host: RawSpan, now: Int) -> Bool {
-        guard !entries.isEmpty else { return false }
-        removeExpired(now)
-        let host = HTTPHost.withoutTrailingDot(host)
-        return entries.contains { entry in
-            let extra = host.byteCount - entry.host.count
-            guard extra == 0 || extra > 0 && entry.includesSubdomains && host.byte(at: extra - 1) == UInt8(ascii: ".") else { return false }
-            return host.extracting(droppingFirst: extra).equalsIgnoringASCIICase(entry.host.span.bytes)
+        list.withLock { list in
+            guard !list.entries.isEmpty else { return false }
+            list.removeExpired(now)
+            let host = HTTPHost.withoutTrailingDot(host)
+            return list.entries.contains { entry in
+                let extra = host.byteCount - entry.host.count
+                guard extra == 0 || extra > 0 && entry.includesSubdomains && host.byte(at: extra - 1) == UInt8(ascii: ".") else { return false }
+                return host.extracting(droppingFirst: extra).equalsIgnoringASCIICase(entry.host.span.bytes)
+            }
         }
     }
 
@@ -53,16 +75,10 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
     package func receive(_ field: RawSpan, host: RawSpan, now: Int = StrictHosts.now) {
         // An address isn't a name one can hold to anything (RFC 6797 §8.1.1).
         guard SocketAddress(numeric: [UInt8](copying: host), port: 0) == nil, let (age, includesSubdomains) = Self.parse(field) else { return }
-        let host = [UInt8](copying: HTTPHost.withoutTrailingDot(host)), index = index(of: host)
-        guard age > 0 else {
-            if let index { entries.remove(at: index) }
-            return
-        }
-        if let index {
-            entries[index].expires = now + age
-            entries[index].includesSubdomains = includesSubdomains
-        } else {
-            add(Entry(host: host, includesSubdomains: includesSubdomains, expires: now + age))
+        let host = [UInt8](copying: HTTPHost.withoutTrailingDot(host))
+        list.withLock { list in
+            guard age > 0 else { return list.remove(host) }
+            list.add(Entry(host: host, includesSubdomains: includesSubdomains, expires: now + age)) { ($0.includesSubdomains, $0.expires) = (includesSubdomains, now + age) }
         }
     }
 
@@ -142,38 +158,26 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
             let includesSubdomains = host.first == UInt8(ascii: ".")
             if includesSubdomains { host.removeFirst() }
             guard expires > now, !host.isEmpty else { continue }
-            if let index = index(of: host) {
-                entries[index].expires = Swift.max(entries[index].expires, expires)
-                if includesSubdomains { entries[index].includesSubdomains = true }
-            } else {
-                add(Entry(host: host, includesSubdomains: includesSubdomains, expires: expires))
+            list.withLock { list in
+                list.add(Entry(host: host, includesSubdomains: includesSubdomains, expires: expires)) { known in
+                    known.expires = Swift.max(known.expires, expires)
+                    if includesSubdomains { known.includesSubdomains = true }
+                }
             }
         }
     }
 
-    /// All of them, those that have expired too until ``contains(_:now:)`` comes by them.
+    /// All of them, those that have expired too until a question comes by them.
     public func contents(now _: Int) -> (bytes: [UInt8], until: Int) { (serialized(), .max) }
 
     package func serialized() -> [UInt8] {
         var text = "# Your HSTS cache. https://curl.se/docs/hsts.html\n# This file was generated by libcurl! Edit at your own risk.\n"
-        for entry in entries {
+        for entry in list.withLock({ $0.entries }) {
             let date = entry.expires == .max ? "unlimited" : UTCTime(entry.expires).spaced
             text += "\(entry.includesSubdomains ? "." : "")\(String(decoding: entry.host, as: UTF8.self)) \"\(date)\"\n"
         }
         return Array(text.utf8)
     }
 
-    // MARK: The list
-
     package static var now: Int { Int(Timestamp.now.seconds) }
-
-    private func index(of host: [UInt8]) -> Int? { entries.firstIndex { $0.host.span.bytes.equalsIgnoringASCIICase(host.span.bytes) } }
-
-    private func removeExpired(_ now: Int) { if entries.contains(where: { $0.expires <= now }) { entries.removeAll { $0.expires <= now } } }
-
-    private func add(_ entry: Entry) {
-        // The oldest makes room.
-        if entries.count == Self.maximumCount { entries.removeFirst() }
-        entries.append(entry)
-    }
 }

@@ -12,13 +12,14 @@ internal import BytesCrypto
 ///
 /// Whatever isn't certain is refused. Each step requires:
 ///
-/// - strict DER, no repeated extension, and no critical one this type doesn't implement;
+/// - strict DER, no repeated extension, and no critical one this type doesn't implement, but for those on policies, which are passed over;
 /// - the time within the validity of every certificate, the trusted one's too;
-/// - signatures by the issuer's key with SHA-256, SHA-384, or SHA-512, and RSA (PKCS #1 or PSS, 2,048 to 4,096 bits) or
+/// - signatures by the issuer's key with SHA-256, SHA-384, or SHA-512, and RSA (PKCS #1 or PSS, 2,048 to 8,192 bits) or
 ///   ECDSA (P-256 or P-384), to a trusted certificate, whose own signature says nothing and isn't checked;
 /// - issuers that are certificate authorities (basic constraints), may sign certificates (key usage, if there's one), and
-///   keep to their path length and name constraints (DNS names and addresses);
-/// - `serverAuth` in each extended key usage there is, and `digitalSignature` in the server's key usage if there's one;
+///   keep to their path length and name constraints (DNS names, addresses, directory names, email addresses, and URIs; a name of
+///   another kind that's constrained is refused);
+/// - `serverAuth` in each extended key usage there is, and `digitalSignature` in the server's key usage if there's one (or what ``serverKeyUsage`` says);
 /// - a subject alternative name for the host. Common names are never read.
 ///
 /// The peer's certificates may come in any order, with others among them; paths are tried until one is good, within limits
@@ -38,6 +39,8 @@ public struct CertificateVerifier: Sendable {
     /// takes, SHA-1 with RSA among them. Lists only of changes (delta), of several issuers' certificates (indirect), or for some
     /// reasons are passed over.
     public var revocationLists: RevocationLists?
+    /// What a key usage in the server's certificate must allow: the same as the handshake's ``TLSClientConfiguration/serverKeyUsage``.
+    public var serverKeyUsage = ServerKeyUsage.strict
 
     /// The most certificates in a path, the server's and the trusted one included.
     package static var maximumPathLength: Int { 8 }
@@ -58,12 +61,11 @@ public struct CertificateVerifier: Sendable {
     ///   - host: The host asked for: a DNS name (ASCII; an internationalized one in its `xn--` form), an IPv4 address of four
     ///     decimal numbers, or an IPv6 address, in brackets or not, without a zone.
     ///   - unixTime: The time, in seconds since 1970.
-    /// - Returns: The times, `unixTime` among them, at which each certificate of the path found is valid, the trusted one's too: for whoever remembers that the
-    ///   chain was good. (``revocationLists`` have times of their own, which aren't in it.)
+    /// - Returns: The path found, and the times at which it's good.
     /// - Throws: ``CertificateError``. Of several problems, the path's come first (a missing issuer before any other), then
     ///   the server certificate's own, then the host's, as OpenSSL and curl report them.
     @discardableResult
-    public func verify(chain: [[UInt8]], host: RawSpan, unixTime: Int) throws(CertificateError) -> ClosedRange<Int> {
+    public func verify(chain: [[UInt8]], host: RawSpan, unixTime: Int) throws(CertificateError) -> VerifiedChain {
         guard let first = chain.first else { throw .malformed }
         let leaf: X509Certificate
         do throws(BytesError) {
@@ -72,8 +74,9 @@ public struct CertificateVerifier: Sendable {
             throw .malformed
         }
         let time = Int64(unixTime)
-        let leafProblem = Self.problem(withServer: leaf, at: time)
+        let leafProblem = problem(withServer: leaf, at: time)
         var validity: ClosedRange<Int64>?
+        var path = InlineArray<8, Int>(repeating: 0), pathCount = 1 // The server's alone, if it's trusted itself.
         if !trustStore.contains(leaf) || (revocationLists != nil && !leaf.isSelfSigned) {
             var search = PathSearch(chain: chain, leaf: leaf, trustStore: trustStore, time: time, needsRoot: revocationLists != nil)
             if !search.reachesTrustedCertificate(from: leaf, count: 1, intermediates: 0) {
@@ -83,6 +86,7 @@ public struct CertificateVerifier: Sendable {
                 }
             }
             validity = search.foundValidity
+            (path, pathCount) = (search.path, search.pathCount)
             if let revocationLists {
                 // (OpenSSL's order: a revoked certificate's dates say nothing more.)
                 switch leafProblem {
@@ -100,15 +104,41 @@ public struct CertificateVerifier: Sendable {
         guard let names = leaf.extension(.subjectAlternativeName) else { throw .hostNameMismatch }
         let identity = try HostIdentity(host)
         guard try identity.isNamed(in: names.value) else { throw .hostNameMismatch }
-        return Int(validity.lowerBound)...Int(validity.upperBound)
+        return VerifiedChain(validity: Int(validity.lowerBound)...Int(validity.upperBound), sent: chain, trustStore: trustStore, path: path, count: pathCount)
     }
 
     /// What's wrong with the server's certificate by itself, but for its names; nil if nothing is.
-    private static func problem(withServer leaf: borrowing X509Certificate, at time: Int64) -> CertificateError? {
+    private func problem(withServer leaf: borrowing X509Certificate, at time: Int64) -> CertificateError? {
         if leaf.hasUnknownCriticalExtension { return .unsupportedCriticalExtension }
-        if let usage = leaf.keyUsage, !usage.contains(.digitalSignature) { return .wrongPurpose }
+        let wanted: X509KeyUsage = serverKeyUsage == .strict ? .digitalSignature : [.digitalSignature, .keyEncipherment, .keyAgreement]
+        if let usage = leaf.keyUsage, usage.isDisjoint(with: wanted) { return .wrongPurpose }
         if !leaf.allowsServerAuthentication { return .wrongPurpose }
         return leaf.keyProblem ?? leaf.validityProblem(at: time)
+    }
+}
+
+/// A chain that ``CertificateVerifier/verify(chain:host:unixTime:)`` found good: by which path, and when.
+public struct VerifiedChain: Sendable {
+    /// The times, the one asked about among them, at which each certificate of the path is valid, the trusted one's too: for whoever remembers that the chain was
+    /// good. (``CertificateVerifier/revocationLists`` have times of their own, which aren't in it.)
+    public let validity: ClosedRange<Int>
+    private let sent: [[UInt8]]
+    private let trustStore: TrustStore
+    private let path: InlineArray<8, Int>
+    /// How many certificates the path has.
+    public let count: Int
+
+    fileprivate init(validity: ClosedRange<Int>, sent: [[UInt8]], trustStore: TrustStore, path: InlineArray<8, Int>, count: Int) {
+        self.validity = validity
+        self.sent = sent
+        self.trustStore = trustStore
+        self.path = path
+        self.count = count
+    }
+
+    /// The path's certificates, DER, the server's first and the trusted one, out of the store, last. (Each time they're asked for they're gathered.)
+    public var certificates: [[UInt8]] {
+        (0..<count).map { position in path[position] >= 0 ? sent[path[position]] : trustStore.certificate(at: ~path[position]) ?? [] }
     }
 }
 
@@ -125,11 +155,11 @@ struct PathSearch {
     /// Whether a path ends only in a self-signed certificate, not in any that's trusted.
     private let needsRoot: Bool
     /// The path so far, the server's certificate first: indices in `chain`, and those of the store's entries as their complements (`~index`).
-    private var path = InlineArray<8, Int>(repeating: 0)
+    private(set) var path = InlineArray<8, Int>(repeating: 0)
     /// When each of those is valid.
     private var validities = InlineArray<8, ClosedRange<Int64>?>(repeating: nil)
     /// How many certificates the path found has, the trusted one included.
-    private var pathCount = 0
+    private(set) var pathCount = 0
     private var signatureChecks = CertificateVerifier.maximumSignatureChecks
     private var nameComparisons = CertificateVerifier.maximumNameComparisons
     /// The first problem met on the longest path.
@@ -274,11 +304,15 @@ struct PathSearch {
     /// Checks the names of the path's `count` certificates against `issuer`'s name constraints, if it has any.
     private mutating func checkNames(against issuer: borrowing X509Certificate, count: Int) throws(CertificateError) {
         guard let item = issuer.extension(.nameConstraints) else { return }
-        let constraints = try NameConstraints(item.value, isCritical: item.isCritical)
+        // (Before any signature is checked: whoever sent them needn't be anybody.)
+        nameComparisons -= item.value.byteCount / 16
+        guard nameComparisons >= 0 else { throw .nameConstraintViolation }
+        let constraints = try NameConstraints(item.value)
         for position in 0..<count {
             guard let der = certificate(path[position]), let certificate = try? X509Certificate(derEncoded: der.span.bytes) else { throw .malformed }
-            guard let names = certificate.extension(.subjectAlternativeName) else { continue }
-            try constraints.check(names: names.value, comparisons: &nameComparisons)
+            // RFC 5280, 6.1.3 (b): an authority that goes on under its own name, with another key, needn't be inside. The server's always is to be.
+            guard position == 0 || !certificate.isSelfIssued else { continue }
+            try constraints.check(certificate, comparisons: &nameComparisons)
         }
     }
 }
@@ -296,13 +330,17 @@ extension X509Certificate {
 }
 
 extension X509Certificate {
-    /// Whether there's a critical extension other than those the verifier implements.
+    /// Whether there's a critical extension other than those the verifier implements, and those on policies.
+    ///
+    /// Policies say by what rules a certificate was issued, which matters to whoever asks for some. Nobody does here, and RFC 5280's path validation then has
+    /// one way left to fail by them: `requireExplicitPolicy`, which OpenSSL too looks at only when told to check policies, as curl doesn't.
     var hasUnknownCriticalExtension: Bool {
         var all = extensions
         while let item = all.next() {
             guard item.isCritical else { continue }
             switch item.identifier {
             case .basicConstraints, .keyUsage, .extendedKeyUsage, .subjectAlternativeName, .nameConstraints: continue
+            case .certificatePolicies, .policyMappings, .policyConstraints, .inhibitAnyPolicy: continue
             default: return true
             }
         }
@@ -326,15 +364,19 @@ extension X509Certificate {
         return time > notAfter.secondsSince1970 ? .expired : nil
     }
 
-    /// Whether the key is one to rely on: RSA of 2,048 to 4,096 bits, on P-256, P-384, or P-521, or Ed25519.
+    /// Whether the key is one to rely on: RSA of 2,048 to 8,192 bits, on P-256, P-384, or P-521, or Ed25519.
     var keyProblem: CertificateError? {
         switch publicKeyAlgorithm {
         case .rsaEncryption, .rsassaPSS:
-            if case let .rsa(key) = VerificationKey(certificate: self) { return key.modulusBitCount >= 2048 ? nil : .weakKey }
+            switch VerificationKey(certificate: self) {
+            case let .rsa(key)?: return key.modulusBitCount >= 2048 ? nil : .weakKey
+            case .largeRSA?: return nil
+            default: break
+            }
             // Of a size BytesCrypto doesn't take, or malformed.
             var outer = AlignedBytesReader(publicKey)
             guard var key = try? outer.readASN1(.sequence), let modulus = try? key.readASN1Contents(.integer) else { return .malformed }
-            return modulus.byteCount < 256 ? .weakKey : modulus.byteCount > 513 ? .unsupportedAlgorithm : .malformed
+            return modulus.byteCount < 256 ? .weakKey : modulus.byteCount > 1025 ? .unsupportedAlgorithm : .malformed
         case .ecPublicKey:
             switch namedCurve {
             case .prime256v1, .secp384r1, .secp521r1: return nil

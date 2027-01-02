@@ -65,7 +65,7 @@ struct Names {
         guard !isNumeric else { return text }
         if known[endpoint] == nil {
             let network = endpoint.address.bytes
-            func ask() -> [UInt8]? {
+            @Sendable func ask() -> [UInt8]? {
                 // Unsafe: C reads the address and gives a structure, whose name ends in a zero. Safe: it's told the size, and the name is copied.
                 let entry = network.withUnsafeBytes { unsafe gethostbyaddr($0.baseAddress!, socklen_t($0.count), $0.count == 4 ? AF_INET : AF_INET6) }
                 return unsafe entry.map { unsafe Self.printable($0.pointee.h_name) }
@@ -73,7 +73,7 @@ struct Names {
             if let call = BlockingCall(ask) {
                 guard waitUntilReadable([call.descriptor, signals.pollDescriptor], .none)[0] else { return text }
                 if known.count >= 256 { known = [:] }
-                known[endpoint] = .some(call.result!)
+                known[endpoint] = .some(call.takeResult()!)
             } else {
                 known[endpoint] = .some(ask())
             }

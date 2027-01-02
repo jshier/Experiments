@@ -25,13 +25,18 @@ public protocol ParallelSupply: AnyObject {
     func tick(_ transfers: ParallelProgress)
     /// Another thread woke the client: maybe there's a next transfer now, where there was only ``ParallelNext/wait``.
     func didWake()
-    /// The client has done all there was to do, and waits for something to happen. (Only with a ``ParallelLimits/bodyWindow``: a command has no use for it.)
+    /// The client has done all there was to do, and waits for something to happen. (Only with a `bodyWindow`: a command has no use for it.)
     ///
     /// - Returns: Whether that's no longer so: ``didWake()`` is called without a wait, or after a look at the sockets.
     func willWait() -> Bool
+    /// When it has something to do though nothing comes, or `.max`: ``isTime()`` is called then, or soon after. (Only with a `bodyWindow`, or if it's asked for.)
+    var wakeTime: UInt64 { get }
+    func isTime()
 }
 
 public extension ParallelSupply {
+    var wakeTime: UInt64 { .max }
+    func isTime() {}
     func didAbandon(_: ParallelTransfer) {}
     func tick(_: ParallelProgress) {}
     func didWake() {}
@@ -93,6 +98,8 @@ public struct ParallelLimits: Sendable {
     ///
     /// A long body's server is told of less, once more would only wait on the path, and what else comes over that behind it.
     package var bodyWindow = 0
+    /// Whether ``ParallelSupply/wakeTime`` is looked at without a ``bodyWindow``, too.
+    var hasSupplyTimes = false
 
     /// Connections being made at once, over all hosts, each by a thread of its own; 0 for any number.
     package var maximumConnecting = 0
@@ -118,8 +125,11 @@ public struct ParallelLimits: Sendable {
 /// One of a ``ParallelClient``'s transfers: what's asked for, where the answer goes, and how far it is.
 public final class ParallelTransfer {
     public let url: HTTPURL
-    public let options: TransferOptions
+    /// (Changed before another try (``ParallelVerdict/again(after:)``), they're that one's.)
+    public var options: TransferOptions
     public let handler: any ParallelHandler
+    /// Since when its time counts, if that's before its start.
+    private let askedFor: UInt64?
     /// What happened, up to date at any time.
     public internal(set) var info = TransferInfo()
 
@@ -207,8 +217,10 @@ public final class ParallelTransfer {
         case failed(Client.ExchangeFailure)
     }
 
-    public init(_ url: HTTPURL, _ options: TransferOptions, handler: any ParallelHandler) {
+    /// - Parameter time: Since when its time counts, if that's before it starts: others may come first.
+    public init(_ url: HTTPURL, _ options: TransferOptions, handler: any ParallelHandler, since time: UInt64? = nil) {
         self.url = url
+        askedFor = time
         self.options = options
         self.handler = handler
         target = HandlerReference(handler: handler)
@@ -217,6 +229,7 @@ public final class ParallelTransfer {
 
     /// Before the first try, and each other one.
     func start() throws(TransferError) {
+        let askedFor = isFresh ? askedFor : nil
         if !isFresh {
             let retries = info.retryCount
             info = TransferInfo()
@@ -225,7 +238,7 @@ public final class ParallelTransfer {
             try course.writer.checkBodyIsWhole(consumedStream: false)
         }
         isFresh = false
-        try course.begin(&info)
+        try course.begin(&info, since: askedFor)
         beginHop()
     }
 
@@ -248,7 +261,7 @@ public final class ParallelTransfer {
 
     /// Has its server wait: its handler has enough. For the handler itself, of a head that isn't followed or of a body's bytes, or for anyone on the client's thread;
     /// ``ParallelClient/goOn(with:)`` ends it, or the response's end. The request goes on, and so does its time limit. What's at hand still comes: the rest of a
-    /// receive over HTTP/1.1, and over HTTP/2 a window (``ParallelLimits/bodyWindow``, without which nothing stops there).
+    /// receive over HTTP/1.1, and over HTTP/2 a window (`bodyWindow`, without which nothing stops there).
     package func holdBack() {
         if pacing != nil, !isHeldBack { heldSince = now() }
         isHeldBack = true
@@ -268,7 +281,7 @@ public final class ParallelTransfer {
         consumedStream = body.upload.consumedStream
         body.transfer = nil
         body.watch?.forget(body)
-        body.upload.supplied?.didStop(answeredWith: reader.finalStatus, course.options)
+        body.upload.supplied?.didStop(answeredWith: reader.finalStatus, course.options, authenticates: course.writer.authentication != nil)
         self.body = nil
     }
 }
@@ -286,6 +299,7 @@ struct HandlerReference: ResponseHandler, TransferObserver {
     mutating func didConnect(_ info: TransferInfo, isReused: Bool) { handler.didConnect(info, isReused: isReused) }
     mutating func didOpenTunnel(_ head: RawSpan) { handler.didOpenTunnel(head) }
     mutating func didSecure(_ summary: String) { handler.didSecure(summary) }
+    mutating func didReceiveCertificates(_ certificates: ServerCertificates) { handler.didReceiveCertificates(certificates) }
     mutating func willSend(_ head: RawSpan) { handler.willSend(head) }
     mutating func didSend(_ info: TransferInfo) { handler.didSend(info) }
     mutating func willFollow(_ url: borrowing HTTPURL) { handler.willFollow(url) }
@@ -339,8 +353,10 @@ final class OutgoingBody {
     var mayGoOn: Bool { window.isEmpty && !isRead && !isSourceWatched && transfer.map { $0.resumeTime == nil && $0.outcome == nil } ?? false }
 
     init(head: RawSpan, _ body: RequestBody, isChunked: Bool, _ transfer: ParallelTransfer, observer: any SentBodyObserver?) {
-        upload = Upload(head: head, body: body, isChunked: isChunked, isHeadSecret: transfer.course.writer.authentication != nil,
-                        supplied: transfer.course.writer.supplied, observer: observer)
+        // (Until it's open there's a request's head to send.)
+        let webSocket = transfer.course.writer.webSocket.flatMap { $0.isOpen ? $0 : nil }
+        upload = Upload(head: head, body: body, isChunked: isChunked, isHeadSecret: transfer.course.writer.hasCredentials,
+                        supplied: transfer.course.writer.supplied, webSocket: webSocket, observer: observer)
         self.transfer = transfer
     }
 }

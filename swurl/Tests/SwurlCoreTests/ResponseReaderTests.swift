@@ -178,10 +178,73 @@ private func read(_ response: String, _ expectations: ResponseReader.Expectation
         #expect(read("HTTP/1.1 200 OK\r\n\r\nhello", small).code == .fileSizeExceeded)
     }
 
+    /// What old servers write after a chunk's size is passed over, and nothing more is asked on that connection.
+    @Test func looseChunkSizes() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        for (line, isPersistent) in [("5", true), ("5;a=b", true), ("5;a=\"b c\"", true), ("5  ", false), ("5\t", false), ("5;", false), ("5 junk", false), ("5;a=b ", false)] {
+            let response = read(head + "\(line)\r\nhello\r\n0\r\n\r\n")
+            #expect(response.body == Array("hello".utf8) && response.code == nil && response.isPersistent == isPersistent, "\(line.debugDescription)")
+        }
+        for line in [" 5", "5g", "5 \r", "5 \0", "0000000000000005"] { #expect(read(head + "\(line)\r\nhello\r\n0\r\n\r\n").code == .receiveError, "\(line.debugDescription)") }
+        // Any number of extensions.
+        #expect(read(Array((head + String(repeating: "1;\(String(repeating: "a", count: 1000))\r\nx\r\n", count: 200) + "0\r\n\r\n").utf8), piece: 4096).body.count == 200)
+    }
+
+    /// As many trailers as fields in a head, each of which may be larger than what the buffer has room for.
+    @Test func trailersHaveAHeadsLimits() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n"
+        func trailers(_ count: Int, size: Int = 1) -> [UInt8] { Array((head + String(repeating: "X: \(String(repeating: "y", count: size))\r\n", count: count) + "\r\n").utf8) }
+        for (count, size) in [(5000, 1), (290, 1000), (3, 90_000)] {
+            let response = read(trailers(count, size: size), piece: 4096)
+            #expect(response.code == nil && response.trailers.count == count && response.isPersistent, "\(count) of \(size) bytes")
+        }
+        let (many, large) = (read(trailers(5001), piece: 4096), read(trailers(320, size: 1000), piece: 4096))
+        #expect(many.code == .tooLarge && many.message == "Too many response headers, 5000 is max" && large.code == .receiveError)
+        #expect(read(head + "no colon\r\n\r\n").code == .weirdServerReply)
+    }
+
+    /// What can't become a status line is known for what it is at once, and waited for until then.
+    @Test func answersThatArentHTTP() {
+        var any = ResponseReader.Expectations()
+        any.acceptsHeadless = true
+        /// What came of it while the connection stays open.
+        func begin(_ text: String, in pieces: Int, _ expectations: ResponseReader.Expectations) -> (code: TransferErrorCode?, body: [UInt8]) {
+            var reader = ResponseReader(), buffer = ByteBuffer(capacity: 64), recorder = Recorder(), info = TransferInfo()
+            reader.reset(expectations)
+            do throws(TransferError) {
+                for piece in Array(text.utf8).chunks(pieces) {
+                    buffer.append(copying: piece.span.bytes)
+                    try reader.process(&buffer, handler: &recorder, info: &info)
+                }
+            } catch { return (error.code, recorder.body) }
+            return (nil, recorder.body)
+        }
+        for text in ["X", "HELLO", "HTTQ", "\r\n", "SSH-2.0-x\r\n", " HTTP/1.1"] {
+            for pieces in [1, 100] {
+                #expect(begin(text, in: pieces, .init()).code == .unsupportedProtocol, "\(text.debugDescription)")
+                let taken = begin(text, in: pieces, any)
+                #expect(taken.code == nil && taken.body == Array(text.utf8), "\(text.debugDescription)")
+            }
+        }
+        for text in ["H", "HTTP", "HTTP/", "HTTP/1.1 2"] {
+            for expectations in [.init(), any] {
+                let waiting = begin(text, in: 1, expectations)
+                #expect(waiting.code == nil && waiting.body.isEmpty, "\(text)")
+                // Cut there, it's no answer, of any kind.
+                #expect(read(text, expectations).code == .gotNothing, "\(text)")
+            }
+        }
+        #expect(read("HELLO", any).body == Array("HELLO".utf8))
+    }
+
     @Test func headsHaveALimit() {
         let endless = [UInt8]("HTTP/1.1 200 OK\r\n".utf8) + Array(repeating: [UInt8]("X: \(String(repeating: "y", count: 90))\r\n".utf8), count: 4000).flatMap(\.self)
         #expect(read(endless, piece: 4096).code == .receiveError)
     }
+}
+
+private extension [UInt8] {
+    func chunks(_ count: Int) -> [[UInt8]] { stride(from: 0, to: self.count, by: count).map { Array(self[$0..<Swift.min($0 + count, self.count)]) } }
 }
 
 /// Several responses through one reader, as a connection's come.

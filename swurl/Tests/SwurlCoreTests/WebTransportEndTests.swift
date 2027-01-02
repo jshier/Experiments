@@ -130,8 +130,9 @@ import WebTransport
         let server = try Tests.server([Tests.accepts, .waitForStream(4), .send(Array("hello".utf8), on: 4, isFinal: true)])
         let session = try await Self.connect(server)
         try await Self.wait { session.waits.nextTurn > now() + 1_000_000_000 }
-        let start = now(), text = try await session.openStream().readToEnd()
-        #expect(text == Array("hello".utf8) && now() - start < 1_000_000_000)
+        // (Before anything else would have had it look.)
+        let turn = session.waits.nextTurn, text = try await session.openStream().readToEnd()
+        #expect(text == Array("hello".utf8) && now() < turn)
         await session.close()
         _ = server.stop()
     }

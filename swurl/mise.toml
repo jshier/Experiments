@@ -41,6 +41,13 @@ if command -v node > /dev/null && [ -s "$data/proxy/root.pem" ]; then
     servers="$servers $!"
     until nc -z 127.0.0.1 $SWURL_HTTP2_PROXY_PORT 2> /dev/null || ! kill -0 $! 2> /dev/null; do :; done
 fi
+# (Without brew's node, or that certificate, the tests of who's asked for names are skipped.)
+if command -v node > /dev/null && [ -s "$data/proxy/root.pem" ]; then
+    export SWURL_NAME_SERVICE_PORT=$((port + 10))
+    Tests/Servers/names "$data/proxy" $SWURL_NAME_SERVICE_PORT > /dev/null 2>&1 &
+    servers="$servers $!"
+    until nc -z 127.0.0.1 $SWURL_NAME_SERVICE_PORT 2> /dev/null || ! kill -0 $! 2> /dev/null; do :; done
+fi
 # (Without a brew nginx and openssl those tests are skipped.)
 if command -v nginx > /dev/null; then
     export SWURL_EARLY_DATA_PORT=$((port + 7))
@@ -58,6 +65,13 @@ if command -v nginx > /dev/null; then
     Tests/Servers/stapling "$SWURL_STAPLING_DIRECTORY" $SWURL_STAPLING_PORT > /dev/null 2>&1 &
     servers="$servers $!"
     until nc -z 127.0.0.1 $SWURL_STAPLING_PORT 2> /dev/null; do kill -0 $!; done
+fi
+# (A Kerberos realm for --negotiate, by what macOS has; without its helper those tests are skipped.)
+if [ -x /System/Library/PrivateFrameworks/Heimdal.framework/Helpers/kdc ]; then
+    export SWURL_KERBEROS_DIRECTORY="$data/kerberos"
+    Tests/Servers/kerberos "$SWURL_KERBEROS_DIRECTORY" $((port + 30)) > /dev/null 2>&1 &
+    servers="$servers $!"
+    until [ -e "$SWURL_KERBEROS_DIRECTORY/ready" ] || ! kill -0 $! 2> /dev/null; do :; done
 fi
 until nc -z 127.0.0.1 $port 2> /dev/null && nc -z 127.0.0.1 $((port + 1)) 2> /dev/null; do kill -0 ${servers%% *}; done
 swift test --skip-build --parallel
@@ -86,6 +100,10 @@ run = "../Tools/release-cli swurl"
 description = "Check the benchmarks' thresholds"
 dir = "{{config_root}}/Benchmarks"
 run = "swift package --disable-sandbox benchmark thresholds check --target SwurlBenchmarks"
+
+[tasks.scan]
+description = "What requests with credentials leave of them in the client's memory: nothing on the heap, or it fails"
+run = "swift run --package-path Benchmarks -c release CredentialScan"
 
 [tasks.footprint]
 description = "What a connection of each kind costs in memory, against footprint.tsv, and a message in instructions, against work.tsv"

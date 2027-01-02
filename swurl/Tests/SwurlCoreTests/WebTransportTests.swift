@@ -30,8 +30,9 @@ import WebTransport
     static let accepts = Step.send(frame(1, [0, 0, 0xD9]), on: 0, isFinal: false)
     static func capsule(_ type: UInt64, _ value: [UInt8] = [], isFinal: Bool = false) -> Step { .send(frame(0, frame(type, value)), on: 0, isFinal: isFinal) }
 
-    static func server(_ steps: [Step], unidirectionalStreamCount: UInt64? = 100) throws -> ScriptedQUICServer {
+    static func server(_ steps: [Step], unidirectionalStreamCount: UInt64? = 100, sendsAgain: Bool = true) throws -> ScriptedQUICServer {
         var options = ScriptedQUICServer.Options()
+        options.sendsAgain = sendsAgain
         options.takesDatagrams = true
         options.unidirectionalStreamCount = unidirectionalStreamCount
         return try ScriptedQUICServer([[settings, .waitForRequest] + steps], options: options)

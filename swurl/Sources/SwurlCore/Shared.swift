@@ -42,6 +42,12 @@ public struct SharedOptional<Value: Sendable>: Sendable {
 
     @inlinable public init(wrappedValue: Value?) { storage = wrappedValue.map { Shared<Value>.Storage($0) } }
 
+    /// The same value, not a copy of it.
+    @inlinable public var projectedValue: Self { self }
+
+    /// Whether there's none, without a look at the value: that copies as many bytes as it may have.
+    @inlinable public var isNone: Bool { storage == nil }
+
     /// (Given as a copy, and set as a whole: who has one reads it a few times a request.)
     public var wrappedValue: Value? {
         // Safe: reading borrows this structure, whose storage is never changed.

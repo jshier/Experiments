@@ -113,6 +113,11 @@ import Testing
         #expect(context.blockedCount == 1)
         // Later QUIC is all there is, and answers: that it was silent is forgotten.
         for descriptor in [port.listener, port.datagrams] { close(descriptor) }
+        // (Bound, and not listened to: TCP is refused, and the port can't become another test's server, which might say nothing for ever.)
+        let refusing = try #require(Descriptors.openSocket(AF_INET, SOCK_STREAM))
+        defer { close(refusing) }
+        SocketOptions.set(refusing, SOL_SOCKET, SO_REUSEADDR, true)
+        try #require(SocketAddress.loopback(v6: false, port: port.number).bind(refusing))
         let answers: [ScriptedQUICServer.Step] = [.send([0, 4, 0], on: 3, isFinal: false), .waitForStreamEnd(0), .send([1, 3, 0, 0, 0xC0 | 25, 0, 1, 0x62], on: 0, isFinal: true)]
         let front = try QUICFront(ScriptedQUICServer([answers]), on: port.number)
         let response = try await Self.request(AsyncClient(context: context), port.number).value

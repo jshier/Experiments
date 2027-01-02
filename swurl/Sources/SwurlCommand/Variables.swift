@@ -19,7 +19,7 @@ struct Variables {
     ///
     /// - Returns: What's wrong, or `nil`. What curl skips with a warning is said here.
     mutating func set(_ text: String, _ messages: Messages) -> String? {
-        let input = [UInt8](text.utf8)
+        let input = text.commandLineBytes
         var rest = input[...]
         let isImported = rest.first == UInt8(ascii: "%")
         if isImported { rest.removeFirst() }
@@ -30,7 +30,7 @@ struct Variables {
             return nil
         }
         // Unsafe: C's string for the variable. Safe: the name ends in a zero, and the value is copied at once.
-        let imported = isImported ? unsafe FileIO.withPath(name) { name in unsafe getenv(name).map { unsafe [UInt8](String(cString: $0).utf8) } } : nil
+        let imported = isImported ? unsafe FileIO.withPath(name) { name in unsafe getenv(name).map { unsafe [UInt8](UnsafeRawBufferPointer(start: $0, count: strlen($0))) } } : nil
         var range = 0...Int.max
         if rest.first == UInt8(ascii: "["), rest.dropFirst().first?.isASCIIDigit == true {
             guard let given = Self.readRange(&rest) else { return "syntax error in --variable argument" }
@@ -40,12 +40,12 @@ struct Variables {
         if let imported {
             content = imported
         } else if rest.isEmpty, isImported {
-            messages.problem("Variable '\(String(decoding: name, as: UTF8.self))' import fail, not set")
+            messages.problem("Variable '\(CommandLineText.string(name))' import fail, not set")
             return "variable expansion failure"
         } else if rest.first == UInt8(ascii: "@") {
             let path = Array(rest.dropFirst())
             guard let read = contents(of: path, maximumByteCount: 1 << 30) else {
-                messages.problem("Failed to open \(String(decoding: path, as: UTF8.self)): \(String(systemError: errno))")
+                messages.problem("Failed to open \(CommandLineText.string(path)): \(String(systemError: errno))")
                 return "error encountered when reading a file"
             }
             content = read
@@ -57,7 +57,7 @@ struct Variables {
         }
         let part = range.lowerBound < content.count ? Array(content[range.lowerBound...Swift.min(range.upperBound, content.count - 1)]) : []
         if let index = values.firstIndex(where: { $0.name == name }) {
-            messages.note("Overwriting variable '\(String(decoding: name, as: UTF8.self))'")
+            messages.note("Overwriting variable '\(CommandLineText.string(name))'")
             values[index].content = part
         } else {
             values.append((name, part))
@@ -72,7 +72,7 @@ struct Variables {
         func number() -> Int? {
             let digits = text.prefix(while: \.isASCIIDigit)
             text = text.dropFirst(digits.count)
-            return Int(String(decoding: digits, as: UTF8.self))
+            return Int(CommandLineText.string(digits))
         }
         text.removeFirst()
         guard let start = number(), text.popFirst() == UInt8(ascii: "-") else { return nil }
@@ -90,7 +90,7 @@ struct Variables {
     ///
     /// - Throws: Why it can't be; said already.
     func expanding(_ text: String, _ messages: Messages) throws -> String {
-        let input = [UInt8](text.utf8), open: [UInt8] = [0x7B, 0x7B], close: [UInt8] = [0x7D, 0x7D]
+        let input = text.commandLineBytes, open: [UInt8] = [0x7B, 0x7B], close: [UInt8] = [0x7D, 0x7D]
         var output: [UInt8] = [], rest = input[...], isReplaced = false
         while let start = rest.firstRange(of: open)?.lowerBound {
             if start > rest.startIndex, rest[start - 1] == UInt8(ascii: "\\") {
@@ -114,7 +114,7 @@ struct Variables {
             }
             output += rest[..<start]
             guard name.allSatisfy(Self.isNamed) else {
-                messages.warning("bad variable name: \(String(decoding: name, as: UTF8.self))")
+                messages.warning("bad variable name: \(CommandLineText.string(name))")
                 output += rest[start..<after.startIndex]
                 rest = after
                 continue
@@ -123,7 +123,7 @@ struct Variables {
             if parts.count > 1 {
                 for function in parts[1].split(separator: UInt8(ascii: ":"), omittingEmptySubsequences: false) {
                     guard let result = Self.apply(function, to: value) else {
-                        messages.problem("unknown variable function in ':\(String(decoding: parts[1], as: UTF8.self))'")
+                        messages.problem("unknown variable function in ':\(CommandLineText.string(parts[1]))'")
                         throw Failure()
                     }
                     value = result
@@ -137,12 +137,12 @@ struct Variables {
             isReplaced = true
             rest = after
         }
-        return isReplaced ? String(decoding: output + rest, as: UTF8.self) : text
+        return isReplaced ? CommandLineText.string(output + rest) : text
     }
 
     /// `nil` for a function there isn't.
     private static func apply(_ function: ArraySlice<UInt8>, to value: [UInt8]) -> [UInt8]? {
-        switch String(decoding: function, as: UTF8.self) {
+        switch CommandLineText.string(function) {
         case "trim": return Array(value.drop(while: \.isASCIIWhitespace).reversed().drop(while: \.isASCIIWhitespace).reversed())
         case "json":
             var quoted: [UInt8] = []

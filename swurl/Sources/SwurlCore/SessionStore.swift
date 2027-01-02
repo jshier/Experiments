@@ -3,18 +3,22 @@ internal import BytesCrypto
 internal import BytesQUIC
 internal import BytesTLS
 internal import Darwin
+internal import Synchronization
 
 /// What servers gave for later connections to them: TLS session tickets, and QUIC's address tokens. In memory, for as long as its ``ConnectionContext``, which looks at a ticket before it's offered.
 ///
 /// All that makes a connection usable for another request (``Route``) makes a ticket usable for another connection: the server proves with it only that
 /// it's the one that was judged before, so a ticket from a connection made with `-k`, or judged by other roots or pins, or shown another client certificate, is no
 /// use to one made without. Several threads share it.
-final class SessionStore: @unchecked Sendable {
+final class SessionStore: Sendable {
     // (`@unchecked`: what changes is only used with the lock.)
-    private let lock = ThreadLock()
-    /// The oldest first.
-    private var tickets: [(route: Route, ticket: TLSSessionTicket, origin: SessionOrigin?, identity: [[UInt8]])] = []
-    private var tokens: [(route: Route, token: [UInt8], identity: [[UInt8]], keptAt: UInt64)] = []
+    private struct State {
+        /// The oldest first.
+        var tickets: [(route: Route, ticket: TLSSessionTicket, origin: SessionOrigin?, identity: [[UInt8]])] = []
+        var tokens: [(route: Route, token: [UInt8], identity: [[UInt8]], keptAt: UInt64)] = []
+    }
+
+    private let state = Mutex(State())
 
     /// The most tickets kept, a whole process's, and for one route: as many as connections made at once can use.
     static let maximumCount = 256, maximumCountPerRoute = 8
@@ -35,80 +39,74 @@ final class SessionStore: @unchecked Sendable {
     /// - Parameter identity: The client's own certificates, or none. With the session the server takes the client for who it was then: once the file has another certificate
     ///   (``Route`` has only its name), the old one's sessions are dropped.
     func take(for route: Route, as identity: [[UInt8]]) -> TLSSessionTicket? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !tickets.isEmpty else { return nil }
-        dropExpired()
-        tickets.removeAll { $0.route == route && $0.identity != identity }
-        return tickets.lastIndex { $0.route == route }.map { tickets.remove(at: $0).ticket }
+        state.withLock { state in
+            guard !state.tickets.isEmpty else { return nil }
+            dropExpired(&state)
+            state.tickets.removeAll { $0.route == route && $0.identity != identity }
+            return state.tickets.lastIndex { $0.route == route }.map { state.tickets.remove(at: $0).ticket }
+        }
     }
 
     /// The one that would be taken, and where it's from, over QUIC.
     func next(for route: Route) -> (ticket: TLSSessionTicket, origin: SessionOrigin?)? {
-        lock.lock()
-        defer { lock.unlock() }
-        dropExpired()
-        return tickets.last { $0.route == route }.map { ($0.ticket, $0.origin) }
+        state.withLock { state in
+            dropExpired(&state)
+            return state.tickets.last { $0.route == route }.map { ($0.ticket, $0.origin) }
+        }
     }
 
     /// Drops `route`'s tickets that were given with these certificates.
     func drop(_ route: Route, givenWith chain: [[UInt8]]) {
-        lock.lock()
-        defer { lock.unlock() }
-        tickets.removeAll { $0.route == route && $0.ticket.certificateChain == chain }
+        state.withLock { $0.tickets.removeAll { ticket in ticket.route == route && ticket.ticket.certificateChain == chain } }
     }
 
     /// (With the secrets they have: nobody else ever comes for those.)
-    private func dropExpired() {
+    private func dropExpired(_ state: inout State) {
         let time = time()
-        tickets.removeAll { $0.ticket.isExpired(now: time) }
-        tokens.removeAll { time < $0.keptAt || time - $0.keptAt >= Self.tokenLifetime }
+        state.tickets.removeAll { $0.ticket.isExpired(now: time) }
+        state.tokens.removeAll { time < $0.keptAt || time - $0.keptAt >= Self.tokenLifetime }
     }
 
     var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return tickets.count
+        state.withLock { $0.tickets.count }
     }
 
     func removeAll() {
-        lock.lock()
-        defer { lock.unlock() }
-        (tickets, tokens) = ([], [])
+        state.withLock { ($0.tickets, $0.tokens) = ([], []) }
     }
 
     /// Takes the token kept for `route`, or an empty one; like tickets, not one that was given to somebody with another certificate.
     func takeToken(for route: Route, as identity: [[UInt8]]) -> [UInt8] {
-        lock.lock()
-        defer { lock.unlock() }
-        dropExpired()
-        tokens.removeAll { $0.route == route && $0.identity != identity }
-        guard let index = tokens.lastIndex(where: { $0.route == route }) else { return [] }
-        return tokens.remove(at: index).token
+        state.withLock { state in
+            dropExpired(&state)
+            state.tokens.removeAll { $0.route == route && $0.identity != identity }
+            guard let index = state.tokens.lastIndex(where: { $0.route == route }) else { return [] }
+            return state.tokens.remove(at: index).token
+        }
     }
 
     /// - Parameters:
     ///   - origin: The server, over QUIC.
     ///   - identity: As whom the client was let in.
     func keep(_ route: Route, from origin: SessionOrigin? = nil, as identity: [[UInt8]], _ take: (UInt64) -> [TLSSessionTicket]) {
-        lock.lock()
-        defer { lock.unlock() }
-        dropExpired()
-        for ticket in take(time()) where ticket.certificateChain.reduce(0, { $0 + $1.count }) <= Self.maximumChainByteCount {
-            if tickets.count(where: { $0.route == route }) >= Self.maximumCountPerRoute, let oldest = tickets.firstIndex(where: { $0.route == route }) {
-                tickets.remove(at: oldest)
-            } else if tickets.count >= Self.maximumCount { tickets.removeFirst() }
-            tickets.append((route, ticket, origin, identity))
+        state.withLock { state in
+            dropExpired(&state)
+            for ticket in take(time()) where ticket.certificateChain.reduce(0, { $0 + $1.count }) <= Self.maximumChainByteCount {
+                if state.tickets.count(where: { $0.route == route }) >= Self.maximumCountPerRoute, let oldest = state.tickets.firstIndex(where: { $0.route == route }) {
+                    state.tickets.remove(at: oldest)
+                } else if state.tickets.count >= Self.maximumCount { state.tickets.removeFirst() }
+                state.tickets.append((route, ticket, origin, identity))
+            }
         }
     }
 
     func keep(_ token: [UInt8], for route: Route, as identity: [[UInt8]]) {
-        lock.lock()
-        defer { lock.unlock() }
-        dropExpired()
-        tokens.removeAll { $0.route == route }
-        if tokens.count >= Self.maximumCount { tokens.removeFirst() }
-        tokens.append((route, token, identity, time()))
+        state.withLock { state in
+            dropExpired(&state)
+            state.tokens.removeAll { $0.route == route }
+            if state.tokens.count >= Self.maximumCount { state.tokens.removeFirst() }
+            state.tokens.append((route, token, identity, time()))
+        }
     }
 }
 

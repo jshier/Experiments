@@ -309,8 +309,20 @@ public struct HTTP3FrameParser: Sendable {
         if type == .settings { sawSettings = true }
     }
 
+    /// The next frame in `bytes`, the stream's unread bytes, or the next part of a DATA frame's or unknown frame's payload. It's taken from them; nothing is for ``HTTP3Frame/needsMore``,
+    /// which changes nothing, nor if it throws.
+    @inlinable
+    @_lifetime(copy bytes)
+    public mutating func next(in bytes: inout RawSpan) throws(HTTP3Error) -> HTTP3Frame {
+        let given = bytes
+        var consumed = 0
+        let frame = try next(in: given, consumed: &consumed)
+        bytes = given.extracting(droppingFirst: consumed)
+        return frame
+    }
+
     /// The next frame in `bytes` (the stream's unconsumed bytes), or the next part of a DATA frame's or unknown frame's
-    /// payload.
+    /// payload, for whoever keeps count of them.
     ///
     /// - Parameter consumed: Set to the bytes used: a frame's size (type, length, payload), a part's size (plus the
     ///   frame's type and length for its first part), or 0 for ``HTTP3Frame/needsMore``, which changes nothing.

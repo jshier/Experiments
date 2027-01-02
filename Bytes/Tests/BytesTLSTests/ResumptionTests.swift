@@ -160,7 +160,7 @@ private func outcome(_ session: Session, _ options: TestServer.Options) throws -
         #expect(client.secret(.handshake, .server)?.array != server.serverHandshake?.array)
         try client.receive(server.encryptedExtensions(), at: .handshake)
         let finished = server.finished()
-        #expect(throws: TLSClientError.failed(.decryptError)) { try client.receive(finished, at: .handshake) }
+        #expect(throws: TLSClientError.failed(.finished)) { try client.receive(finished, at: .handshake) }
     }
 
     // MARK: A server that breaks the rules

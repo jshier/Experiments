@@ -14,12 +14,12 @@ struct TransferCourse: ~Copyable {
     private var netrc: SecretBytes?
     /// The URL to ask for next.
     private(set) var current: HTTPURL
-    /// The transfer's, with the proxy of the hop at hand.
-    private(set) var options: TransferOptions
+    /// What the user chose, for the whole transfer.
+    let options: TransferOptions
+    /// What's decided for the request to ``current``.
+    private(set) var hop: Hop
     var writer: RequestHeadWriter
     private(set) var deadline = Deadline.none
-    /// What the user chose, which an alternative service changes for a hop.
-    private let usualHTTP3: HTTP3Use, usuallyOffersHTTP2: Bool, usualRouteCount: Int
 
     /// - Parameter supplied: The body's source as an earlier try has it, which is the transfer's already.
     init(_ url: HTTPURL, _ options: TransferOptions, supplied: SuppliedBody? = nil) {
@@ -27,19 +27,49 @@ struct TransferCourse: ~Copyable {
         writer = RequestHeadWriter(options: options.$request, kind: options.request.kind, body: options.request.body)
         writer.referer = options.request.referer
         if case let .source(source, _) = options.request.body { writer.supplied = supplied ?? SuppliedBody(source, byteCount: options.request.body.byteCount) }
-        self.options = options
-        usualHTTP3 = options.http3
-        usuallyOffersHTTP2 = options.tls.offersHTTP2
-        usualRouteCount = options.connection.routes.count
-        // The same places see to both.
-        if options.pacing.isActive { self.options.reportsProgress = true }
+        if options.isWebSocket || options.pacing.isActive {
+            var options = options
+            if options.isWebSocket { writer = Self.askForWebSocket(in: &options, insteadOf: writer) }
+            // The same places see to both.
+            if options.pacing.isActive { options.reportsProgress = true }
+            self.options = options
+        } else {
+            self.options = options
+        }
+        hop = Hop(beforeAll: self.options)
         first = url
         current = url
     }
 
-    /// Before the first request: from now on its time counts.
-    mutating func begin(_ info: inout TransferInfo) throws(TransferError) {
-        info.started = now()
+    /// Has a WebSocket asked for: by HTTP/1.1, whatever was chosen, and with nothing that would be about a response's body. What's to be sent goes out once it's there.
+    ///
+    /// - Returns: What writes that request.
+    private static func askForWebSocket(in options: inout TransferOptions, insteadOf writer: RequestHeadWriter) -> RequestHeadWriter {
+        var request = options.request, messages = RequestBody.none
+        if request.kind == .put { messages = request.body }
+        if case .source = messages {
+            messages = .none
+            writer.supplied?.end()
+        }
+        if request.kind != .head { request.commandKind = .get }
+        (request.version, request.body, request.condition) = (.http1_1, .none, [])
+        (request.acceptsCompression, request.acceptsTransferCompression) = (false, false)
+        options.request = request
+        (options.http3, options.assumesHTTP2, options.tls.offersHTTP2, options.sendsEarlyData) = (.never, false, false, false)
+        // (Both are about `https`, and a WebSocket is followed nowhere.)
+        (options.strictHosts, options.alternatives, options.redirects.follows) = (nil, nil, false)
+        var asking = RequestHeadWriter(options: options.$request, kind: request.kind, body: .none)
+        asking.referer = request.referer
+        asking.webSocket = WebSocketExchange(sending: messages)
+        return asking
+    }
+
+    /// Before the first request.
+    ///
+    /// - Parameter time: Since when its time counts, if that's not from now on.
+    mutating func begin(_ info: inout TransferInfo, since time: UInt64? = nil) throws(TransferError) {
+        info.begun = now()
+        info.started = time ?? info.begun
         deadline = .limit(options.connection.transferTimeout, from: info.started)
         if let strictHosts = options.strictHosts {
             first = strictHosts.secured(first)
@@ -52,9 +82,8 @@ struct TransferCourse: ~Copyable {
     /// Refuses what the user doesn't want asked for.
     private func check(_ url: borrowing HTTPURL, _ schemes: URLSchemes, isRedirect: Bool = false) throws(TransferError) {
         if options.refusesUserInfo, url.user != nil { throw TransferError(.loginDenied, "URL rejected: Credentials was passed in the URL when prohibited") }
-        let isAllowed = url.scheme == .https ? schemes.allowsHTTPS : schemes.allowsHTTP
-        guard isAllowed else {
-            throw TransferError(.unsupportedProtocol, "Protocol \"\(url.scheme == .https ? "https" : "http")\" is disabled\(isRedirect ? " (in redirect)" : "")")
+        guard schemes.allows(url.scheme, isWebSocket: options.isWebSocket) else {
+            throw TransferError(.unsupportedProtocol, "Protocol \"\(URLSchemes.name(url.scheme, isWebSocket: options.isWebSocket))\" is disabled\(isRedirect ? " (in redirect)" : "")")
         }
     }
 
@@ -71,15 +100,16 @@ struct TransferCourse: ~Copyable {
             guard !options.keepsPath else { throw TransferError(.badArgument, "Cannot use sigv4 authentication with path-as-is flag") }
             writer.signature = try AWSSignature(signing, credentials: credentials, host: current.host)
         }
-        let isAsked = credentials != nil || bearer != nil
+        // (Never to another origin, whoever else may have credentials: a token is the user's, and may be theirs to act with.)
+        let target = options.request.schemes.contains(.negotiate) && writer.trust.isFirstOrigin ? NegotiationTarget(options.request.negotiation, current) : nil
+        let isAsked = credentials != nil || bearer != nil || target != nil
         guard isAsked || writer.authentication != nil else { return }
         let authentication = writer.authentication ?? Authentication()
         authentication.server.wanted = options.request.schemes
-        authentication.server.change(credentials: credentials, bearer: bearer, isSameOrigin: isSameOrigin)
+        authentication.server.change(credentials: credentials, bearer: bearer, target: target, isSameOrigin: isSameOrigin)
         // (A header of the user's goes where their credentials do.)
         authentication.server.isOverridden = isTrusted && hasCustomAuthorization
         writer.authentication = authentication
-        options.authentication = authentication
     }
 
     /// `.netrc`'s credentials for ``current``; `nil` for those there are already.
@@ -97,64 +127,34 @@ struct TransferCourse: ~Copyable {
         return found
     }
 
-    /// Has connections made for it hold servers back (``ParallelLimits/bodyWindow``).
-    mutating func setBodyWindow(_ byteCount: Int) { options.bodyWindow = byteCount }
-
     /// Before the request to ``current``.
     mutating func beginHop(_ info: inout TransferInfo) {
         info.requestStarted = now()
-        if let proxies = options.proxies {
-            let previous = options.proxy
-            (options.socks, options.proxy) = proxies.proxies(for: current)
-            // A server named by --connect-to is one the proxy wouldn't find: a tunnel leads there.
-            if options.proxy != nil, Client.connectTo(current, options) != nil { options.proxy!.tunnels = true }
-            writer.proxy = options.proxy
-            if let proxy = options.proxy, proxy.credentials != nil || writer.authentication != nil {
-                let authentication = writer.authentication ?? Authentication()
-                authentication.proxy.wanted = proxy.schemes
-                authentication.proxy.isOverridden = proxy.header("Proxy-Authorization") != nil
-                // (Another proxy knows nothing of this one's nonce.)
-                authentication.proxy.change(credentials: proxy.credentials, bearer: nil, isSameOrigin: previous.map { $0.url.hasSameOrigin(as: proxy.url) } ?? true)
-                writer.authentication = authentication
-                options.authentication = authentication
-            }
-        }
-        if let alternatives = options.alternatives { chooseAlternative(alternatives) }
+        let previous = hop.$proxy
+        hop = Hop(to: current, options, authentication: writer.authentication)
+        if !hop.$proxy.isNone || !previous.isNone { chooseProxyCredentials(after: previous.wrappedValue) }
+        if options.alternatives != nil { writer.alternative = hop.alternative }
         info.resetCounts()
         info.isSessionResumed = false
         info.redirectURL.removeAll(keepingCapacity: true)
     }
 
-    /// Has ``current``'s host asked where it last said it can be, if it did.
+    /// Who asks the proxy of the hop at hand, if it has one.
     ///
-    /// What's only another version at the same place is tried beside the usual ones; another place is where the connection goes, as with
-    /// `--connect-to`, and to nothing else.
-    private mutating func chooseAlternative(_ alternatives: AlternativeServices) {
-        options.http3 = usualHTTP3
-        options.tls.offersHTTP2 = usuallyOffersHTTP2
-        options.connection.routes.removeLast(options.connection.routes.count - usualRouteCount)
-        writer.alternative = []
-        guard current.scheme == .https, Client.connectTo(current, options) == nil else { return }
-        var usual: [AlternativeServices.Version] = usualHTTP3 == .only ? [] : usuallyOffersHTTP2 ? [.http2, .http1] : [.http1]
-        if usualHTTP3 != .never { usual.insert(.http3, at: 0) }
-        let mayUseHTTP3 = usualHTTP3 != .never || options.acceptsAlternativeHTTP3
-        let allowed = mayUseHTTP3 && options.proxy == nil && options.socks == nil ? usual + [.http3] : usual.filter { $0 != .http3 }
-        guard let service = alternatives.alternative(to: current.host, current.port, from: usual, allowing: allowed) else { return }
-        if service.port == current.port, service.host.span.bytes.equalsIgnoringASCIICase(current.host) {
-            if service.version == .http3, usualHTTP3 == .never { options.http3 = .preferred }
-            return
-        }
-        let host = [UInt8](copying: current.host)
-        options.connection.routes.append(.init(host: host, port: current.port, targetHost: service.host, targetPort: service.port))
-        writer.alternative = service.host + [UInt8](":\(service.port)".utf8)
-        options.http3 = service.version == .http3 ? .only : .never
-        options.tls.offersHTTP2 = service.version == .http2
+    /// - Parameter previous: The proxy of the hop before, if that had one: another knows nothing of its nonce.
+    @inline(never) private mutating func chooseProxyCredentials(after previous: ProxyOptions?) {
+        writer.proxy = hop.proxy
+        guard let proxy = hop.proxy, proxy.asksWhoIsThere || writer.authentication != nil else { return }
+        let authentication = writer.authentication ?? Authentication()
+        authentication.ask(proxy, isSameAsBefore: previous.map { $0.url.hasSameOrigin(as: proxy.url) } ?? true)
+        writer.authentication = authentication
+        hop.authentication = authentication
     }
 
     /// Makes the request to ``current``, and waits for its response.
     mutating func exchange(
         by client: Client, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
-    ) throws(TransferError) { try client.exchange(current, options, &writer, deadline: deadline, handler: &handler, info: &info) }
+    ) throws(TransferError) { try client.exchange(current, options, hop, &writer, deadline: deadline, handler: &handler, info: &info) }
 
     /// Gets the request to ``current`` ready to go out on `connection`: its head in `client`'s ``Client/head``, and `reader` for its response.
     mutating func prepareRequest(
@@ -164,41 +164,24 @@ struct TransferCourse: ~Copyable {
         if options.wantsDetails { client.describe(current, options, writer.kind, &info) }
         var expectations = client.expectations(of: current, options, writer, &reader)
         expectations.isReused = isReused
-        let framing = try client.prepareRequest(current, options, &writer, on: connection, &expectations, handler: &handler, info: &info)
+        let framing = try client.prepareRequest(current, options, hop, &writer, on: connection, &expectations, handler: &handler, info: &info)
         reader.reset(expectations)
         return framing
     }
-
-    /// Whether nothing but the URL has a say in where it leads (no proxy, no `--connect-to`, no zone).
-    var isDirect: Bool { options.proxy == nil && options.socks == nil && options.connection.routes.isEmpty && current.zoneID == nil }
 
     /// Whether it's held to a speed, by leaving its connection alone for a while: no other's may be on it.
     var isAlone: Bool { options.pacing.holdsBack }
 
     /// Whether requests to ``current`` may turn out to share one connection.
-    var mayBeShared: Bool {
-        guard !Client.wantsHTTP3(current, options) else { return true }
-        guard !isAlone else { return false }
-        return current.scheme == .https ? options.tls.offersProtocols && options.tls.offersHTTP2 : options.assumesHTTP2 && (options.proxy?.tunnels ?? true) || options.proxy.map { $0.kind == .https && $0.tls.offersHTTP2 && !$0.tunnels } ?? false
-    }
+    var mayBeShared: Bool { (hop.wantsHTTP3 || !isAlone) && hop.mayShareConnection(to: current, options) }
 
-    /// Whether a connection leads to ``current``, over QUIC only if that's wanted.
+    /// Whether a connection will do for the request to ``current``.
     ///
-    /// - Parameter route: ``route``, or `nil` when it ``isDirect``.
-    func isServed(by connection: Route, _ route: Route?) -> Bool {
-        guard var route else { return Client.leadsDirectly(connection, to: current, options, wantsHTTP3: Client.wantsHTTP3(current, options)) }
-        guard connection.isHTTP3 || options.http3 != .only else { return false }
-        // (One that HTTP/3 fell back from will do.)
-        if route.isHTTP3 { route.isHTTP3 = connection.isHTTP3 }
-        return connection == route
-    }
+    /// - Parameter route: ``route``, or `nil` when the hop ``Hop/isDirect``.
+    func isServed(by connection: Connection, _ route: Route?) -> Bool { hop.isServed(by: connection, to: current, options, route) }
 
     /// Where a connection for ``current`` is to lead: over QUIC, if that's wanted, though TCP may turn out to be what there is.
-    var route: Route {
-        var route = Client.route(to: current, options)
-        route.isHTTP3 = Client.wantsHTTP3(current, options)
-        return route
-    }
+    var route: Route { hop.route(to: current, options) }
 
     /// Goes on from a response.
     ///
@@ -213,13 +196,14 @@ struct TransferCourse: ~Copyable {
         guard info.status / 100 == 3, !location.isEmpty else { return false }
         var next: HTTPURL
         do {
-            next = try current.resolving(location.span.bytes, options: options.keepsPath ? [.redirect, .pathAsIs] : .redirect)
+            next = try current.resolving(location.span.bytes, options: options.keepsPath ? [.redirect, .pathAsIs] : .redirect, asciiHost: InternationalName.ascii)
         } catch {
             guard options.redirects.follows else { return false }
             // Schemes curl knows and doesn't follow a redirect to.
             if error == .unsupportedScheme, let scheme = HTTPURL.scheme(of: location.span.bytes), scheme.equalsIgnoringASCIICase("file") {
                 throw TransferError(.unsupportedProtocol, "Protocol \"file\" is disabled (in redirect)")
             }
+            if error == .internationalizedHost { throw .rejectedURL(error) }
             throw TransferError(error == .unsupportedScheme ? .unsupportedProtocol : .malformedURL,
                                 "The redirect target URL could not be parsed: \(error.curlDescription)")
         }
@@ -237,7 +221,7 @@ struct TransferCourse: ~Copyable {
         // a `Location`'s, or those of the URL before that a relative one goes on from.
         writer.trust.isFirstOrigin = next.hasSameOrigin(as: first)
         writer.trust.sendsSecrets = writer.trust.isFirstOrigin || options.redirects.trustsEveryHost
-        if options.request.refersAutomatically { writer.referer = Self.referer(current) }
+        refer(from: current, &info)
         try check(next, options.schemes, isRedirect: true)
         try check(next, options.redirectSchemes, isRedirect: true)
         let isSameOrigin = next.hasSameOrigin(as: current)
@@ -256,8 +240,15 @@ struct TransferCourse: ~Copyable {
         info.redirectCount &+= 1
         handler.willFollow(current)
         try writer.checkBodyIsWhole(consumedStream: consumedStream)
-        if options.request.refersAutomatically { writer.referer = Self.referer(current) }
+        refer(from: current, &info)
         return true
+    }
+
+    /// `;auto`: the next request says which URL it comes from.
+    private mutating func refer(from url: borrowing HTTPURL, _ info: inout TransferInfo) {
+        guard options.request.refersAutomatically else { return }
+        writer.referer = Self.referer(url)
+        info.referer = writer.referer
     }
 
     /// How a redirect's status changes the request (curl's rules, which are the browsers'): 301 and 302 turn a POST into a
@@ -270,7 +261,8 @@ struct TransferCourse: ~Copyable {
         default: false
         }
         guard becomesGet else { return }
-        if options.redirects.dropsCustomMethod { writer.options.customMethod = nil }
+        // (Another method than these four is what the request is, not another word for it.)
+        if options.redirects.dropsCustomMethod || writer.kind == .other { writer.options.customMethod = nil }
         guard writer.kind != .head else { return }
         writer.kind = .get
         writer.body = .none

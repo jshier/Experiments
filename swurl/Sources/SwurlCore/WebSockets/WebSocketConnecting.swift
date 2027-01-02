@@ -74,6 +74,14 @@ struct WebSocketTransport: ~Copyable {
     let response: WebSocketUpgradeResponse
 }
 
+public extension HTTPURL {
+    /// A `ws:` or `wss:` URL as the `http:` or `https:` one it stands for (RFC 6455 §3); `nil` for any other.
+    static func text(ofWebSocket text: [UInt8]) -> [UInt8]? {
+        guard let scheme = scheme(of: text.span.bytes), scheme.equalsIgnoringASCIICase("ws") || scheme.equalsIgnoringASCIICase("wss") else { return nil }
+        return [UInt8]("http".utf8) + text[2...]
+    }
+}
+
 extension Client {
     /// Connects to a `ws:` or `wss:` URL, and does the handshake over HTTP/1.1, unless another was asked for.
     ///
@@ -99,17 +107,22 @@ extension Client {
         // (Whoever waits for a WebSocket waits for its socket.)
         if transfer.connection.datagramSockets.isShared { transfer.connection.datagramSockets = .own }
         transfer.tls.offersHTTP2 = offersHTTP2
+        // (So a proxy is a tunnel whatever the scheme: one that isn't would answer the handshake itself.)
+        transfer.isWebSocket = true
         info.started = now()
-        transfer.chooseProxies(for: url)
-        // (Whatever the scheme: a proxy that isn't a tunnel would answer the handshake itself.)
-        transfer.proxy?.tunnels = true
+        var hop = Hop(to: url, transfer, authentication: nil)
+        if let proxy = hop.proxy, proxy.asksWhoIsThere {
+            let authentication = Authentication()
+            authentication.ask(proxy, isSameAsBefore: true)
+            hop.authentication = authentication
+        }
         self.abort = abort
         defer {
             self.abort = nil
             abort?.end()
         }
         let connection: Connection
-        do { connection = try makeConnection(to: url, transfer, deadline: deadline, handler: &record, info: &info) } catch {
+        do { connection = try makeConnection(to: url, transfer, hop, deadline: deadline, handler: &record, info: &info) } catch {
             // (Which may look like time that's over.)
             if abort?.isAborted ?? false { throw .cancelled }
             throw WebSocketFailure(error)
@@ -150,12 +163,9 @@ extension Client {
 
     /// The URL as one of HTTP's: `ws` is `http` by another name, `wss` `https` (RFC 6455 §3).
     private static func webSocketURL(_ text: String) throws(WebSocketFailure) -> HTTPURL {
-        let bytes = Array(text.utf8)
-        guard let end = bytes.firstIndex(of: UInt8(ascii: ":")), let scheme = ["ws": "http", "wss": "https", "http": "http", "https": "https"][String(decoding: bytes[..<end], as: UTF8.self).lowercased()] else {
-            throw .transfer(TransferError(.unsupportedProtocol, "Not a WebSocket's URL"))
-        }
-        let url = Array(scheme.utf8) + bytes[end...]
-        do { return try HTTPURL(parsing: url.span.bytes, defaultScheme: nil) } catch {
+        let bytes = Array(text.utf8), url = HTTPURL.text(ofWebSocket: bytes) ?? bytes
+        do { return try HTTPURL(inAnyScript: url.span.bytes, defaultScheme: nil) } catch {
+            if error == .unsupportedScheme || error == .missingScheme { throw .transfer(TransferError(.unsupportedProtocol, "Not a WebSocket's URL")) }
             throw .transfer(.rejectedURL(error))
         }
     }

@@ -140,7 +140,8 @@ public struct HTTP1RequestParser: Sendable {
             case let .field(nameEnd, valueStart, valueEnd, next):
                 guard fieldCount < options.maximumFieldCount else { throw .tooManyFields }
                 guard next <= options.maximumHeadByteCount else { throw .headTooLarge }
-                event = .field(HTTPFieldView(name: bytes.slice(position, nameEnd), value: bytes.slice(valueStart, valueEnd)))
+                // Unsafe: unchecked slices. Safe: a line's parts are in order, and in the bytes it was found in.
+                event = unsafe .field(HTTPFieldView(name: bytes.slice(position, nameEnd), value: bytes.slice(valueStart, valueEnd)))
                 fieldCount &+= 1
                 position = next
             case let .end(next):
@@ -169,12 +170,14 @@ public struct HTTP1RequestParser: Sendable {
         // The method by its first four bytes: `GET `, `PUT `, or `POST`/`HEAD` and a space. (Leading empty lines start
         // with CR or LF, so these exclude them.) Not for a line the bytes ended in before: its target would be scanned from
         // its start again on every call.
+        // (Unsafe, in this block: unchecked reads, and slices. Safe: 16 bytes are there, then those up to the line's end; the target's end is past its start, or it isn't
+        // taken.)
         if start &+ 16 <= count, scanner.partialLine != start {
-            let word = bytes.word(start, as: UInt32.self)
+            let word = unsafe bytes.word(start, as: UInt32.self)
             var methodEnd = -1
             if word == 0x2054_4547 || word == 0x2054_5550 {
                 methodEnd = start &+ 3
-            } else if word == 0x5453_4F50 || word == 0x4441_4548, bytes.byte(start &+ 4) == .space {
+            } else if word == 0x5453_4F50 || word == 0x4441_4548, unsafe bytes.byte(start &+ 4) == .space {
                 methodEnd = start &+ 4
             }
             if methodEnd > 0 {
@@ -183,19 +186,19 @@ public struct HTTP1RequestParser: Sendable {
                 let versionStart = targetEnd &+ 1
                 // A target, a space, `HTTP/1.1` or `HTTP/1.0`, CR LF, all within the limits.
                 if UInt(bitPattern: targetEnd &- targetStart &- 1) < UInt(bitPattern: options.maximumTargetByteCount),
-                   versionStart &+ 10 <= count, bytes.byte(targetEnd) == .space,
-                   bytes.word(versionStart &+ 8, as: UInt16.self) == .crlf,
-                   case let version = bytes.word(versionStart, as: UInt64.self),
+                   versionStart &+ 10 <= count, unsafe bytes.byte(targetEnd) == .space,
+                   unsafe bytes.word(versionStart &+ 8, as: UInt16.self) == .crlf,
+                   case let version = unsafe bytes.word(versionStart, as: UInt64.self),
                    version == 0x312E_312F_5054_5448 || version == 0x302E_312F_5054_5448,
                    versionStart &+ 10 <= options.maximumHeadByteCount {
                     // The method is one of four, known from its word.
                     let method: HTTPMethod = methodEnd == start &+ 3 ? (word == 0x2054_4547 ? .get : .put)
                         : (word == 0x5453_4F50 ? .post : .head)
-                    if options.validatesTargets { try validateTarget(bytes.slice(targetStart, targetEnd), method: method) }
+                    if options.validatesTargets { try unsafe validateTarget(bytes.slice(targetStart, targetEnd), method: method) }
                     position = versionStart &+ 10
                     startLineDone = true
                     scanner.seed(block: block, stops: stops)
-                    return .requestLine(HTTP1RequestLine(
+                    return unsafe .requestLine(HTTP1RequestLine(
                         method: bytes.slice(start, methodEnd), target: bytes.slice(targetStart, targetEnd),
                         version: version == 0x312E_312F_5054_5448 ? .http1_1 : .http1_0
                     ))
@@ -208,8 +211,9 @@ public struct HTTP1RequestParser: Sendable {
         case let .line(methodStart, methodEnd, targetEnd, version, next):
             position = next
             startLineDone = true
-            return .requestLine(HTTP1RequestLine(method: bytes.slice(methodStart, methodEnd),
-                                                 target: bytes.slice(methodEnd &+ 1, targetEnd), version: version))
+            // Unsafe: unchecked slices. Safe: `exactRequestLineParts` gives parts that aren't empty, in order, and in the bytes.
+            return unsafe .requestLine(HTTP1RequestLine(method: bytes.slice(methodStart, methodEnd),
+                                                        target: bytes.slice(methodEnd &+ 1, targetEnd), version: version))
         case let .needsMore(lineStart, checked, mark):
             position = lineStart
             scanner.remember(line: lineStart, checked: checked, mark: mark)
@@ -246,13 +250,14 @@ func exactRequestLine(_ whole: RawSpan, at start: Int, checked: Int, mark: Int, 
 @inline(__always)
 func exactRequestLineParts(_ bytes: RawSpan, at start: Int, checked: Int, mark: Int, options: HTTP1ParserOptions)
     throws(HTTP1Error) -> RequestLineParts {
-    let count = bytes.byteCount
+    let count = bytes.byteCount, resumed = start
     var start = start
+    // (Unsafe, in all of this: unchecked reads, and slices. Safe: each offset is compared with `count` first, and the method and the target are found not to be empty.)
     if options.skipsLeadingEmptyLines {
-        while start < count, case let byte = bytes.byte(start), byte == .cr || byte == .lf {
+        while start < count, case let byte = unsafe bytes.byte(start), byte == .cr || byte == .lf {
             if byte == .cr {
                 guard start &+ 1 < count else { return .needsMore(lineStart: start, checked: start, mark: 0) }
-                guard bytes.byte(start &+ 1) == .lf else { throw .invalidLineEnding }
+                guard unsafe bytes.byte(start &+ 1) == .lf else { throw .invalidLineEnding }
                 start &+= 2
             } else {
                 guard options.allowsBareLineFeed else { throw .invalidLineEnding }
@@ -260,13 +265,14 @@ func exactRequestLineParts(_ bytes: RawSpan, at start: Int, checked: Int, mark: 
             }
         }
     }
-    var methodEnd = mark
-    var scanFrom = Swift.max(start, checked)
+    // (A line that was begun has no empty ones before it: if there are any, these aren't the bytes that were looked at, and nothing is known of them.)
+    var methodEnd = start == resumed ? mark : 0
+    var scanFrom = start == resumed ? Swift.max(start, checked) : start
     if methodEnd == 0 {
         // The method's bytes before `scanFrom` are token characters (checked by an earlier call).
         methodEnd = tokenEnd(bytes, from: scanFrom)
         guard methodEnd < count else { return .needsMore(lineStart: start, checked: methodEnd, mark: 0) }
-        guard methodEnd > start, bytes.byte(methodEnd) == .space else { throw .invalidMethod }
+        guard methodEnd > start, unsafe bytes.byte(methodEnd) == .space else { throw .invalidMethod }
         scanFrom = methodEnd &+ 1
     }
     let targetStart = methodEnd &+ 1
@@ -274,9 +280,9 @@ func exactRequestLineParts(_ bytes: RawSpan, at start: Int, checked: Int, mark: 
     let targetCount = targetEnd &- targetStart
     guard targetCount <= options.maximumTargetByteCount else { throw .targetTooLong }
     guard targetEnd < count else { return .needsMore(lineStart: start, checked: targetEnd, mark: methodEnd) }
-    guard targetCount > 0, bytes.byte(targetEnd) == .space else { throw .invalidTarget }
+    guard targetCount > 0, unsafe bytes.byte(targetEnd) == .space else { throw .invalidTarget }
     if options.validatesTargets {
-        try validateTarget(bytes.slice(targetStart, targetEnd), method: HTTPMethod(bytes.slice(start, methodEnd)))
+        try unsafe validateTarget(bytes.slice(targetStart, targetEnd), method: HTTPMethod(bytes.slice(start, methodEnd)))
     }
     let versionStart = targetEnd &+ 1
     guard versionStart &+ 8 <= count else { return .needsMore(lineStart: start, checked: targetEnd, mark: methodEnd) }

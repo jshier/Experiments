@@ -15,7 +15,7 @@ public enum HTTP3Use: Sendable {
     case only
 }
 
-/// Everything a transfer follows but its URL.
+/// Everything a transfer follows but its URL: what the user chose, which stays as it is from the first request to the last. (What's decided for each of them is its `Hop`.)
 public struct TransferOptions: Sendable {
     @Shared public var request = RequestOptions()
     @Shared public var connection = ConnectionOptions()
@@ -25,12 +25,6 @@ public struct TransferOptions: Sendable {
     /// can be recorded and sent again by others.
     public var sendsEarlyData = false
     @SharedOptional public var proxies: ProxySettings? = nil
-    /// The proxy for the hop being made, chosen from ``proxies``.
-    @SharedOptional var proxy: ProxyOptions? = nil
-    /// The SOCKS proxy before it, or alone.
-    @SharedOptional var socks: ProxyOptions? = nil
-    /// Who's asking, for the hop being made: a proxy may have to know before there's a way through it.
-    var authentication: Authentication?
     /// `--raw`.
     public var keepsFraming = false
     /// `--http2-prior-knowledge`: HTTP/2 to servers without TLS, unasked.
@@ -39,6 +33,10 @@ public struct TransferOptions: Sendable {
     public var http3 = HTTP3Use.never
     /// What a connection that's for a WebTransport session has QUIC and HTTP/3 offer.
     @SharedOptional var webTransport: WebTransportConnectionOptions? = nil
+    /// The URL, an `http:` or `https:` one here, was a `ws:` or `wss:` one (RFC 6455 §3): a WebSocket is asked for, by HTTP/1.1 and on a connection of its own. The messages that come are the
+    /// response's body, one after the other, until the server closes; a body of the request's (of a ``RequestKind/put``; not a ``RequestBody/source(_:byteCount:)``) goes out as messages, one for each
+    /// read. (For a program that talks with a server: ``WebSocketClient``.)
+    public var isWebSocket = false
     /// `--ignore-content-length`.
     public var ignoresLength = false
     /// `--http0.9`.
@@ -57,6 +55,8 @@ public struct TransferOptions: Sendable {
     public var schemes = URLSchemes(), redirectSchemes = URLSchemes()
     /// `--disallow-username-in-url`.
     public var refusesUserInfo = false
+    /// Whether the client's cookies (``Client/jar``) go with its requests, and those of its responses are kept: not for a command of several that asked for none.
+    public var usesCookies = true
     /// `--hsts`.
     public var strictHosts: StrictHosts?
     /// `--alt-svc`; and whether one may lead to HTTP/3, though ``http3`` says nothing of it: the user chose no version.
@@ -64,6 +64,9 @@ public struct TransferOptions: Sendable {
     public var acceptsAlternativeHTTP3 = false
     /// Whether the connection's addresses are (two system calls).
     public var wantsAddresses = false
+    /// Whether ``TransferInfo/certificates`` are, and ``TransferObserver/didReceiveCertificates(_:)`` is called. (A copy of them for each new connection, and with `-k`
+    /// a check of its own.)
+    public var wantsCertificates = false
     /// Whether the handler's ``TransferObserver/progress(_:)`` is called, once a second when nothing arrives.
     public var reportsProgress = false
     /// Shown a body as it's sent (`--trace`).
@@ -72,8 +75,6 @@ public struct TransferOptions: Sendable {
     public var pacing = PacingOptions()
     /// How fast a server is taken to be at least, in bytes a millisecond (``ReceiveBatching``): for tests, whose unoptimized code never sees a fast one.
     package var assumedReceiveRate = 0
-    /// ``ParallelLimits/bodyWindow``, for a connection that's made for the transfer.
-    var bodyWindow = 0
     /// Whether a compressed body is given as it's sent, though it was asked for: who gets it decodes it.
     var keepsContentCoding = false
 
@@ -96,6 +97,8 @@ public protocol TransferObserver: ~Copyable {
     mutating func didOpenTunnel(_ head: RawSpan)
     /// TLS is up: its version, suite, and protocol, for people.
     mutating func didSecure(_ summary: String)
+    /// What the server, or the proxy, showed of itself, if ``TransferOptions/wantsCertificates`` asked for it: after ``didSecure(_:)``, or without it if the handshake failed by that.
+    mutating func didReceiveCertificates(_ certificates: ServerCertificates)
     /// The request's head, about to be sent.
     mutating func willSend(_ head: RawSpan)
     /// The request was sent, body included.
@@ -113,6 +116,7 @@ public extension TransferObserver where Self: ~Copyable {
     mutating func didConnect(_: TransferInfo, isReused _: Bool) {}
     mutating func didOpenTunnel(_: RawSpan) {}
     mutating func didSecure(_: String) {}
+    mutating func didReceiveCertificates(_: ServerCertificates) {}
     mutating func willSend(_: RawSpan) {}
     mutating func didSend(_: TransferInfo) {}
     mutating func progress(_: TransferInfo) throws(TransferError) {}
@@ -133,8 +137,12 @@ public final class Client {
     var maySendEarly = false
     /// When the time to connect is up, for a request whose first connection came to nothing with the request along: the next has what that one left.
     var retryDeadline = Deadline.none
+    /// What the other end of the connection being made showed of itself, until somebody is told (``showCertificates(of:_:handler:info:)``).
+    private var certificates: ServerCertificates?
     /// Ends the handshakes of a connection that's being made, from another thread.
     var abort: HandshakeAbort?
+    /// ``ParallelLimits/bodyWindow`` of the client that it makes connections for.
+    var bodyWindow = 0
     var head: [UInt8] = []
     var reader = ResponseReader()
     /// The sessions, roots, and certificates it has for its connections.
@@ -144,7 +152,9 @@ public final class Client {
     /// How many connections it has made, or tried to.
     var connectionCount = 0
     /// For `--doh-url`, once there's a name to look up.
-    private var names: SecureNameService?
+    /// (A helper's has its owner's, which all helpers share; any other makes its own.)
+    var names: SecureNameService?
+    private var ownNames: SecureNameService?
     /// The last request's body came from a source that can't be read again, and some of it was.
     var consumedStream = false
     /// The body of the transfer under way, if a ``BodySource`` has it.
@@ -166,6 +176,9 @@ public final class Client {
 
     /// - Parameter context: What it has in common with others, who may be on other threads. Nothing, unless it's said.
     public init(context: ConnectionContext = ConnectionContext()) { self.context = context }
+
+    // (Its thread would stay a while, and the connection to the server with it.)
+    deinit { ownNames?.close() }
 
     /// Which of the client's connections a new one is, from 0.
     func takeConnectionNumber() -> Int {
@@ -199,20 +212,22 @@ public final class Client {
             supplied?.end()
             supplied = nil
         }
-        try course.begin(&info)
-        try supplied?.attach(to: nil)
-        repeat {
-            course.beginHop(&info)
-            pacing = options.pacing.isActive ? Pacing(options.pacing, started: info.requestStarted) : nil
-            try course.exchange(by: self, handler: &handler, info: &info)
-        } while try course.follow(reader.location, consumedStream: consumedStream, handler: &handler, info: &info)
+        do throws(TransferError) {
+            try course.begin(&info)
+            try supplied?.attach(to: nil)
+            repeat {
+                course.beginHop(&info)
+                pacing = options.pacing.isActive ? Pacing(options.pacing, started: info.requestStarted) : nil
+                try course.exchange(by: self, handler: &handler, info: &info)
+            } while try course.follow(reader.location, consumedStream: consumedStream, handler: &handler, info: &info)
+        } catch { throw error.sent(info.mayHaveArrived) }
         return course.current
     }
 
     // MARK: One request and its response
 
     func exchange(
-        _ url: borrowing HTTPURL, _ options: TransferOptions, _ writer: inout RequestHeadWriter, deadline: Deadline,
+        _ url: borrowing HTTPURL, _ options: TransferOptions, _ hop: borrowing Hop, _ writer: inout RequestHeadWriter, deadline: Deadline,
         handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(TransferError) {
         var expectations = expectations(of: url, options, writer, &reader)
@@ -228,11 +243,11 @@ public final class Client {
             maySendEarly = mayBeEarly
             defer { maySendEarly = false }
             mayBeEarly = false
-            let (connection, isReused) = try takeConnection(url, options, deadline: deadline, handler: &handler, info: &info)
+            let (connection, isReused) = try takeConnection(url, options, hop, deadline: deadline, handler: &handler, info: &info)
             expectations.isReused = isReused
             // (Whoever answers has read it. What comes next may never be a request with credentials.)
-            defer { if writer.authentication != nil { clearHead(on: connection) } }
-            let framing = try prepareRequest(url, options, &writer, on: connection, &expectations, handler: &handler, info: &info)
+            defer { if writer.hasCredentials { clearHead(on: connection) } }
+            let framing = try prepareRequest(url, options, hop, &writer, on: connection, &expectations, handler: &handler, info: &info)
             let body = writer.sentBody(framing)
             reader.reset(expectations)
             let end: ExchangeEnd
@@ -243,19 +258,23 @@ public final class Client {
                 } else if connection.http2 != nil {
                     try runHTTP2(connection, url, body, options, deadline: deadline, handler: &handler, info: &info)
                     end = .complete
+                } else if let webSocket = writer.webSocket {
+                    try runWebSocket(webSocket, connection, options, deadline: deadline, handler: &handler, info: &info)
+                    end = .complete
                 } else {
                     end = try run(connection, body, framing, options, deadline: deadline, handler: &handler, info: &info)
                 }
             } catch {
+                if case .unprocessed = error { info.wasLeftUndone() }
                 retryDeadline = connection.setupDeadline
                 connection.socketKeeper = nil
                 // (Cookies that came before the failure are kept all the same.)
-                if reader.finalStatus > 0 { storeCookies(reader.cookies, from: url, options, writer.trust) }
+                if reader.finalStatus > 0 { storeCookies(reader.cookies, from: url, options, hop, writer.trust) }
                 try resend(after: error, options, writer, on: isReused ? .kept : .new, consumedStream: consumedStream, &resends, reader, info)
                 continue
             }
             info.ended = now()
-            storeCookies(reader.cookies, from: url, options, writer.trust)
+            storeCookies(reader.cookies, from: url, options, hop, writer.trust)
             switch end {
             case .complete:
                 let keeps = reader.isPersistent && !connection.isSpent
@@ -294,7 +313,7 @@ public final class Client {
         expectations.maximumBodyByteCount = options.maximumBodyByteCount
         expectations.keepsDetails = options.wantsDetails
         expectations.keepsHeadText = options.wantsHeadText || options.wantsDetails
-        expectations.keepsCookies = jar != nil
+        expectations.keepsCookies = jar != nil && options.usesCookies
         if let authentication = writer.authentication {
             expectations.authenticates = true
             reader.authentication = authentication
@@ -310,19 +329,25 @@ public final class Client {
             reader.strictHost = [UInt8](copying: url.host)
             reader.port = url.port
         }
-        expectations.sendsBody = writer.kind == .post || writer.kind == .put
+        expectations.sendsBody = writer.kind.hasBody(writer.body)
         return expectations
     }
 
     /// Writes the head of a request that's to go out on `connection` into ``head``.
     func prepareRequest(
-        _ url: borrowing HTTPURL, _ options: TransferOptions, _ writer: inout RequestHeadWriter, on connection: Connection,
+        _ url: borrowing HTTPURL, _ options: TransferOptions, _ hop: borrowing Hop, _ writer: inout RequestHeadWriter, on connection: Connection,
         _ expectations: inout ResponseReader.Expectations, handler: inout some TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(TransferError) -> RequestFraming {
-        chooseCookies(for: url, options, &writer)
+        chooseCookies(for: url, options, hop, &writer)
         writer.streamVersion = connection.http3 != nil ? .http3 : connection.http2 != nil ? .http2 : nil
         let framing = writer.write(url, to: &head)
-        guard !framing.isChunked || options.request.version != .http1_0 else {
+        if let authentication = writer.authentication {
+            if let failure = authentication.takeFailure() { handler.didSecure(failure) }
+            if authentication.server.sendsToken { connection.isNegotiated.server = true }
+            if authentication.proxy.sendsToken { connection.isNegotiated.proxy = true }
+        }
+        // (If chunks were the user's idea, they go.)
+        guard !framing.isChunked || options.request.version != .http1_0 || options.request.header("Transfer-Encoding") != nil else {
             throw TransferError(.uploadFailed, "Chunky upload is not supported by HTTP 1.0")
         }
         if expectations.learnsAlternatives { expectations.version = connection.http3 != nil ? .http3 : connection.http2 != nil ? .http2 : .http1 }
@@ -334,6 +359,7 @@ public final class Client {
         // (A copy of the reference: a span can't borrow the property.)
         let head = head
         handler.willSend(head.span.bytes)
+        info.openTryCount &+= 1
         return framing
     }
 
@@ -382,7 +408,7 @@ public final class Client {
 
     /// Whether doing it twice is the same as doing it once (RFC 9110 §9.2.2).
     private static func isIdempotent(_ method: [UInt8]?, _ kind: RequestKind) -> Bool {
-        guard let method else { return kind != .post }
+        guard let method else { return kind != .post && kind != .other }
         let names: [StaticString] = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"]
         return names.contains { method.span.bytes.bytesEqual($0.bytes) }
     }
@@ -395,23 +421,23 @@ public final class Client {
         return [UInt8](copying: host.host)
     }
 
-    private func chooseCookies(for url: borrowing HTTPURL, _ options: TransferOptions, _ writer: inout RequestHeadWriter) {
+    private func chooseCookies(for url: borrowing HTTPURL, _ options: TransferOptions, _ hop: borrowing Hop, _ writer: inout RequestHeadWriter) {
         let given = writer.trust.sendsSecrets && options.request.header("cookie") == nil ? options.request.cookies : []
-        guard let jar else {
+        guard options.usesCookies, let jar else {
             writer.cookies = given
             return
         }
         writer.cookies.removeAll(keepingCapacity: true)
         let host = Self.cookieHost(url, options, writer.trust)
-        jar.write(for: host.span.bytes, path: url.path, isSecure: url.scheme == .https, now: Int(Timestamp.now.seconds), appending: given, to: &writer.cookies)
+        jar.write(for: host.span.bytes, path: url.path, isSecure: url.scheme == .https, isProxied: hop.isProxied, now: Int(Timestamp.now.seconds), appending: given, to: &writer.cookies)
     }
 
-    func storeCookies(_ cookies: [[UInt8]], from url: borrowing HTTPURL, _ options: TransferOptions, _ trust: HopTrust) {
-        guard jar != nil, !cookies.isEmpty else { return }
+    func storeCookies(_ cookies: [[UInt8]], from url: borrowing HTTPURL, _ options: TransferOptions, _ hop: borrowing Hop, _ trust: HopTrust) {
+        guard options.usesCookies, jar != nil, !cookies.isEmpty else { return }
         let host = Self.cookieHost(url, options, trust), unixTime = Int(Timestamp.now.seconds)
         jar!.beginResponse()
         for cookie in cookies {
-            jar!.receive(setCookie: cookie.span.bytes, host: host.span.bytes, path: url.path, isSecure: url.scheme == .https, now: unixTime)
+            jar!.receive(setCookie: cookie.span.bytes, host: host.span.bytes, path: url.path, isSecure: url.scheme == .https, isProxied: hop.isProxied, now: unixTime)
         }
     }
 
@@ -420,6 +446,8 @@ public final class Client {
         info.effectiveURL.removeAll(keepingCapacity: true)
         // Without credentials, as curl shows it. Can't throw: exactly the room it needs.
         try! info.effectiveURL.append(alignedByteCapacity: url.byteCountWithoutUserInfo) { writer throws(BytesError) in try url.writeWithoutUserInfo(to: &writer) }
+        // (`ws` for `http`, as it was given.)
+        if options.isWebSocket { info.effectiveURL.replaceSubrange(..<4, with: "ws".utf8) }
         info.method.removeAll(keepingCapacity: true)
         if let method = options.request.customMethod {
             info.method.append(contentsOf: method)
@@ -452,7 +480,8 @@ public final class Client {
             case let .socket(.tls(failure)):
                 return switch failure {
                 case .truncated: TransferError(.receiveError, "SSL_read: unexpected eof while reading")
-                case let .peerAlert(alert), let .failed(alert): TransferError(.receiveError, "SSL_read: \(alert)")
+                case let .peerAlert(alert): TransferError(.receiveError, "SSL_read: \(alert.sentence)")
+                case let .failed(failure): TransferError(.receiveError, "SSL_read: \(failure)")
                 case .unsupportedServerVersion: failure.connectError()
                 }
             case let .socket(.source(code)):
@@ -497,7 +526,7 @@ public final class Client {
         return .complete
     }
 
-    private func send(_ connection: Connection, _ body: RawSpan, _ deadline: Deadline) throws(ExchangeFailure) {
+    func send(_ connection: Connection, _ body: RawSpan, _ deadline: Deadline) throws(ExchangeFailure) {
         // (A copy of the reference: a span can't borrow the property.)
         let head = head
         do { try connection.send(head.span.bytes, body, until: deadline) } catch { throw .socket(error) }
@@ -572,7 +601,7 @@ public final class Client {
         connection.makeNonblocking()
         connection.prepareToUpload(of: body.byteCount)
         defer { connection.finishSealingUpload() }
-        var upload = Upload(head: head.span.bytes, body: body, isChunked: framing.isChunked, isHeadSecret: options.authentication != nil, supplied: supplied, observer: options.sentBody)
+        var upload = Upload(head: head.span.bytes, body: body, isChunked: framing.isChunked, isHeadSecret: framing.hasCredentials, supplied: supplied, observer: options.sentBody)
         /// What sending failed with. The server may have said why before it stopped reading, so the response is read first.
         var failure: SocketFailure?
         var mayRead = true
@@ -600,7 +629,7 @@ public final class Client {
         }
         defer {
             consumedStream = upload.consumedStream
-            supplied?.didStop(answeredWith: reader.finalStatus, options)
+            supplied?.didStop(answeredWith: reader.finalStatus, options, authenticates: reader.expectations.authenticates)
         }
         sending: while failure == nil {
             // An answer that isn't a success, before the body is out: it isn't wanted.
@@ -623,7 +652,7 @@ public final class Client {
                 if options.reportsProgress { try watch(info, deadline, handler: &handler) }
             case .blocked, .needsSource:
                 let watched = mayRead && !reader.isDone ? Int16(POLLIN) : 0
-                let events = waitForUpload(connection, source: step == .needsSource ? upload.sourceDescriptor : -1, watched, options, deadline)
+                let events = waitForUpload(connection, source: step == .needsSource ? upload.descriptorToWaitFor() : -1, watched, options, deadline)
                 guard events.any else {
                     if !deadline.isNone, now() >= deadline.time {
                         failure = .timedOut
@@ -693,42 +722,8 @@ public final class Client {
 
     // MARK: Connections
 
-    /// Where `--connect-to` leads instead of to `url`'s server, if anywhere.
-    static func connectTo(_ url: borrowing HTTPURL, _ options: TransferOptions) -> ConnectionOptions.Route? {
-        for route in options.connection.routes where route.port == 0 || route.port == url.port {
-            if route.host.isEmpty || route.host.span.bytes.equalsIgnoringASCIICase(url.host) { return route }
-        }
-        return nil
-    }
-
-    static func route(to url: borrowing HTTPURL, _ options: TransferOptions) -> Route {
-        var host = [UInt8](copying: url.host), port = url.port
-        let securedName = url.scheme == .https ? host : nil, isProxied = options.proxy != nil || options.socks != nil
-        if let zone = url.zoneID {
-            host.append(UInt8(ascii: "%"))
-            host.append(copying: zone)
-        }
-        if let route = connectTo(url, options) {
-            if !route.targetHost.isEmpty { host = route.targetHost }
-            if route.targetPort != 0 { port = route.targetPort }
-        }
-        var tunnel: [UInt8] = []
-        if let proxy = options.proxy {
-            // Through a proxy: any `http` URL on one connection, a tunnel for each `https` server.
-            if securedName != nil || proxy.tunnels { tunnel = authority(host, port) }
-            host = [UInt8](copying: proxy.url.host)
-            port = proxy.url.port
-        }
-        var tunnelFields: [UInt8] = []
-        if !tunnel.isEmpty { for header in options.proxy!.headers { header.append(to: &tunnelFields) } }
-        return Route(host: host, port: port, unixSocketPath: isProxied ? [] : options.connection.unixSocketPath, securedName: securedName,
-                     tunnel: tunnel, tunnelCredentials: tunnel.isEmpty ? nil : options.proxy!.credentials, tunnelFields: tunnelFields, isProxy: options.proxy != nil && tunnel.isEmpty, localEnd: options.connection.localEnd, announcement: options.connection.announcement,
-                     proxyTLS: options.proxy.flatMap { $0.kind == .https ? $0.tls : nil }, socks: options.socks.map(SocksRoute.init),
-                     tls: securedName == nil ? nil : options.$tls, assumesHTTP2: securedName == nil && options.assumesHTTP2)
-    }
-
     /// `host:port`, whatever the port.
-    private static func authority(_ host: [UInt8], _ port: UInt16) -> [UInt8] {
+    static func authority(_ host: [UInt8], _ port: UInt16) -> [UInt8] {
         let isV6 = host.contains(UInt8(ascii: ":"))
         var authority = (isV6 ? [UInt8(ascii: "[")] : []) + host + (isV6 ? [UInt8(ascii: "]")] : [])
         authority.append(UInt8(ascii: ":"))
@@ -737,37 +732,11 @@ public final class Client {
     }
 
     /// A kept connection that leads where `url` does, the last used first.
-    private func idleIndex(for url: borrowing HTTPURL, _ options: TransferOptions) -> Int? {
+    private func idleIndex(for url: borrowing HTTPURL, _ options: TransferOptions, _ hop: borrowing Hop) -> Int? {
         guard !idle.isEmpty else { return nil }
-        let wantsHTTP3 = Self.wantsHTTP3(url, options)
-        guard options.proxy == nil, options.socks == nil, options.connection.routes.isEmpty, url.zoneID == nil else {
-            var route = Self.route(to: url, options)
-            route.isHTTP3 = wantsHTTP3
-            if let index = idle.lastIndex(where: { $0.route == route }) { return index }
-            // One that HTTP/3 fell back to.
-            route.isHTTP3 = false
-            return options.http3 == .only ? nil : idle.lastIndex { $0.route == route }
-        }
-        // The common case, without making a route.
-        for index in idle.indices.reversed() where Self.leadsDirectly(idle[index].route, to: url, options, wantsHTTP3: wantsHTTP3) { return index }
+        let route = hop.isDirect ? nil : hop.route(to: url, options)
+        for index in idle.indices.reversed() where hop.isServed(by: idle[index], to: url, options, route) { return index }
         return nil
-    }
-
-    /// Whether `route` leads where `url` does when nothing but the URL has a say (no proxy, no `--connect-to`, no zone).
-    static func leadsDirectly(_ route: Route, to url: borrowing HTTPURL, _ options: TransferOptions, wantsHTTP3: Bool) -> Bool {
-        guard route.port == url.port, route.socks == nil, !route.isProxy, (route.securedName != nil) == (url.scheme == .https), route.tunnel.isEmpty,
-              route.isHTTP3 ? wantsHTTP3 : options.http3 != .only, route.localEnd == options.connection.localEnd, route.announcement == options.connection.announcement,
-              route.unixSocketPath == options.connection.unixSocketPath, route.host.span.bytes.equalsIgnoringASCIICase(url.host) else { return false }
-        // With TLS, one made for this name (another may live at the same address), and judged as this one would be.
-        guard let name = route.securedName else { return route.assumesHTTP2 == options.assumesHTTP2 }
-        return name.span.bytes.equalsIgnoringASCIICase(url.host) && route.tls == options.$tls
-    }
-
-    /// Whether `url` is asked for over QUIC. (Not through a proxy, which would have to pass datagrams on.)
-    static func wantsHTTP3(_ url: borrowing HTTPURL, _ options: TransferOptions) -> Bool {
-        // (QUIC has TLS 1.3 only: kept from it, another protocol's connection is tried, unless there's to be none.)
-        options.http3 != .never && options.proxy == nil && options.socks == nil && url.scheme == .https && options.connection.unixSocketPath.isEmpty
-            && (options.tls.maximumVersion == .tls1_3 || options.http3 == .only)
     }
 
     private func keep(_ connection: Connection) {
@@ -781,39 +750,38 @@ public final class Client {
     }
 
     private func takeConnection(
-        _ url: borrowing HTTPURL, _ options: TransferOptions, deadline: Deadline,
+        _ url: borrowing HTTPURL, _ options: TransferOptions, _ hop: borrowing Hop, deadline: Deadline,
         handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(TransferError) -> (Connection, isReused: Bool) {
-        while let index = idleIndex(for: url, options) {
+        while let index = idleIndex(for: url, options, hop) {
             let connection = idle.remove(at: index)
             connection.takeMemory(from: &spares)
             guard connection.isReadyForAnotherRequest else { continue }
             info.resolved = now()
             info.connected = info.resolved
             info.isConnectionReused = true
-            Self.describeEnds(of: connection, options, &info)
+            Self.describeEnds(of: connection, options, hop, &info)
             handler.didConnect(info, isReused: true)
             return (connection, true)
         }
-        return try (makeConnection(to: url, options, deadline: deadline, handler: &handler, info: &info), false)
+        return try (makeConnection(to: url, options, hop, deadline: deadline, handler: &handler, info: &info), false)
     }
 
     /// A new connection that leads where `url` does, ready for a request.
     func makeConnection(
-        to url: borrowing HTTPURL, _ options: TransferOptions, deadline: Deadline, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
+        to url: borrowing HTTPURL, _ options: TransferOptions, _ hop: borrowing Hop, deadline: Deadline, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(TransferError) -> Connection {
-        let wantsHTTP3 = Self.wantsHTTP3(url, options)
-        if options.http3 == .only, !wantsHTTP3 {
+        if hop.http3 == .only, !hop.wantsHTTP3 {
             throw url.scheme == .https ? TransferError(.couldNotConnect, "HTTP/3 isn't supported through a proxy or a Unix socket")
                 : TransferError(.malformedURL, "HTTP/3 requested for non-HTTPS URL")
         }
-        let route = Self.route(to: url, options)
-        info.usesProxy = options.proxy != nil || options.socks != nil
+        let route = hop.plainRoute(to: url, options)
+        info.usesProxy = hop.isProxied
         info.connectionNumber = takeConnectionNumber()
         let connectDeadline = deadline.earlier(.limit(options.connection.connectTimeout, from: now())).earlier(retryDeadline)
         // Whom a connection is made to: the server, or the first proxy on the way.
         let addresses: [SocketAddress], firstHost = route.socks?.host ?? route.host, firstPort = route.socks?.port ?? route.port
-        let unixSocketPath = route.socks?.unixSocketPath ?? route.unixSocketPath
+        let unixSocketPath = route.socks?.unixSocketPath ?? route.way.unixSocketPath
         if !unixSocketPath.isEmpty {
             guard let address = SocketAddress(path: unixSocketPath) else {
                 throw TransferError(.couldNotConnect, "Unix socket path too long: '\(String(decoding: unixSocketPath, as: UTF8.self))'")
@@ -827,7 +795,7 @@ public final class Client {
                 throw switch error {
                 case .timedOut: TransferError(.timedOut, "Resolving timed out after \((now() &- info.started) / 1_000_000) milliseconds")
                 case .notFound:
-                    options.proxy != nil || options.socks != nil ? TransferError(.couldNotResolveProxy, "Could not resolve proxy: \(name)")
+                    hop.isProxied ? TransferError(.couldNotResolveProxy, "Could not resolve proxy: \(name)")
                         : TransferError(.couldNotResolveHost, "Could not resolve host: \(name)")
                 }
             }
@@ -835,27 +803,29 @@ public final class Client {
         info.resolved = now()
         handler.willConnect(to: firstHost.span.bytes, port: firstPort)
         var made: Connection
-        if wantsHTTP3 {
-            guard options.tls.maximumVersion == .tls1_3 else { throw TransferError(.tlsConnectError, "QUIC needs at least TLS version 1.3") }
+        if hop.wantsHTTP3 {
+            guard hop.tls.maximumVersion == .tls1_3 else { throw TransferError(.tlsConnectError, "QUIC needs at least TLS version 1.3") }
             var http3Route = route
             http3Route.isHTTP3 = true
-            let early = maySendEarly && (options.http3 == .only || !context.blockedDatagrams.contains(http3Route)) ? try connectEarlyHTTP3(to: addresses, for: http3Route, options, deadline: connectDeadline) : nil
+            let isOnlyWay = hop.http3 == .only
+            let early = maySendEarly && (isOnlyWay || !context.blockedDatagrams.contains(http3Route)) ? try connectEarlyHTTP3(to: addresses, for: http3Route, options, isOnlyWay: isOnlyWay, deadline: connectDeadline) : nil
             do {
-                if let early { made = early } else { made = try connectHTTP3(to: addresses, for: http3Route, orByTCP: options.http3 == .only ? nil : route, options, deadline: connectDeadline) }
+                if let early { made = early } else { made = try connectHTTP3(to: addresses, for: http3Route, orByTCP: isOnlyWay ? nil : route, options, deadline: connectDeadline) }
             } catch {
+                showCertificates(options, handler: &handler, info: &info)
                 switch error {
                 case let .untrusted(reason), let .transfer(reason): throw reason
-                case .timedOut: throw connectError(.timedOut, url, route, options, deadline, info)
-                case let .system(code): throw connectError(.system(code), url, route, options, deadline, info)
+                case .timedOut: throw connectError(.timedOut, url, route, hop, deadline, info)
+                case let .system(code): throw connectError(.system(code), url, route, hop, deadline, info)
                 }
             }
             // (If TCP was faster, TLS' handshake is still to come.)
             guard abort?.begin(made) ?? true else { throw .cancelled }
         } else {
-            made = try connect(to: addresses, url, route, options, deadline: connectDeadline, handler: &handler, info: &info)
+            made = try connect(to: addresses, url, route, options, hop, deadline: connectDeadline, handler: &handler, info: &info)
         }
         info.connected = now()
-        if wantsHTTP3 { didConnect(made, options, handler: &handler, info: &info) }
+        if hop.wantsHTTP3 { didConnect(made, options, hop, handler: &handler, info: &info) }
         if made.http3 != nil {
             if let offered = made.offeredSession { handler.didSecure(offered.note) }
             // (A handshake that waits for the request says how it went then.)
@@ -864,45 +834,67 @@ public final class Client {
             info.secured = info.connected
             if made.isResumed { info.didResumeSession() }
             handler.didSecure(made.tlsSummary)
+            showCertificates(of: made, options, handler: &handler, info: &info)
             return made
         }
         if !route.tunnel.isEmpty {
             // (A proxy that hangs up after saying what it wants to know is asked again on another connection.)
             var tries = 0
-            while try !(Self.opensTunnelStream(on: made, options.proxy!)
-                ? openTunnelStream(on: made, route, options, tries: &tries, deadline: Self.setupDeadline(connectDeadline), handler: &handler)
-                : openTunnel(on: made, route, options, tries: &tries, deadline: Self.setupDeadline(connectDeadline), handler: &handler, info: &info)) {
-                made = try connect(to: addresses, url, route, options, deadline: connectDeadline, handler: &handler, info: &info)
+            while try !(Self.opensTunnelStream(on: made, hop.proxy!)
+                ? openTunnelStream(on: made, route, options, hop, tries: &tries, deadline: Self.setupDeadline(connectDeadline), handler: &handler)
+                : openTunnel(on: made, route, options, hop, tries: &tries, deadline: Self.setupDeadline(connectDeadline), handler: &handler, info: &info)) {
+                made = try connect(to: addresses, url, route, options, hop, deadline: connectDeadline, handler: &handler, info: &info)
             }
         }
-        if let announcement = options.connection.announcement { try announce(announcement, on: made, deadline: connectDeadline) }
+        if let announcement = route.way.announcement { try announce(announcement, on: made, deadline: connectDeadline) }
         if route.securedName != nil {
             if made.tls != nil { made.enterProxy() }
-            try secure(made, [UInt8](copying: url.host), options.tls, resumes: true, deadline: Self.setupDeadline(connectDeadline))
+            do throws(TransferError) { try secure(made, [UInt8](copying: url.host), route.security, for: options, resumes: true, deadline: Self.setupDeadline(connectDeadline)) } catch {
+                showCertificates(options, handler: &handler, info: &info)
+                throw error
+            }
             if let offered = made.offeredSession { handler.didSecure(offered.note) }
             // (A handshake that waits for the request says how it went then.)
             if !made.isDeferred {
                 info.secured = now()
                 if made.isResumed { info.didResumeSession() }
                 handler.didSecure(made.tlsSummary)
+                showCertificates(of: made, options, handler: &handler, info: &info)
             }
         }
-        if made.isHTTP2 || route.securedName == nil && options.assumesHTTP2 && (options.proxy == nil || !route.tunnel.isEmpty) { made.startHTTP2(bodyWindow: options.bodyWindow) }
+        if made.isHTTP2 || route.securedName == nil && options.assumesHTTP2 && !route.isProxy { made.startHTTP2(bodyWindow: bodyWindow) }
         return made
     }
 
-    private func resolve(_ host: [UInt8], _ port: UInt16, _ options: TransferOptions, deadline: Deadline) throws(Resolver.Failure) -> [SocketAddress] {
-        guard let service = options.connection.nameService else { return try Resolver.addresses(of: host, port: port, options: options.connection, deadline: deadline) }
-        let names = names ?? SecureNameService(context)
-        self.names = names
-        names.abort = abort
-        defer {
-            names.abort = nil
-            abort?.end()
+    /// - Parameter family: The addresses wanted, if they're others than `options` have it.
+    private func resolve(
+        _ host: [UInt8], _ port: UInt16, _ options: TransferOptions, family: ConnectionOptions.Family? = nil, deadline: Deadline
+    ) throws(Resolver.Failure) -> [SocketAddress] {
+        var connection = options.connection
+        if let family { connection.family = family }
+        guard let service = connection.nameService else { return try Resolver.addresses(of: host, port: port, options: connection, deadline: deadline, lookUp: nil) }
+        let names = names ?? ownNames ?? SecureNameService(context), abort = abort
+        if self.names == nil { ownNames = names }
+        return try Resolver.addresses(of: host, port: port, options: connection, deadline: deadline) { () throws(Resolver.Failure) in
+            try names.addresses(of: host, port: port, connection.family, service, options, deadline: deadline, abort: abort)
         }
-        return try Resolver.addresses(of: host, port: port, options: options.connection, deadline: deadline) { () throws(Resolver.Failure) in
-            try names.addresses(of: host, port: port, service, options, deadline: deadline)
+    }
+
+    /// The addresses of who's on the other side of a SOCKS proxy, where it isn't the proxy that looks for them.
+    ///
+    /// - Parameter connection: The one to the proxy, which waits meanwhile: cancelling ends that again afterwards.
+    private func resolve(
+        _ host: [UInt8], _ port: UInt16, _ family: ConnectionOptions.Family, _ options: TransferOptions, deadline: Deadline, meanwhile connection: Connection
+    ) throws(SocketFailure) -> [SocketAddress] {
+        let addresses: [SocketAddress]
+        do { addresses = try resolve(host, port, options, family: family, deadline: deadline) } catch {
+            switch error {
+            case .timedOut: throw .timedOut
+            case .notFound: throw .transfer(TransferError(.couldNotResolveHost, "Could not resolve host: \(String(decoding: host, as: UTF8.self))"))
+            }
         }
+        guard abort?.begin(connection) ?? true else { throw .transfer(.cancelled) }
+        return addresses
     }
 
     /// How often a proxy may want to know something else before it opens a tunnel.
@@ -913,62 +905,63 @@ public final class Client {
 
     /// Connects to one of `addresses`, and through the SOCKS proxy it is, if it's one.
     private func connect(
-        to addresses: [SocketAddress], _ url: borrowing HTTPURL, _ route: Route, _ options: TransferOptions, deadline: Deadline,
+        to addresses: [SocketAddress], _ url: borrowing HTTPURL, _ route: Route, _ options: TransferOptions, _ hop: borrowing Hop, deadline: Deadline,
         handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(TransferError) -> Connection {
-        var connection = options.connection, mayTryOther = true
+        var family = options.connection.family, mayTryOther = true
         while true {
             let made: Connection
             do { made = try Connection.connect(to: addresses, for: route, options: options.connection, deadline: deadline, abort: abort) } catch {
                 if case let .system(code) = error, context.makesRoom(after: code) { continue }
-                throw connectError(error, url, route, options, deadline, info)
+                throw connectError(error, url, route, hop, deadline, info)
             }
-            didConnect(made, options, handler: &handler, info: &info)
+            didConnect(made, options, hop, handler: &handler, info: &info)
             // (What comes now may take minutes: proxies' and TLS' handshakes.)
             guard abort?.begin(made) ?? true else { throw .cancelled }
             guard let socks = route.socks else {
-                try secureProxy(made, options, deadline: deadline)
+                try secureProxy(made, options, hop, deadline: deadline, handler: &handler, info: &info)
                 return made
             }
             do {
-                switch try made.passSocks(socks, to: route.host, port: route.port, options: connection, mayTryOther: mayTryOther, deadline: Self.setupDeadline(deadline)) {
-                case .open: break
-                case let .tryOther(family):
-                    connection.family = family
-                    mayTryOther = false
+                let limit = Self.setupDeadline(deadline)
+                let outcome = try made.passSocks(socks, to: route.host, port: route.port, family: family, mayTryOther: mayTryOther, deadline: limit) { family throws(SocketFailure) in
+                    try resolve(route.host, route.port, family, options, deadline: limit, meanwhile: made)
+                }
+                if case let .tryOther(other) = outcome {
+                    (family, mayTryOther) = (other, false)
                     continue
                 }
             } catch {
                 switch error {
                 case let .transfer(reason): throw reason
-                default: throw connectError(.timedOut, url, route, options, deadline, info)
+                default: throw connectError(.timedOut, url, route, hop, deadline, info)
                 }
             }
-            try secureProxy(made, options, deadline: deadline)
+            try secureProxy(made, options, hop, deadline: deadline, handler: &handler, info: &info)
             return made
         }
     }
 
     private func didConnect(
-        _ connection: Connection, _ options: TransferOptions, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
+        _ connection: Connection, _ options: TransferOptions, _ hop: borrowing Hop, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) {
         info.connectionCount &+= 1
         info.isConnectionReused = false
         connection.number = info.connectionNumber
-        Self.describeEnds(of: connection, options, &info)
+        Self.describeEnds(of: connection, options, hop, &info)
         handler.didConnect(info, isReused: false)
     }
 
-    static func describeEnds(of connection: Connection, _ options: TransferOptions, _ info: inout TransferInfo) {
+    static func describeEnds(of connection: Connection, _ options: TransferOptions, _ hop: borrowing Hop, _ info: inout TransferInfo) {
         info.connectionNumber = connection.number
-        info.usesProxy = options.proxy != nil || options.socks != nil
+        info.usesProxy = hop.isProxied
         guard options.wantsAddresses else { return }
         (info.remoteAddress, info.remotePort) = connection.line?.address?.described ?? SocketAddress.described(connection.descriptor, peer: true)
         (info.localAddress, info.localPort) = SocketAddress.described(connection.descriptor, peer: false)
     }
 
     private func connectError(
-        _ error: Connection.ConnectFailure, _ url: borrowing HTTPURL, _ route: Route, _ options: TransferOptions, _ deadline: Deadline, _ info: TransferInfo
+        _ error: Connection.ConnectFailure, _ url: borrowing HTTPURL, _ route: Route, _ hop: borrowing Hop, _ deadline: Deadline, _ info: TransferInfo
     ) -> TransferError {
         let elapsed = (now() &- info.started) / 1_000_000
         switch error {
@@ -978,18 +971,18 @@ public final class Client {
         case let .system(code):
             let host = String(decoding: url.host, as: UTF8.self)
             if code == Connection.bindingError {
-                let target = String(decoding: options.proxy == nil && options.socks == nil ? [UInt8](copying: url.host) : route.host, as: UTF8.self)
+                let target = String(decoding: hop.isProxied ? route.host : [UInt8](copying: url.host), as: UTF8.self)
                 return TransferError(.interfaceFailed, "Failed to connect to \(target):\(url.port) after \(elapsed) ms: Failed binding local connection end")
             }
             var way = ""
-            if let proxy = options.socks ?? options.proxy {
+            if let proxy = hop.socks ?? hop.proxy {
                 let name = String(decoding: proxy.url.host, as: UTF8.self)
                 let target = String(decoding: route.tunnel.isEmpty ? Self.authority(route.host, route.port) : route.tunnel, as: UTF8.self)
                 return TransferError(code == ETIMEDOUT ? .timedOut : .couldNotConnect,
                                      "Failed to connect to \(target) over proxy \(name) after \(elapsed) ms: Could not connect to server", systemError: code)
             }
-            if !route.unixSocketPath.isEmpty {
-                way = " over unix://\(String(decoding: route.unixSocketPath, as: UTF8.self))"
+            if !route.way.unixSocketPath.isEmpty {
+                way = " over unix://\(String(decoding: route.way.unixSocketPath, as: UTF8.self))"
             } else if route.port != url.port || !route.host.span.bytes.equalsIgnoringASCIICase(url.host) {
                 way = " via \(String(decoding: route.host, as: UTF8.self)):\(route.port)"
             }
@@ -1007,15 +1000,21 @@ public final class Client {
     }
 
     /// The TLS handshake with an `https` proxy.
-    private func secureProxy(_ connection: Connection, _ options: TransferOptions, deadline: Deadline) throws(TransferError) {
-        guard let proxy = options.proxy, proxy.kind == .https else { return }
-        try secure(connection, [UInt8](copying: proxy.url.host), proxy.tls, deadline: Self.setupDeadline(deadline))
+    private func secureProxy(
+        _ connection: Connection, _ options: TransferOptions, _ hop: borrowing Hop, deadline: Deadline, handler: inout some TransferObserver & ~Copyable, info: inout TransferInfo
+    ) throws(TransferError) {
+        guard let proxy = hop.proxy, proxy.kind == .https else { return }
+        // (Whether it was trusted or not.)
+        defer { showCertificates(options, handler: &handler, info: &info) }
+        try secure(connection, [UInt8](copying: proxy.url.host), proxy.tls, for: options, isProxy: true, deadline: Self.setupDeadline(deadline))
     }
 
     /// The TLS handshake with the server `name`, and the judgement of its certificate.
     ///
     /// - Parameter resumes: Whether it may go on with a session kept for the connection's route, which is the server's and not a proxy's.
-    private func secure(_ connection: Connection, _ name: [UInt8], _ tls: TLSOptions, resumes: Bool = false, deadline: Deadline) throws(TransferError) {
+    private func secure(
+        _ connection: Connection, _ name: [UInt8], _ tls: TLSOptions, for options: TransferOptions, isProxy: Bool = false, resumes: Bool = false, deadline: Deadline
+    ) throws(TransferError) {
         var protocols: [[UInt8]] = []
         if tls.offersProtocols {
             if tls.offersHTTP2 { protocols.append([UInt8]("h2".utf8)) }
@@ -1030,6 +1029,8 @@ public final class Client {
             maximumVersion: tls.maximumVersion == .tls1_3 ? .tls1_3 : .tls1_2
         )
         try tls.choices.apply(to: &configuration)
+        configuration.serverKeyUsage = .asOpenSSL
+        configuration.keyLog = context.keyLog
         configuration.identity = try identity(tls)
         configuration.requestsCertificateStatus = tls.asksStatus
         if resumes {
@@ -1044,7 +1045,7 @@ public final class Client {
             }
         }
         try connection.secure(configuration, until: deadline) { chain throws(Connection.CertificateRefusal) in
-            try self.verify(chain, status: connection.tls!.session.certificateStatus, host: name, tls)
+            try self.verify(chain, status: connection.tls!.session.certificateStatus, host: name, tls, for: options, isProxy: isProxy)
         }
     }
 
@@ -1055,29 +1056,59 @@ public final class Client {
     }
 
     /// Judges a server's certificates, by roots read for the first and kept for the others, until the files are replaced.
-    package func verify(_ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions) throws(Connection.CertificateRefusal) {
+    ///
+    /// - Parameter transfer: What the connection is made for, which may want to know how that went.
+    package func verify(
+        _ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions, for transfer: TransferOptions, isProxy: Bool = false
+    ) throws(Connection.CertificateRefusal) {
+        let isWanted = transfer.wantsCertificates
         if options.verifies {
-            try context.trust.verify(chain, status: status, host: host, options)
-        } else if options.asksStatus {
+            do throws(Connection.CertificateRefusal) {
+                let path = try context.trust.verify(chain, status: status, host: host, options)
+                if isWanted { certificates = ServerCertificates(chain, host: host, foundGoodBy: path, isProxy: isProxy) }
+            } catch {
+                // (Without either it's the roots that were no good, and nothing was found out.)
+                if isWanted, let problem = error.problem { certificates = ServerCertificates(chain, host: host, refusedFor: problem, isProxy: isProxy) }
+                if isWanted, let path = error.path { certificates = ServerCertificates(chain, host: host, foundGoodBy: path, isProxy: isProxy) }
+                throw error
+            }
+        } else {
+            if isWanted { certificates = ServerCertificates(unchecked: chain, host: host, isProxy: isProxy) }
             // (Nobody is trusted then, to vouch for the certificate either.)
-            try TrustedRoots.verifyStatus(status, chain, CertificateVerifier(trustStore: TrustStore()))
+            if options.asksStatus { try TrustedRoots.verifyStatus(status, chain, CertificateVerifier(trustStore: TrustStore())) }
         }
         try options.checkPin(chain)
+    }
+
+    /// Tells `handler` and `info` what the other end showed of itself, if that's wanted and it came to that.
+    ///
+    /// - Parameter connection: One that's secure now: a session that it goes on with was given for certificates, too, and nobody asked about them here.
+    func showCertificates(of connection: Connection? = nil, _ options: TransferOptions, handler: inout some TransferObserver & ~Copyable, info: inout TransferInfo) {
+        guard options.wantsCertificates else { return }
+        if let connection, connection.isResumed, let host = connection.route.securedName {
+            certificates = connection.route.security.verifies ? ServerCertificates(connection.serverChain, host: host, foundGoodBy: nil, isProxy: false, isResumed: true)
+                : ServerCertificates(unchecked: connection.serverChain, host: host, isProxy: false, isResumed: true)
+        }
+        guard let certificates else { return }
+        self.certificates = nil
+        if certificates.isProxy { info.proxyCertificates = certificates } else { info.certificates = certificates }
+        handler.didReceiveCertificates(certificates)
     }
 
     /// Asks the proxy for a way through to `route`'s server (RFC 9110 §9.3.6), again if it wants to know who's asking.
     ///
     /// - Returns: `false` if it's to be asked again on another connection.
     private func openTunnel(
-        on connection: Connection, _ route: Route, _ options: TransferOptions, tries: inout Int, deadline: Deadline,
+        on connection: Connection, _ route: Route, _ options: TransferOptions, _ hop: borrowing Hop, tries: inout Int, deadline: Deadline,
         handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(TransferError) -> Bool {
         tries &+= 1
-        options.authentication?.prepareTunnel(to: route.tunnel.span.bytes)
-        let proxy = options.proxy!
+        hop.authentication?.prepareTunnel(to: route.tunnel.span.bytes)
+        if let failure = hop.authentication?.takeFailure() { handler.didSecure(failure) }
+        let proxy = hop.proxy!
         var request: [UInt8] = []
         // (Enough for all of it: one that grew would leave the credentials where it was.)
-        request.reserveCapacity(proxy.headers.reduce(256 &+ route.tunnel.count &* 2 &+ (options.authentication?.proxy.value.count ?? 0) &+ options.request.userAgent.count) {
+        request.reserveCapacity(proxy.headers.reduce(256 &+ route.tunnel.count &* 2 &+ (hop.authentication?.proxy.value.count ?? 0) &+ options.request.userAgent.count) {
             $0 &+ $1.line.count &+ 4
         })
         defer { secureZero(&request) }
@@ -1089,7 +1120,7 @@ public final class Client {
             request.append(contentsOf: route.tunnel)
             request.append(contentsOf: "\r\n".utf8)
         }
-        if let authorization = options.authentication?.proxy.value, !authorization.isEmpty {
+        if let authorization = hop.authentication?.proxy.value, !authorization.isEmpty {
             request.append(contentsOf: "Proxy-Authorization: ".utf8)
             request.append(contentsOf: authorization)
             request.append(contentsOf: "\r\n".utf8)
@@ -1110,14 +1141,14 @@ public final class Client {
         var answer = ResponseReader(), relay = TunnelHead()
         var expectations = ResponseReader.Expectations()
         expectations.isTunnel = true
-        expectations.authenticates = options.authentication != nil
-        answer.authentication = options.authentication
+        expectations.authenticates = hop.authentication != nil
+        answer.authentication = hop.authentication
         answer.reset(expectations)
         var unused = TransferInfo()
         do throws(SocketFailure) {
             try connection.send(request.span.bytes, RawSpan(), until: deadline)
             // The head is all that's wanted: a refusal's body isn't shown.
-            while answer.finalStatus == 0 || options.authentication?.asksAgain ?? false && !answer.isDone {
+            while answer.finalStatus == 0 || hop.authentication?.asksAgain ?? false && !answer.isDone {
                 if !deadline.isNone, now() >= deadline.time { throw .timedOut }
                 guard try connection.receive(until: deadline) > 0 else { throw .system(0) }
                 do throws(TransferError) { try answer.process(&connection.received, handler: &relay, info: &unused) } catch { throw .transfer(error) }
@@ -1133,9 +1164,9 @@ public final class Client {
         info.headerByteCount &+= relay.bytes.count
         handler.didOpenTunnel(relay.bytes.span.bytes)
         // (A proxy may call every answer stale: it has had enough of them.)
-        if options.authentication?.asksAgain ?? false, tries < Self.maximumTunnelTryCount {
+        if hop.authentication?.asksAgain ?? false, tries < Self.maximumTunnelTryCount {
             guard answer.isPersistent, connection.received.isEmpty else { return false }
-            return try openTunnel(on: connection, route, options, tries: &tries, deadline: deadline, handler: &handler, info: &info)
+            return try openTunnel(on: connection, route, options, hop, tries: &tries, deadline: deadline, handler: &handler, info: &info)
         }
         guard answer.finalStatus / 100 == 2 else { throw TransferError(.couldNotConnect, "CONNECT tunnel failed, response \(answer.finalStatus)") }
         // Whatever follows the head is the server's, which hasn't been spoken to yet.

@@ -37,7 +37,48 @@ import Testing
         return count
     }
 
+    /// What `body` does in a task that was cancelled before.
+    private static func cancelled<Value: Sendable>(_ body: @escaping @Sendable () async throws -> Value) async -> Result<Value, any Error> {
+        await Task(executorPreference: OwnThreads.executor) {
+            withUnsafeCurrentTask { $0!.cancel() }
+            return try await body()
+        }.result
+    }
+
+    private static func isCancelled(_ result: Result<some Any, any Error>) -> Bool { if case let .failure(error) = result { (error as? TransferError)?.code == .cancelled } else { false } }
+
     // MARK: Reading
+
+    /// All that's asked for is there already, or the next piece is: a cancelled reader gets none of it all the same, and the request ends. What's over is over.
+    @Test(arguments: [false, true]) func cancelledWithMoreToRead(isOver: Bool) async throws {
+        let server = try ScriptedServer(), url = try Self.url(server.port)
+        server.start([[.readRequest, .send(Self.head(6) + Self.text(isOver ? 6 : 3)), .waitForClose], [.readRequest, .send(Self.head(1) + Self.text(1)), .waitForClose]])
+        // (A client each: what's over keeps its connection, whose server has no more to say.)
+        do {
+            let body = try await AsyncClient().open(url).body
+            if isOver { while body.metrics == nil { await Task.yield() } }
+            let result = await Self.cancelled {
+                var buffer = ByteBuffer(capacity: 0)
+                return try await body.read(into: &buffer)
+            }
+            #expect(Self.isCancelled(result))
+            let next = await Self.cancelled {
+                var iterator = body.makeAsyncIterator()
+                return try await iterator.next()
+            }
+            #expect(Self.isCancelled(next))
+        }
+        do {
+            let body = try await AsyncClient().open(url).body
+            #expect(try await Self.count(body) == 1)
+            let end = await Self.cancelled {
+                var iterator = body.makeAsyncIterator()
+                return try await iterator.next()
+            }
+            #expect(try end.get() == nil)
+        }
+        _ = server.stop()
+    }
 
     /// What has come is there before the rest is sent; and in an array each, the same.
     @Test(arguments: [false, true]) func asItComes(isIterated: Bool) async throws {

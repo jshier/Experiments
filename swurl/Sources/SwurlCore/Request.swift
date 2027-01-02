@@ -22,6 +22,16 @@ public struct CustomHeader: Sendable {
         case empty
     }
 
+    /// Whether it says who's asking, however it's spelled: also one with a blank before its colon, which replaces nothing, is sent.
+    var hasCredentials: Bool {
+        // (A copy of the reference: a span can't borrow a property.)
+        let line = line, name = line.span.bytes.extracting(first: nameByteCount)
+        return name.equalsIgnoringASCIICase("authorization") || name.equalsIgnoringASCIICase("proxy-authorization")
+    }
+
+    /// Whether any of them does.
+    static func haveCredentials(_ headers: [CustomHeader]) -> Bool { headers.contains(where: \.hasCredentials) }
+
     /// `nil` for a line without a `:` or `;` (curl ignores it).
     public init?(_ line: [UInt8]) {
         guard let separator = line.firstIndex(where: { $0 == UInt8(ascii: ":") || $0 == UInt8(ascii: ";") }) else { return nil }
@@ -108,19 +118,73 @@ public enum RequestBody: Sendable {
 }
 
 /// What curl calls the request's kind: it decides the default method and how redirects change it.
-public enum RequestKind: Sendable, Equatable { case get, head, post, put }
+public enum RequestKind: Sendable, Equatable {
+    case get, head, post, put
+    /// Any other, by its name (``RequestOptions/method``). A redirect with a 303 makes a GET of it, and no other.
+    case other
+
+    /// Whether the server is told of a body: these two always have one, if it's empty, and any other if there is one.
+    func hasBody(_ body: RequestBody) -> Bool {
+        if self == .post || self == .put { return true }
+        if case .none = body { return false }
+        return true
+    }
+}
 
 /// Everything about the request but where it goes: what stays the same across redirects, unless a redirect's rules say
 /// otherwise.
 public struct RequestOptions: Sendable {
-    public var kind = RequestKind.get
-    /// `-X`: sent instead of the kind's method, on every redirect too.
-    public var customMethod: [UInt8]?
+    /// What the request is. It's said by ``method``, too: whichever is said last counts.
+    public var kind: RequestKind {
+        get { commandKind }
+        set { (commandKind, customMethod) = (newValue, nil) }
+    }
+
+    /// The same, which leaves ``customMethod`` as it is: a command's `-X` is another word for what its other options make of it, in any order.
+    package var commandKind = RequestKind.get
+    /// `-X`: sent instead of the kind's method, on every redirect too. (The command's alone, which sends what it's told: everybody else has ``method``.)
+    package var customMethod: [UInt8]?
+    /// The method: how the request is made, and how redirects change it, goes by it.
+    ///
+    /// ```swift
+    /// options.request.method = .delete
+    /// ```
+    ///
+    /// A body (``body``) goes with any of them, a GET too, though few servers look at one there. CONNECT isn't for requests: one is refused (``TransferErrorCode/badArgument``).
+    public var method: HTTPMethod {
+        get {
+            if let customMethod, let method = HTTPMethod(customMethod.span.bytes) { return method }
+            return switch kind {
+            case .get, .other: .get
+            case .head: .head
+            case .post: .post
+            case .put: .put
+            }
+        }
+        set {
+            customMethod = nil
+            switch newValue {
+            case .get: kind = .get
+            case .head: kind = .head
+            case .post: kind = .post
+            case .put: kind = .put
+            default:
+                kind = .other
+                customMethod = newValue.withBytes { [UInt8](copying: $0) }
+            }
+        }
+    }
+
     public var version = HTTPVersion.http1_1
-    public var headers: [CustomHeader] = []
+    public var headers: [CustomHeader] = [] {
+        didSet { headersHaveCredentials = CustomHeader.haveCredentials(headers) }
+    }
+
+    /// Whether one of ``headers`` says who's asking: every request asks, so they are looked at once.
+    private(set) var headersHaveCredentials = false
     public var body = RequestBody.none
-    /// The body's `Content-Type` when no `-H` gives one; empty sends none.
-    public var contentType: StaticString = "application/x-www-form-urlencoded"
+    /// The body's `Content-Type`, unless ``headers`` have one; `nil` sends none. (A form's (``RequestBody/multipart(_:)``) has its own.)
+    public var contentType: String?
     public var userAgent: [UInt8] = []
     public var referer: [UInt8] = []
     /// `;auto` in `-e`: a redirect's referer is the URL it came from.
@@ -129,10 +193,12 @@ public struct RequestOptions: Sendable {
     public var cookies: [UInt8] = []
     /// `-u`.
     public var credentials: Credentials?
-    /// `--oauth2-bearer`'s token.
+    /// `--oauth2-bearer`'s token. It's used if ``schemes`` have ``AuthenticationSchemes/bearer``: ``setBearerToken(_:)`` sees to both.
     public var bearer: SecretBytes?
     /// The ways of saying who's asking that may be used: one alone at once, more once the server has said which it takes.
     public var schemes = AuthenticationSchemes.basic
+    /// `--service-name`, `--delegation`: for ``AuthenticationSchemes/negotiate``.
+    public var negotiation = NegotiationOptions()
     /// `--aws-sigv4`: the request is signed instead, by this provider, region, and service (empty for Amazon's).
     public var signing: [UInt8]?
     /// Where credentials are looked up for each host, if anywhere.
@@ -174,9 +240,111 @@ public struct RedirectOptions: Sendable {
 }
 
 extension RequestHeadWriter {
-    /// The body that goes with the head just written: none with a request that only asks what the server wants to know.
+    /// The body that goes with the head just written: none with a request that only asks what the server wants to know. One that was announced in chunks has the last of
+    /// them in any case, or the server would take the next request on the connection for it.
     func sentBody(_ framing: RequestFraming) -> RequestBody {
-        guard authentication?.isProbe ?? false else { return body }
+        if !(authentication?.isProbe ?? false) { if case .none = body {} else { return body } }
         return framing.isChunked ? .bytes([]) : .none
+    }
+}
+
+// MARK: - Said in text
+
+public extension RequestOptions {
+    /// Sends a field, in place of what ``headers`` have of that name and of swurl's own.
+    ///
+    /// ```swift
+    /// try options.request.setHeader("Accept-Language", "de")
+    /// try options.request.setHeader(.userAgent, nil)
+    /// ```
+    ///
+    /// - Parameter value: `nil` sends none of that name. (The cookies of a ``CookieJar`` aren't looked at here: ``TransferOptions/usesCookies``.)
+    /// - Throws: ``TransferErrorCode/badArgument`` for a name or a value that HTTP doesn't allow, and for the fields that say how a request is framed, or what its connection is for: those follow
+    ///   from the body and the method.
+    mutating func setHeader(_ name: String, _ value: String?) throws(TransferError) {
+        let bytes = Array(name.utf8)
+        let isFraming = (["content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "upgrade"] as [StaticString]).contains { bytes.span.bytes.equalsIgnoringASCIICase($0.bytes) }
+        guard !isFraming else { throw TransferError(.badArgument, "\(name) follows from the request: it can't be set") }
+        guard !bytes.isEmpty, !bytes.span.bytes.containsByte(where: HTTPCharacters.nonToken),
+              let header = value.map({ CustomHeader(name, $0) }) ?? CustomHeader(bytes + [UInt8(ascii: ":")]) else {
+            throw TransferError(.badArgument, "No field of a request's: \(name)")
+        }
+        let place = headers.firstIndex { $0.isNamed(bytes) }
+        headers.removeAll { $0.isNamed(bytes) }
+        headers.insert(header, at: place ?? headers.count)
+    }
+
+    /// The same of a field that HTTPBytes knows.
+    mutating func setHeader(_ name: HTTPFieldName, _ value: String?) throws(TransferError) { try setHeader(String(decoding: name.canonicalBytes, as: UTF8.self), value) }
+
+    /// Has a token say who's asking (RFC 6750), from the first request on: it's the only one of ``schemes`` then.
+    ///
+    /// - Throws: ``TransferErrorCode/badArgument`` for what's no token: with a blank, a control character, or beyond ASCII.
+    mutating func setBearerToken(_ token: String) throws(TransferError) {
+        let bytes = token.utf8Span.span.bytes
+        guard bytes.byteCount > 0, !bytes.containsByte(where: HTTPCharacters.targetStop) else { throw TransferError(.badArgument, "No bearer token") }
+        (bearer, schemes) = (SecretBytes(copying: bytes), .bearer)
+    }
+
+    /// Has a name and a password say who's asking, in the ways that ``schemes`` allow: Basic, unless they say something else.
+    ///
+    /// - Throws: ``TransferErrorCode/badArgument`` for a name with a colon, which ends it, or a control character.
+    mutating func setCredentials(user: String, password: String) throws(TransferError) {
+        let name = Array(user.utf8)
+        guard !name.contains(UInt8(ascii: ":")), !name.span.bytes.containsByte(where: HTTPCharacters.controlOrDelete) else { throw TransferError(.badArgument, "No user's name") }
+        credentials = Credentials(user: name, password: SecretBytes(copying: password.utf8Span.span.bytes))
+        if schemes == .bearer { schemes = .basic }
+    }
+
+    /// As ``TransferOptions/checkText()``, of what's here.
+    fileprivate func checkText() throws(TransferError) {
+        func refuse(_ what: String) -> TransferError { .badText(what) }
+        func isBad(_ text: [UInt8]) -> Bool { text.isBadInHead }
+        if kind == .other, customMethod == nil { throw TransferError(.badArgument, "A request without a method").sent(false) }
+        if let customMethod {
+            guard let method = HTTPMethod(customMethod.span.bytes), method != .connect else { throw refuse("method") }
+        }
+        if isBad(userAgent) { throw refuse("user agent") }
+        if isBad(referer) { throw refuse("referer") }
+        if isBad(cookies) { throw refuse("cookie") }
+        if isBad(range) { throw refuse("range") }
+        if isBad(condition) { throw refuse("condition") }
+        if let target, target.isEmpty || target.span.bytes.containsByte(where: HTTPCharacters.targetStop) { throw refuse("target") }
+        if let contentType, contentType.utf8Span.span.bytes.containsByte(where: HTTPCharacters.fieldValueStop) { throw refuse("content type") }
+        if let bearer, bearer.withBytes({ $0.containsByte(where: HTTPCharacters.targetStop) }) { throw refuse("bearer token") }
+        if let credentials, isBad(credentials.user) { throw refuse("user's name") }
+        if let signing, isBad(signing) { throw refuse("region or service to sign for") }
+        if case let .multipart(form) = body, isBad(form.contentType) { throw refuse("form's type") }
+        for header in headers where isBad(header.line) { throw refuse("field") }
+    }
+}
+
+extension TransferOptions {
+    /// Refuses text that would be another header, or another request, in any head that's sent: what a program puts here may come from anywhere. For the library's calls: a command's user types what
+    /// they like.
+    func checkText() throws(TransferError) {
+        try request.checkText()
+        guard !$proxies.isNone, let proxies else { return }
+        for proxy in [proxies.plain, proxies.secure] {
+            guard let proxy else { continue }
+            if let credentials = proxy.credentials, credentials.user.isBadInHead { throw .badText("proxy's user") }
+            for header in proxy.headers where header.line.isBadInHead { throw .badText("proxy's field") }
+        }
+    }
+}
+
+private extension [UInt8] {
+    var isBadInHead: Bool { !isEmpty && span.bytes.containsByte(where: HTTPCharacters.fieldValueStop) }
+}
+
+private extension TransferError {
+    static func badText(_ what: String) -> Self { Self(.badArgument, "No \(what): it has characters that HTTP doesn't allow in a request's head").sent(false) }
+}
+
+private extension CustomHeader {
+    func isNamed(_ name: [UInt8]) -> Bool {
+        // (A copy of the reference: a span can't borrow a property.)
+        let line = line
+        return line.span.bytes.extracting(first: nameByteCount).equalsIgnoringASCIICase(name.span.bytes)
     }
 }

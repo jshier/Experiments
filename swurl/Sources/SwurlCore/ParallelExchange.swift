@@ -30,7 +30,7 @@ extension Connection {
                 }
                 if tls!.session.status == .peerClosed { return 0 }
                 fruitless &+= 1
-                guard fruitless < Self.maximumFruitlessCount else { throw .tls(.failed(.unexpectedMessage)) }
+                guard fruitless < Self.maximumFruitlessCount else { throw .tls(.failed(TLSFailure(.unexpectedMessage))) }
                 // An answer to a key update, for instance. What the socket doesn't take now stays sealed.
                 if tls!.session.hasPendingOutput, tls!.session.status == .connected, tls!.outgoing.isEmpty {
                     do { try flushSecure(until: Deadline(time: 0)) } catch { guard case .timedOut = error else { throw error } }
@@ -100,6 +100,7 @@ extension ParallelClient {
     /// Sends some more of a request, as far as its body's source, the socket, and the others' turn allow.
     func sendBody(of transfer: ParallelTransfer, on connection: ParallelConnection) {
         guard transfer.outcome == nil else { return }
+        if let webSocket = transfer.course.writer.webSocket, webSocket.isOpen { return sendMessages(of: transfer, webSocket, on: connection) }
         for _ in 0..<Self.sendsPerTurn where !connection.isPaused {
             guard let body = transfer.body else {
                 // Something of TLS's own.
@@ -192,6 +193,7 @@ extension ParallelClient {
         if socket.hasUnsent, transfer.body == nil { watchWriting(connection, true) }
         guard let count else { return false }
         didHear(on: connection)
+        if let webSocket = transfer.course.writer.webSocket { return receiveMessages(count, of: transfer, webSocket, on: connection) }
         do throws(TransferError) {
             guard count > 0 else {
                 guard transfer.reader.hasBegun else {

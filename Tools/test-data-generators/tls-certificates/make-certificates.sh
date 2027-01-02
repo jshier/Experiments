@@ -46,6 +46,10 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.key
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa2.key
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024 -out rsa1024.key
 openssl genpkey -algorithm RSA-PSS -pkeyopt rsa_keygen_bits:2048 -out psskey.key
+# (Of more than two primes, which a verifier doesn't see: two of 4,096 bits would take a minute to find.)
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:8192 -pkeyopt rsa_keygen_primes:5 -out rsa8192.key
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4104 -pkeyopt rsa_keygen_primes:4 -out rsa4104.key
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:8200 -pkeyopt rsa_keygen_primes:5 -out rsa8200.key
 for key in *.key; do openssl pkey -in "$key" -pubout -out "${key%.key}.pub"; done
 
 ids=$'subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\n'
@@ -125,6 +129,21 @@ done
 certificate r-psskey psskey "/O=Test/CN=PSS Root" self "$(authority)"
 certificate l-psskey rsa2 "/CN=www.example.com" r-psskey:psskey "$server$ids$san"
 check valid-pss-key r-psskey l-psskey ok
+
+# RSA keys of more than 4,096 bits: an authority's, by both paddings, and a server's; and one past the largest there are here.
+for bits in 4104 8192 8200; do
+    hash=sha512 certificate "r-rsa$bits" "rsa$bits" "/O=Test/CN=Root $bits" self "$(authority)"
+    certificate "l-rsa$bits" leaf "/CN=www.example.com" "r-rsa$bits:rsa$bits" "$server$ids$san"
+    hash=sha384 certificate "l-rsa$bits-pss" leaf "/CN=www.example.com" "r-rsa$bits:rsa$bits" "$server$ids$san" -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:-1
+    certificate "s-rsa$bits" "rsa$bits" "/CN=www.example.com" a:a "$server$ids$san"
+done
+for bits in 4104 8192; do
+    check "valid-rsa-$bits" "r-rsa$bits" "l-rsa$bits" ok
+    check "valid-rsa-$bits-pss" "r-rsa$bits" "l-rsa$bits-pss" ok
+    check "valid-rsa-$bits-server" root "s-rsa$bits a" ok
+done
+check unsupported-rsa-8200 r-rsa8200 l-rsa8200 unsupportedAlgorithm "RSA of 8,192 bits at most; OpenSSL takes twice as many"
+check unsupported-rsa-8200-server root "s-rsa8200 a" unsupportedAlgorithm "RSA of 8,192 bits at most; OpenSSL takes twice as many"
 
 # Order, extra certificates, and other paths.
 certificate b b "/O=Test/CN=B" a:a "$(authority)"
@@ -252,7 +271,13 @@ chain policies-ca "$(authority "" "certificatePolicies = critical, 2.5.29.32.0\n
 check critical-extension root "critical a" unsupportedCriticalExtension
 check valid-unknown-extension root "noncritical a" ok
 check critical-extension-intermediate root "critical-ca-leaf critical-ca" unsupportedCriticalExtension
-check critical-policies-intermediate root "policies-ca-leaf policies-ca" unsupportedCriticalExtension "policies aren't implemented"
+check critical-policies-intermediate root "policies-ca-leaf policies-ca" ok
+chain policy-constraints-ca "$(authority "" "certificatePolicies = 2.5.29.32.0\npolicyConstraints = critical, requireExplicitPolicy:0\n")"
+chain inhibit-any-ca "$(authority "" "certificatePolicies = 2.5.29.32.0\ninhibitAnyPolicy = critical, 0\n")"
+check critical-policy-constraints root "policy-constraints-ca-leaf policy-constraints-ca" ok
+check critical-inhibit-any-policy root "inhibit-any-ca-leaf inhibit-any-ca" ok
+leafWith false-written $'basicConstraints = critical, DER:30:03:01:01:00\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = serverAuth\n'
+check valid-false-written root "false-written a" ok
 
 # Name constraints. constrained NAME CONSTRAINTS [NAMES]
 constrained() { chain "$1" "$(authority "" "nameConstraints = $2\n")" "${3:+subjectAltName = $3$'\n'}"; }
@@ -268,7 +293,14 @@ constrained nc-address-excluded "critical, excluded;IP:0.0.0.0/0.0.0.0" "IP:192.
 constrained nc-second "critical, permitted;DNS:example.com" "DNS:www.example.com, DNS:www.example.org"
 constrained nc-noncritical "permitted;DNS:example.org"
 constrained nc-directory "critical, permitted;dirName:directory"$'\n[directory]\nCN = www.example.com\n'
+constrained nc-directory-other "critical, permitted;dirName:directory"$'\n[directory]\nCN = www.example.org\n'
+constrained nc-directory-excluded "critical, excluded;dirName:directory"$'\n[directory]\nCN = WWW.example.com\n'
 constrained nc-email "critical, permitted;email:example.com"
+constrained nc-email-other "critical, permitted;email:example.com" "DNS:www.example.com, email:a@sub.example.com"
+constrained nc-uri "critical, permitted;URI:.example.com" "DNS:www.example.com, URI:https://sub.example.com/"
+constrained nc-uri-other "critical, permitted;URI:.example.com" "DNS:www.example.com, URI:https://example.com/"
+constrained nc-registered "critical, permitted;RID:1.2.3.4"
+constrained nc-registered-other "critical, permitted;RID:1.2.3.4" "DNS:www.example.com, RID:1.2.3.4"
 certificate nc-permitted-c c "/O=Test/CN=C" nc-permitted-other:b "$(authority)"
 certificate nc-permitted-c-leaf leaf "/CN=www.example.com" nc-permitted-c:c "$server$ids$san"
 violation=nameConstraintViolation
@@ -284,8 +316,15 @@ check address-not-permitted root "nc-address-other-leaf nc-address-other" $viola
 check address-excluded root "nc-address-excluded-leaf nc-address-excluded" $violation "" 192.0.2.1
 check name-second-not-permitted root "nc-second-leaf nc-second" $violation
 check name-not-permitted-noncritical root "nc-noncritical-leaf nc-noncritical" $violation
-check name-constraint-directory root "nc-directory-leaf nc-directory" unsupportedCriticalExtension "directory names' constraints aren't implemented"
-check name-constraint-email root "nc-email-leaf nc-email" unsupportedCriticalExtension "constraints on other names aren't implemented, though no certificate here has one"
+check name-constraint-directory root "nc-directory-leaf nc-directory" ok
+check directory-not-permitted root "nc-directory-other-leaf nc-directory-other" $violation
+check directory-excluded root "nc-directory-excluded-leaf nc-directory-excluded" $violation
+check name-constraint-email root "nc-email-leaf nc-email" ok
+check email-not-permitted root "nc-email-other-leaf nc-email-other" $violation
+check name-constraint-uri root "nc-uri-leaf nc-uri" ok
+check uri-not-permitted root "nc-uri-other-leaf nc-uri-other" $violation
+check name-constraint-registered root "nc-registered-leaf nc-registered" ok
+check name-constraint-registered-used root "nc-registered-other-leaf nc-registered-other" unsupportedCriticalExtension
 
 # Weak and unsupported keys and hashes.
 certificate rsa1024-ca rsa1024 "/O=Test/CN=Weak" root:root "$(authority)"

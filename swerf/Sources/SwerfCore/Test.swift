@@ -176,7 +176,7 @@ package final class Test {
     }
 
     private static func open(_ path: String, isSender: Bool, _ signals: SignalWatch) throws(TestFailure) -> Int32 {
-        func open() -> (Int32, error: Int32) {
+        @Sendable func open() -> (Int32, error: Int32) {
             // Unsafe: `open` reads the path. Safe: a string is passed with the zero after it.
             let file = unsafe Darwin.open(path, isSender ? O_RDONLY | O_CLOEXEC : O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
             return (file, errno)

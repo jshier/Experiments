@@ -136,8 +136,26 @@ struct ConnectionTests {
         let link = QUICTestLink()
         link.acceptsCertificate = false
         link.run { $0.server.closed != nil }
-        #expect(link.client.error == .tls(.failed(.unknownCA)) && link.events == [.closed])
+        #expect(link.client.error == .tls(.failed(TLSFailure(.unknownCA))) && link.events == [.closed])
         #expect(link.server.closed?.type == 0x1C && link.server.closed?.code == 0x100 + 48)
+    }
+
+    /// The key log has TLS 1.3's five secrets, the server's own, and the certificates are there afterwards. A connection that's refused has the handshake's two.
+    @Test(arguments: [true, false]) func keyLog(isAccepted: Bool) {
+        var tls = QUICTestLink.tlsConfiguration()
+        let log = LoggedLines()
+        tls.keyLog = log.log
+        let link = QUICTestLink(tls: tls)
+        link.acceptsCertificate = isAccepted
+        if isAccepted { #expect(link.connect()) } else { link.run { $0.server.closed != nil } }
+        let server = link.server.tls
+        var secrets = [("CLIENT_HANDSHAKE_TRAFFIC_SECRET", server.clientHandshake!), ("SERVER_HANDSHAKE_TRAFFIC_SECRET", server.serverHandshake!)]
+        if isAccepted { secrets += [("CLIENT_TRAFFIC_SECRET_0", server.clientApplication!), ("SERVER_TRAFFIC_SECRET_0", server.serverApplication!)] }
+        let lines = log.lines
+        #expect(lines.count == (isAccepted ? 5 : 2) && lines.contains { $0.hasPrefix("EXPORTER_SECRET ") } == isAccepted)
+        for (label, secret) in secrets { #expect(lines.contains { $0.hasPrefix(label + " ") && $0.hasSuffix(" " + hex(secret.array)) }) }
+        #expect(Set(lines.map { $0.split(separator: " ")[1] }).count == 1)
+        #expect(link.client.certificateChain == [ServerIdentity.all[.p256]!.certificate, [0x30, 0x00]])
     }
 
     @Test func badSignatureClosesWithAnAlert() {

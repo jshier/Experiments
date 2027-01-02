@@ -24,7 +24,7 @@ import Testing
             guard offered.contains(group) else {
                 // Asked for one that wasn't offered.
                 let retry = try server.helloRetryRequest(for: hello)
-                #expect(throws: TLSClientError.failed(.illegalParameter)) { try client.receive(retry, at: .initial) }
+                #expect(throws: TLSClientError.failed(.keyExchange)) { try client.receive(retry, at: .initial) }
                 continue
             }
             if shared.contains(group) {

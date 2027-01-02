@@ -7,6 +7,8 @@ before working in it.
 
 Where to look:
 
+- An API for programs over an engine for a command: whether a request may have arrived, text checked before it's sent, one service for several threads, `Hop` apart from the options, tests that hang: "A library's own ways (2027-01-02)".
+- Tasks resumed inside a lock, `Mutex` for `@unchecked Sendable`, standard descriptors that are closed, named pipes, credentials left in memory, `@unsafe` marks written by a script, hardened entitlements: "Fixing what a survey of the network stack found (2027-01-02)".
 - What makes a Swift program big, copies of generic and async functions, cleanup without a source line, `-Osize` for modules, what `strip` leaves, icons stored twice: "Why Swift programs are big (2027-01-01)".
 - Tasks on the thread that waits for the sockets, fairness between them and the sockets, work that grows with the square of the requests: "Tasks that run where their bytes arrive (2027-01-01)".
 - A script target in Xcode that runs SwiftPM: folders as inputs, compiling meanwhile, signing, Debug builds that stay quick: "SwiftPM's program in an Xcode app, by a script target (2027-01-01)".
@@ -4665,7 +4667,7 @@ Sockets:
 - **Wake for a millisecond's worth of bytes, not for any** (`kqueue`'s `NOTE_LOWAT`, sized by the rate so far): each wake-up costs the receiver two calls and the sender an acknowledgement to handle. 1 ms rather than 300 µs gained up to 8%
   and cost nothing. The mark must stay under a quarter of a buffer of fixed size (`SO_RCVBUF` for datagrams), or it's never reached.
 - **Receive into the same memory again and again** (one 64 KB piece named eight times in a `readv`) when the bytes aren't kept: it stays in the cache.
-- **`kevent` doesn't hear of what's written to a named pipe while it waits**, nor does `poll`; both see what's there when they begin. `select` does (`waitUntilReadable`). Anonymous pipes are fine. A test with a FIFO that hung found it.
+- **`kevent` doesn't hear of what's written to a named pipe while it waits**, nor does `poll`; both see what's there when they begin, and neither ever that its last writer has gone. `select` does (`waitUntilReadable`). Anonymous pipes are fine. A test with a FIFO that hung found it.
 - **Whatever blocks without a descriptor to wait for** (`getaddrinfo`, `open` of a FIFO nobody reads) goes on a thread that's left behind when a signal comes, or the program can't be ended politely.
 - **Per-process CPU isn't the machine's**: loopback's receiving work is done on a kernel thread that neither end's numbers have. Compare builds with whole-machine counts too before calling something cheaper.
 - **A loopback benchmark's sender closes its connection**: a run needs a new one, and a time limit that isn't the test's own, or the next run waits for ever.
@@ -5727,3 +5729,109 @@ Numbers, every variant, and what to do: `Writeups/Binary-Size-2027-01-01.md`. Th
   LaunchServices: until then every size is the placeholder, and placeholders compare as equal.
 - **Link-time optimization does nothing for an app whose packages Xcode links one by one first** (`ld -r`): everything public is kept by then. `-internalize-at-link` breaks those links.
 - **A C function put in the place of a runtime's in LTO is only inlined if it has the symbol's own name**: with an `asm` label it's another name in the merged module, and stays a call.
+
+## Fixing what a survey of the network stack found (2027-01-02)
+
+The list: `Writeups/Network-Survey-2027-01-01.md`. What was learned while 41 of its items were fixed.
+
+Locks and waiting:
+
+- **Never resume a task with a lock held that its cancellation handler takes.** `withTaskCancellationHandler` runs the handler with the task's status locked, and resuming takes that lock: two threads, each with one and waiting
+  for the other, and every WebSocket of the process stands still. Take the continuations out of the lock as a value and resume them after it. With `Mutex`, the standard library's noncopyable `Continuation`, and a list that gives them
+  away whole (BytesWaiting's `WaiterQueue`), the compiler refuses the version that can do it wrong.
+- **What a `Mutex` can't hold shows what was shared by habit.** Of 28 `@unchecked Sendable` in SwurlCore, half had no reason but their `os_unfair_lock`. The others have one, and say it: a lock taken in one function and let go of in
+  another, one lock for two types, an object handed from thread to thread. The library that `Mutex` needs was linked already, by `Atomic`.
+- **ThreadSanitizer can't see a task that's resumed before it has suspended**: it goes on with no job, and what the other thread wrote before `resume(returning:)` looks like a race (fifteen lines without any code of ours say the same). A result that's kept in a `Mutex`, with a
+  continuation that only wakes, is in order for it too, and hides no real race as a suppression would.
+- **A class costs every program that links its module, used or not**: it's in the list of classes, which the linker never drops, and what its methods import is looked up at each launch. Two classes more in BytesSockets cost `swing`, which has no
+  tasks, 24 symbols and 0.5 M instructions of 21. What only one client needs goes into a target of its own (BytesSocketsAsync), not into the module that all have.
+- **A time that means "never" needs somebody who takes it back.** The client looked at silent connections at the earliest of their times; once that was `.max`, what a server said was noted for the next look, which never came, and a network that went away
+  then was noticed by nobody. A test that failed once in twenty runs on a busy machine was this, not the load: find out why before calling a test flaky.
+- **Counting a file's changes goes before reading what's known of it.** A snapshot read first and counted after loses what another client wrote in between, and the next write makes that final.
+- **Values that come back from another thread are returned, not written into captured variables**: a `@Sendable () -> Result` and a `takeResult()` that's `nil` until the thread is done need no comment to be safe.
+
+Descriptors:
+
+- **A program can be started without descriptors 0, 1, or 2**, and then the first thing it opens is one of them: its progress meter goes into its own connection. Open `/dev/null` on the missing ones before anything else
+  (`FileIO.openStandardDescriptors`).
+- **macOS says once that a named pipe's last writer has gone**, to one `select`, and afterwards a `read` says 0 and a new `select` waits. Who watches one remembers the answer.
+- `select` with descriptors over 1,023 is `select$DARWIN_EXTSN` with a set as large as needed: reached by `@_extern(c)` with that name, as Swift's import has the limited one.
+
+Tests:
+
+- **A timer that's right for the network fails on a busy machine**: a client that tries again beside a silent socket after 150 ms made seven connections instead of six at a load of 50. Where a test counts what a client does, the
+  timer is a parameter and the test turns it off. And one `#expect` for each condition: three in one said only that something was wrong, for weeks.
+- **Late isn't yet busy: measure the thread's CPU time beside the clock.** An acknowledgement that should take 10 ms took seven seconds under ThreadSanitizer. A thread that only slept and looked at the clock was never late, so the machine wasn't the reason; the thread that all
+  sockets share stood still for 4.6 s with no CPU used, at the lock of one WebSocket whose task was encrypting a large message. In production that's a closure that takes its time with a message, and every other WebSocket of the process waits for it. A thread
+  that serves many tries a lock, and leaves word for who has it.
+- **A freed port is anybody's, in the test beside it or in another process**: of four suites at once one connected to another's server, which never says a thing, and both waited for five minutes. A test that wants to be refused keeps the port: TCP bound and not listened to, UDP
+  bound and connected to a port where nobody is (the kernel refuses everybody else's datagrams, macOS 27.3.1).
+- **Two kinds of durations, with nothing in between, are a timeout**: 10 s or 42 s was QUIC's idle time of 30 s behind an acknowledgement that nobody was left to send.
+- **Four copies of a suite at once find what one doesn't** in an evening: each of these failed once in ten to thirty runs, and was a fault of the client's or the test's, none "load".
+
+Secrets:
+
+- **Ask the memory, not the code.** A list of four places that cleared a head missed the user's own `Authorization` line; a search of the process's memory (`mise run scan` in swurl) found what each of sixteen ways of sending credentials
+  leaves, in four seconds. Turn the clearing off once to see that the search finds it.
+- **A budget of work counts what the work costs, not how often it's begun.** Comparisons of names were limited to 250,000, each of which could read 60 KB again: 100 KB of certificates from anybody, before any signature, kept a core busy for seven seconds.
+  Check a structure's form once, and charge the bytes of what each step reads.
+- **A buffer that grows leaves its contents behind.** Reserve all of it before the secret goes in, or clear the old memory.
+
+Swift 6.4.4:
+
+- **Marking a function `@unsafe` makes the compiler list every use**, and its warnings say where `unsafe` is missing: a script can write the 110 marks, and only the reasons are left to think about. Looking for each reason found one that didn't hold: a parser
+  that remembers where it stopped, given other bytes the next time, made a slice that ended before it began.
+- **A closure literal with `throws(E)` crashes the compiler** (IRGen, without optimization) where a closure that throws anything is wanted. Leave the annotation out.
+- **SwiftFormat's `redundantSelf` also drops a `self.` that a tuple's assignment needs** (`(until, self.changeCount) = …` beside a local `changeCount`): another name for the local, and a build after every formatting.
+- **A look into a large optional copies all of it, also when it's `nil`**: `proxy?.tunnels` on a property of 333 bytes is a `memcpy` to the stack and a look at the copy's tag, 100 instructions for a yes or no. A second such look, for credentials in a
+  proxy's headers, made a request's head 9% dearer. The answers that are asked for each time are kept beside the property by its `didSet`: 2,609 instructions, fewer than before there was a second question (2,662).
+
+Sandboxes and signing:
+
+- **The `hardened-process` entitlements cost a launch nothing** and give a program the hardened heap: five keys that aren't restricted, so an ad-hoc signature may have them too, and tests can run the program as it's released
+  (`Tools/lib/hardened-process.entitlements`).
+- **`hdiutil info` can list a detached image for some seconds** (macOS 27.3.1; its mount point's folder had been renamed), its devices gone at once. A check waits for the list, or looks at `/dev`.
+
+## A library's own ways (2027-01-02)
+
+Items 42 to 49 and 51 to 53 of `Writeups/Network-Survey-2027-01-01.md`. A review of the plan, before any code, found the worst of what follows.
+
+What a caller is told:
+
+- **"May I try again?" is about all that was sent, not the last request.** A POST that was answered with a redirect whose target isn't there fails with "couldn't connect", and was paid for. The state is counted over hops and tries, taken back only by the server's own word, and stored as the exception
+  ("never sent"): an error that's made anywhere else then says "maybe", which is never wrong.
+- **A property for the method makes what was a command's business everybody's.** `-X GET -d` was a POST with another word; `method = .get` with a body would have sent the body without a length, and the server have read it as the next request. One function decides whether there's a body, for the
+  head and for what's sent.
+- **Text that programs put into a head is checked where the library takes the request**, once, for all fields; not in each setter alone, which somebody passes by, and not in the writer, which the command uses too and where curl sends what was typed.
+- **An event stream's ID counts from its empty line on**, not when it's read: the one of a block that was cut off would skip that event for good (WHATWG HTML §9.2.6).
+- **Examples in documentation are compiled** (`DocumentationTests.swift`, as they stand in the article): the first run found one that wasn't Swift any more. And `docc convert --analyze` found links to four things that were never public, and a promised error that doesn't exist.
+
+Sharing among threads:
+
+- **Who waits for somebody else's work brings their own queue.** Each asker of the name service waits on an `EventQueue` of theirs with their own deadline; the service and an abort each wake it by one call. No lock is taken under another, and nobody's time counts for anybody else. The queue leaves the
+  service's list, with its lock, before it goes.
+- **"Nothing left to do, I end" is decided with the lock that takes new work**, and whoever comes after it starts another thread.
+- **A connection that lives longer meets its server's end.** As long as each helper thread had a name service of its own, its connection was always new. A shared one needs what the client's connections have: doubt about silence, and one more try on a new connection.
+
+Structures (Swift 6.4.4):
+
+- **A structure whose initializer calls its own mutating functions is copied on the way out**, with all it holds: `Hop` cost each request 640 instructions that way. `~Copyable` stops it, and says where a copy is meant.
+- **State that's changed and put back is a structure of its own that's made anew.** Three "usual" values, and two bugs, went with `Hop`. Members without defaults make the compiler ask for a new one wherever it's made; a test that changes each member by a key path, and a mirror that counts them, do it where the
+  compiler can't.
+- **A closure can't take a noncopyable value along, a `Mutex` can**: `Mutex<Parts?>` with the loop and its handler, taken once by the thread, needs no `@unchecked`. For a generic handler the thread gets an existential with one method: a closure that names the generic type captures its metatype, which isn't `Sendable`.
+- **A library that grows costs the command's launch, if little**: 15 symbols more were looked up with all of this, for 0.27 M instructions (1%). Five went again: four were a string trimmed with `reversed()` (bytes do without), one a class
+  that's generic over a sequence. That saved nothing measurable, and the symbols of `AsyncSequence` stayed: no code calls them, only tables name them. Compare `nm -u` of the released build before and after, and the instructions too.
+
+What the code's own review found (11, all confirmed by a test that failed first):
+
+- **What's handed on at a response's head must not be handed on again at its end**: cookies stored twice brought a session back that somebody had logged out of meanwhile.
+- **One question for many askers needs a time of its own.** Without one, a question that got stuck was inherited by everybody who asked for that name later; with the first asker's, others fail for that one's impatience.
+- **"All of it has come" isn't "all of it was read".** A body's `cancel()` did nothing for what was still in the reader's buffer: the end is when the reader was told so.
+- **Two ways to read one stream share one buffer and one parser**, kept with the stream, not with each iterator: who stops and goes on otherwise loses what was read ahead.
+- **Closing has to end what's only being made, too**: a connection in its handshake kept its thread and socket though nobody was left to use it.
+
+Tests:
+
+- **Each test in a process of its own, all at once** says in 15 seconds which of sixteen hangs, where the whole suite only says that something does.
+- **A kept connection takes the next request along, in a scripted server too**: a script that's over reads on and answers nothing. The last answer says `Connection: close`.
+- **Tests that are skipped without their servers pass without them**: three that broke were found by the run that has them (`mise run test`), not by `swift test`.

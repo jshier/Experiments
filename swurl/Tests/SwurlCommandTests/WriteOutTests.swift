@@ -1,3 +1,4 @@
+import BytesTestSupport
 import SwurlCommand
 import SwurlCore
 import Testing
@@ -6,7 +7,7 @@ private func context(_ url: String = "http://u:p@127.0.0.1:1/a%20b?q=1#f", exit:
     var info = TransferInfo()
     info.effectiveURL = Array("http://127.0.0.1:1/a%20b?q=1#f".utf8)
     edit(&info)
-    return WriteOutContext(info: info, exitCode: exit, errorMessage: Array("boom".utf8), url: Array(url.utf8))
+    return WriteOutContext(info: info, exitCode: exit, errorMessage: Array("boom".utf8), url: Array(url.utf8), urlNumber: 0, transferNumber: 0, fileName: nil, referer: [], version: [], pathAsIs: false)
 }
 
 private func expand(_ format: String, _ context: WriteOutContext) -> String {
@@ -85,6 +86,12 @@ private let response = "X-A: 1\r\nX-B:  two \"q\" \r\nx-a: 3\r\nContent-Type: te
         let text = expand("%{json}", value)
         #expect(text.hasPrefix(#"{"certs":"","conn_id":-1,"content_type":null,"errormsg":"boom","exitcode":7,"filename_effective":null,"ftp_entry_path":null,"http_code":0,"http_connect":0,"http_version":"0","local_ip":"","local_port":-1,"method":"GET","num_certs":0,"#))
         #expect(text.hasSuffix(#""urlnum":0,"xfer_id":0,"curl_version":"v \u0001\u00ff"}"#))
+    }
+
+    /// (Nothing listens there, and nobody needs to.)
+    @Test func programsVersion() throws {
+        let text = try Program.run(#require(ParityPrograms.swurl), ["-s", "-w", "%{json}", "http://127.0.0.1:1/"]).output
+        #expect(text.hasSuffix(#""urlnum":0,"xfer_id":0,"curl_version":"swurl/\#(SwurlVersion.version)"}"#), "\(text.suffix(80))")
     }
 
     @Test func clock() {

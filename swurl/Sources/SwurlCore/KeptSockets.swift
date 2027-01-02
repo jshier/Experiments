@@ -1,5 +1,6 @@
 internal import BytesSockets
 internal import Darwin
+internal import Synchronization
 
 /// How a connection over QUIC comes by its UDP socket (``ConnectionOptions/datagramSockets``).
 public enum DatagramSocketUse: Sendable {
@@ -31,7 +32,7 @@ public enum DatagramSocketUse: Sendable {
 // one's opens; but servers and what's on the way there may still think of the old one, so the first packets may get no answer: ``ProtocolRace`` tries again on a new socket then.
 
 /// A socket whose connection is over.
-struct KeptSocket {
+struct KeptSocket: Sendable {
     let descriptor: Int32
     /// How long the server took to answer, in nanoseconds: the next one isn't given up on before that.
     let roundTrip: UInt64
@@ -40,9 +41,9 @@ struct KeptSocket {
 /// The sockets of QUIC connections that are over, for a few seconds: few, and each for the next connection that leads the same way to the same server.
 ///
 /// Nothing runs by itself: one whose time is over is closed when the store is next used, or ends.
-final class SocketStore: @unchecked Sendable {
+final class SocketStore: Sendable {
     /// What has to be the same.
-    struct Key {
+    struct Key: Sendable {
         /// (With the server's name, and how it was judged: by one port a server can tell that two connections are one client's, so that's for one name only.)
         let route: Route
         let address: SocketAddress
@@ -58,23 +59,23 @@ final class SocketStore: @unchecked Sendable {
     /// How long one may be used, in nanoseconds: the network is likely to be the same still.
     static let lifetime: UInt64 = 5_000_000_000
 
-    // (`@unchecked`: what changes is only used with the lock.)
-    private let lock = ThreadLock()
-    /// The oldest first.
-    private var sockets: [(key: Key, socket: KeptSocket, keptAt: UInt64)] = []
+    private typealias Kept = (key: Key, socket: KeptSocket, keptAt: UInt64)
+
+    /// The oldest first. (Closing one takes long: never with the lock.)
+    private let sockets = Mutex<[Kept]>([])
     private let time: @Sendable () -> UInt64
 
     /// - Parameter time: One that goes on while the machine sleeps, which wakes up somewhere else.
     init(time: @escaping @Sendable () -> UInt64) { self.time = time }
 
-    deinit { for kept in sockets { close(kept.socket.descriptor) } }
+    deinit { closeAll() }
 
     /// The newest that fits, and has nothing in it.
     func take(for key: Key) -> KeptSocket? {
         while true {
-            let (taken, old) = withLock { store in
-                let old = store.removeOld()
-                return (store.sockets.lastIndex { $0.key.isSame(as: key) }.map { store.sockets.remove(at: $0).socket }, old)
+            let (taken, old) = sockets.withLock { sockets in
+                let old = removeOld(&sockets)
+                return (sockets.lastIndex { $0.key.isSame(as: key) }.map { sockets.remove(at: $0).socket }, old)
             }
             for descriptor in old { close(descriptor) }
             guard let taken else { return nil }
@@ -96,38 +97,31 @@ final class SocketStore: @unchecked Sendable {
 
     /// Takes over a socket, which nobody else uses or watches any more.
     func keep(_ socket: KeptSocket, for key: Key) {
-        let old = withLock { store in
-            var old = store.removeOld()
-            if store.sockets.count == Self.maximumCount { old.append(store.sockets.removeFirst().socket.descriptor) }
-            store.sockets.append((key, socket, store.time()))
+        let old = sockets.withLock { sockets in
+            var old = removeOld(&sockets)
+            if sockets.count == Self.maximumCount { old.append(sockets.removeFirst().socket.descriptor) }
+            sockets.append((key, socket, time()))
             return old
         }
         for descriptor in old { close(descriptor) }
     }
 
-    func closeOld() { for descriptor in withLock({ $0.removeOld() }) { close(descriptor) } }
+    func closeOld() { for descriptor in sockets.withLock({ removeOld(&$0) }) { close(descriptor) } }
 
     /// - Returns: Whether there were any.
     @discardableResult
     func closeAll() -> Bool {
-        let all = withLock { store in
-            defer { store.sockets = [] }
-            return store.sockets
+        let all = sockets.withLock { sockets in
+            defer { sockets = [] }
+            return sockets
         }
         for kept in all { close(kept.socket.descriptor) }
         return !all.isEmpty
     }
 
-    var count: Int { withLock(\.sockets.count) }
+    var count: Int { sockets.withLock { $0.count } }
 
-    // (Closing takes long: never with the lock.)
-    private func withLock<Value>(_ body: (SocketStore) -> Value) -> Value {
-        lock.lock()
-        defer { lock.unlock() }
-        return body(self)
-    }
-
-    private func removeOld() -> [Int32] {
+    private func removeOld(_ sockets: inout [Kept]) -> [Int32] {
         guard !sockets.isEmpty else { return [] }
         let time = time()
         let old = sockets.filter { time < $0.keptAt || time - $0.keptAt >= Self.lifetime }.map(\.socket.descriptor)
@@ -148,7 +142,7 @@ final class SocketKeeper: Sendable {
 
 extension Route {
     /// Whether connections may have a socket one after another, or in common: the system chose this end of it, and nobody proves who they are.
-    var mayShareSockets: Bool { isHTTP3 && localEnd == nil && !hasSecrets && !isProxy && tunnel.isEmpty && socks == nil }
+    var mayShareSockets: Bool { isHTTP3 && way.localEnd == nil && !hasSecrets && !isProxy && tunnel.isEmpty && socks == nil }
 }
 
 extension ConnectionContext {

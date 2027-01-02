@@ -20,7 +20,7 @@ package struct LocalEnd: Sendable {
 package enum Sockets {
     static func lookUp(_ host: String, port: Int, family: Int32, _ signals: SignalWatch, _ code: TestFailure.Code) throws(TestFailure) -> [SocketAddress] {
         let name = Array(host.utf8), port = UInt16(truncatingIfNeeded: port)
-        func find(isNumeric: Bool) -> Result<[SocketAddress], NameLookup.Failure> {
+        @Sendable func find(isNumeric: Bool) -> Result<[SocketAddress], NameLookup.Failure> {
             Result { () throws(NameLookup.Failure) in try NameLookup.addresses(of: name, port: port, family: family, isNumeric: isNumeric) }
         }
         // (An address asks nobody, and needs no thread.)

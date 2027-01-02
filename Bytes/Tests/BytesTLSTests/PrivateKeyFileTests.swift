@@ -30,6 +30,7 @@ import Testing
         case let .p521(key): key.derRepresentation
         case let .ed25519(key): hex("302a300506032b6570032100") + key.rawRepresentation
         case let .rsa(key): key.derRepresentation
+        case .largeRSA: [] // Nobody signs with one here.
         }
         #expect(publicKey == file.publicKey)
         guard !file.password.isEmpty else { return }

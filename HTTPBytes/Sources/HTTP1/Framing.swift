@@ -20,8 +20,9 @@ public enum HTTP1BodyLength: Sendable, Hashable {
 ///
 /// ```swift
 /// var framing = HTTP1Framing()
+/// … case .requestLine(let line): (version, method) = (line.version, line.knownMethod)
 /// … case .field(let field): try framing.observe(field)
-/// … case .end: let body = try framing.requestBody(version: line.version)
+/// … case .end: let body = try framing.requestBody(version: version, method: method)
 /// ```
 ///
 /// Strict where RFC 9112 allows a choice that request smuggling exploits: a request with both `Content-Length` and
@@ -127,11 +128,12 @@ public struct HTTP1Framing: Sendable {
 
     /// A request's body length (RFC 9112 §6.3, items 3–7), or why the request can't be framed.
     ///
-    /// - Parameter method: The request's method, when known: a CONNECT request has no content (RFC 9110 §9.3.6), so the
+    /// - Parameter method: The request's method, as `HTTP1RequestLine.knownMethod` has it: `nil` for one of more than 16 bytes, which isn't CONNECT. It has no
+    ///   default, as it decides where the body ends: a CONNECT request has no content (RFC 9110 §9.3.6), so the
     ///   bytes after its head belong to the tunnel. A CONNECT with a nonzero `Content-Length` or any `Transfer-Encoding` is
     ///   rejected: if the server refused the tunnel and kept the connection, a front end framing by `Content-Length`
     ///   would forward those bytes as a body while this parser read them as the next request.
-    public func requestBody(version: HTTPVersion, method: HTTPMethod? = nil) throws(HTTP1Error) -> HTTP1BodyLength {
+    public func requestBody(version: HTTPVersion, method: HTTPMethod?) throws(HTTP1Error) -> HTTP1BodyLength {
         if method == .connect {
             guard !hasTransferEncoding, (contentLength ?? 0) == 0 else { throw .conflictingFraming }
             return .none

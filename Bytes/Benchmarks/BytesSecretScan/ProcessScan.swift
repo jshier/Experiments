@@ -55,12 +55,12 @@ struct Residue: Hashable {
 }
 
 #if canImport(Darwin)
-enum ProcessScan {
+public enum ProcessScan {
     /// Where the caller's frame ends. (Written on the operation's thread before it signals, read after.)
     private nonisolated(unsafe) static var callerEnd = UInt.max
 
     /// Called by what calls the library, once it has all its frame: stack from here up is its own.
-    @inline(never) static func markCaller() {
+    @inline(never) public static func markCaller() {
         var local: UInt8 = 0
         withUnsafeMutablePointer(to: &local) { callerEnd = min(callerEnd, UInt(bitPattern: $0)) }
     }

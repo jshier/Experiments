@@ -3,6 +3,7 @@ import BytesCrypto
 import BytesTesting
 import BytesTestSupport
 import BytesTLS
+import BytesTLSTestSupport
 import Foundation
 import Testing
 
@@ -84,8 +85,8 @@ struct CertificateVerifierTests {
         let result = try verdict(Fixture.chain(item.name), Fixture.store(item.name), host: item.host, time: item.time)
         #expect(try result == item.expectedError())
         // The generator checked that OpenSSL agrees, or the difference is explained. Its number and sentence are ours too, but
-        // for those OpenSSL has several of: excluded names, addresses, and issuers' keys.
-        if let result, item.difference.isEmpty, !["48", "64", "67", "85"].contains(item.openSSL) {
+        // for those OpenSSL has several of: excluded names, addresses, names of other kinds, and issuers' keys.
+        if let result, item.difference.isEmpty, !["48", "51", "64", "67", "85"].contains(item.openSSL) {
             #expect(item.openSSL == "\(result.openSSLCode)")
             #expect(result.description == item.sentence)
         }
@@ -95,7 +96,7 @@ struct CertificateVerifierTests {
     /// where there's another path, is by that one, whose times are others).
     @Test(arguments: CertificateCase.all.filter { $0.expected == "ok" }) func validity(_ item: CertificateCase) throws {
         let chain = try Fixture.chain(item.name), store = try Fixture.store(item.name), name = Array(item.host.utf8)
-        func validity(at time: Int) throws -> ClosedRange<Int> { try CertificateVerifier(trustStore: store).verify(chain: chain, host: name.span.bytes, unixTime: time) }
+        func validity(at time: Int) throws -> ClosedRange<Int> { try CertificateVerifier(trustStore: store).verify(chain: chain, host: name.span.bytes, unixTime: time).validity }
         let times = try validity(at: item.time)
         #expect(times.contains(item.time))
         #expect(try validity(at: times.lowerBound).contains(times.lowerBound) && validity(at: times.upperBound).contains(times.upperBound))
@@ -131,6 +132,40 @@ struct CertificateVerifierTests {
             algorithm[index] = try replacing([0xCE, 0x3D, 0x04, 0x03, 0x02], [0xCE, 0x3D, 0x04, 0x03, 0x03], in: chain[index], last: true)
             #expect(verdict(twice, store) == .malformed)
             #expect(verdict(algorithm, store) == .malformed)
+        }
+    }
+
+    /// RSA keys of more than 4,096 bits verify both paddings, and only what's signed by them; for anything else they aren't there.
+    @Test(arguments: [4104, 8192]) func largeRSAKeys(bits: Int) throws {
+        let root = try Fixture.certificates("valid-rsa-\(bits).store.pem")[0], other = try Fixture.certificates("valid-rsa-\(12296 - bits).store.pem")[0]
+        let issuer = try X509Certificate(derEncoded: root.span.bytes), stranger = try X509Certificate(derEncoded: other.span.bytes)
+        guard case let .largeRSA(key) = VerificationKey(certificate: issuer) else { return #expect(Bool(false), "no key") }
+        #expect(key.modulusBitCount == bits && key.modulusByteCount == bits / 8)
+        #expect(throws: BytesError.invalidValue) { _ = try RSA.PublicKey(derRepresentation: issuer.subjectPublicKeyInfo) }
+        for (name, algorithm, otherAlgorithm) in [
+            ("valid-rsa-\(bits)", VerificationKey.Algorithm.rsaPKCS1(.sha256), VerificationKey.Algorithm.rsaPKCS1(.sha384)),
+            ("valid-rsa-\(bits)-pss", .rsaPSS(RSA.PSSParameters(digestAlgorithm: .sha384)), .rsaPSS(RSA.PSSParameters(digestAlgorithm: .sha384, saltByteCount: 47))),
+        ] {
+            let leaf = try Fixture.chain(name)[0], certificate = try X509Certificate(derEncoded: leaf.span.bytes)
+            #expect(certificate.isSigned(by: issuer) && !certificate.isSigned(by: stranger))
+            let signature = [UInt8](copying: certificate.signature), message = [UInt8](copying: certificate.tbsCertificate)
+            func isValid(_ signature: [UInt8], _ message: [UInt8], _ algorithm: VerificationKey.Algorithm) -> Bool {
+                VerificationKey(certificate: issuer)!.isValidSignature(signature.span.bytes, for: message.span.bytes, algorithm)
+            }
+            #expect(isValid(signature, message, algorithm))
+            #expect(!isValid(signature, message + [0], algorithm) && !isValid(signature, message, otherAlgorithm))
+            for wrong: VerificationKey.Algorithm in [.rsaPKCS1(.sha1), .rsaPSS(RSA.PSSParameters(digestAlgorithm: .sha256)), .rsaPSS(RSA.PSSParameters(digestAlgorithm: .sha384, saltByteCount: 900)),
+                                                     .rsaPSS(RSA.PSSParameters(digestAlgorithm: .sha384, saltByteCount: .max)), .rsaPSS(RSA.PSSParameters(digestAlgorithm: .sha384, saltByteCount: -1)), .ecdsa(.sha256), .ed25519] {
+                #expect(!isValid(signature, message, wrong))
+            }
+            for offset in [0, 1, signature.count / 2, signature.count - 1] {
+                var changed = signature
+                changed[offset] ^= 1
+                #expect(!isValid(changed, message, algorithm))
+            }
+            for changed in [Array(signature.dropLast()), signature + [0], [0] + signature, [UInt8](repeating: 0xFF, count: signature.count), [UInt8](repeating: 0, count: signature.count), []] {
+                #expect(!isValid(changed, message, algorithm))
+            }
         }
     }
 
@@ -218,6 +253,18 @@ struct CertificateNameTests {
         #expect(throws: CertificateError.hostNameMismatch) { _ = try HostIdentity(bytes.span.bytes).address == nil }
     }
 
+    /// The name a certificate is good for a host by, as it is written there.
+    @Test func shownNames() throws {
+        let root = TestAuthority(root: TestDER.name(common: "Root"))
+        let names: [(UInt8, [UInt8])] = [(0x81, Array("a.example.com".utf8)), (0x82, Array("*.Example.com".utf8)), (0x82, Array("a.example.com".utf8)), (0x82, Array("b.test".utf8)), (0x87, [192, 0, 2, 1])]
+        let certificate = root.server(TestDER.name(common: "c.test"), [TestDER.alternativeNames(names)]), parsed = try X509Certificate(derEncoded: certificate.span.bytes)
+        for (host, name) in [("a.example.com", "*.Example.com"), ("B.test", "b.test"), ("192.0.2.1", "192.0.2.1"), ("192.0.2.2", nil), ("c.test", nil), ("", nil)] as [(String, String?)] {
+            #expect(parsed.alternativeName(for: Array(host.utf8).span.bytes) == name, "\(host)")
+        }
+        let bare = root.server(TestDER.name(common: "c.test"), [TestDER.isAuthority]), other = try X509Certificate(derEncoded: bare.span.bytes)
+        #expect(other.alternativeName(for: Array("c.test".utf8).span.bytes) == nil)
+    }
+
     @Test func malformedNames() {
         let good = Self.element(0x82, Array("example.com".utf8))
         for value in [
@@ -232,7 +279,7 @@ struct CertificateNameTests {
 
     /// Checks a name against constraints: nil if it's allowed.
     private func constraint(
-        permitted: [(tag: UInt8, value: [UInt8])] = [], excluded: [(tag: UInt8, value: [UInt8])] = [], isCritical: Bool = true,
+        permitted: [(tag: UInt8, value: [UInt8])] = [], excluded: [(tag: UInt8, value: [UInt8])] = [],
         _ name: (tag: UInt8, value: [UInt8]), comparisons: Int = 100
     ) -> CertificateError? {
         var lists: [[UInt8]] = []
@@ -242,7 +289,7 @@ struct CertificateNameTests {
         let value = Self.list(0x30, lists), names = Self.names([name])
         var comparisons = comparisons
         do {
-            try NameConstraints(value.span.bytes, isCritical: isCritical).check(names: names.span.bytes, comparisons: &comparisons)
+            try NameConstraints(value.span.bytes).check(names: names.span.bytes, comparisons: &comparisons)
             return nil
         } catch {
             return error
@@ -288,8 +335,11 @@ struct CertificateNameTests {
 
     @Test func otherConstraints() {
         let name = (tag: UInt8(0x82), value: Array("example.com".utf8))
-        #expect(constraint(permitted: [(0x81, Array("example.com".utf8))], name) == .unsupportedCriticalExtension)
-        #expect(constraint(permitted: [(0x81, Array("example.com".utf8))], isCritical: false, name) == nil)
+        // One of another kind says nothing of it, whether it can be compared or not.
+        for tag in [0x81, 0x86, 0xA0, 0xA3, 0xA5, 0x88] as [UInt8] {
+            #expect(constraint(permitted: [(tag, Array("example.com".utf8))], name) == nil)
+            #expect(constraint(excluded: [(tag, Array("example.com".utf8))], name) == nil)
+        }
         #expect(constraint(permitted: [(0x82, Array("*.com".utf8))], name) == .malformed)
         #expect(constraint(permitted: [(0x82, Array("a..com".utf8))], name) == .malformed)
         #expect(constraint(permitted: [(0x89, [])], name) == .malformed)
@@ -304,14 +354,15 @@ struct CertificateNameTests {
         let constraints = Self.list(0x30, [Self.list(0xA0, addresses.map { Self.list(0x30, [Self.element($0.tag, $0.value)]) })])
         #expect(throws: CertificateError.nameConstraintViolation) {
             var comparisons = 250_000
-            try NameConstraints(constraints.span.bytes, isCritical: false).check(names: names.span.bytes, comparisons: &comparisons)
+            try NameConstraints(constraints.span.bytes).check(names: names.span.bytes, comparisons: &comparisons)
         }
-        // A minimum, which RFC 5280 doesn't allow.
-        let value: [UInt8] = Self.list(0x30, [Self.list(0xA0, [Self.list(0x30, [Self.element(0x82, []), [0x80, 0x01, 0x01]])])])
-        #expect(throws: CertificateError.malformed) {
+        // A minimum of 0, its default, written out; and what RFC 5280 doesn't allow: another one, and a maximum.
+        for (range, isTaken) in [([0x80, 1, 0], true), ([0x80, 1, 1], false), ([0x80, 2, 0, 0], false), ([0x80, 0], false), ([0x81, 1, 0], false), ([0x80, 1, 0, 0x81, 1, 1], false)] as [([UInt8], Bool)] {
+            let value: [UInt8] = Self.list(0x30, [Self.list(0xA0, [Self.list(0x30, [Self.element(0x82, []), range])])])
             let names = Self.names([name])
-            var comparisons = 10
-            try NameConstraints(value.span.bytes, isCritical: true).check(names: names.span.bytes, comparisons: &comparisons)
+            var comparisons = 10, error: CertificateError?
+            do { try NameConstraints(value.span.bytes).check(names: names.span.bytes, comparisons: &comparisons) } catch let failure { error = failure }
+            #expect(error == (isTaken ? nil : .malformed), "\(range)")
         }
     }
 }
@@ -440,7 +491,7 @@ struct HostileChainTests {
         #expect(verdict(longer, store) != nil)
     }
 
-    @Test(arguments: [("valid", 0), ("valid", 1), ("valid-name-permitted", 1), ("host-ipv6", 0)])
+    @Test(arguments: [("valid", 0), ("valid", 1), ("valid-name-permitted", 1), ("name-constraint-directory", 1), ("host-ipv6", 0)])
     func changed(name: String, index: Int) throws {
         try expectRefused(name, certificate: index, offsets: stride(from: index, to: 4096, by: 11), masks: [0x01])
     }

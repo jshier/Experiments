@@ -69,7 +69,7 @@ public enum X25519 {
         /// A random key from the system's secure generator.
         public init() {
             self = erasingDeadStack {
-                var generator = SystemRandomNumberGenerator()
+                var generator = SystemGenerator()
                 var bytes = InlineArray<32, UInt8>(repeating: 0)
                 randomFill(&bytes, count: 32, using: &generator)
                 return Self(words: X25519.words(bytes.span.bytes))

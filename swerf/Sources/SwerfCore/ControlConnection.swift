@@ -39,10 +39,10 @@ package final class SignalWatch {
     }
 
     /// Does what can take as long as it likes, and can't be told to stop: on a thread of its own, which is left behind when a signal comes first.
-    func perform<Result>(_ work: @escaping () -> Result) throws(TestFailure) -> Result {
+    func perform<Result: Sendable>(_ work: @escaping @Sendable () -> Result) throws(TestFailure) -> Result {
         guard queue != nil, let call = BlockingCall(work) else { return work() }
         _ = try wait(call.descriptor, for: POLLIN, until: .none)
-        return call.result!
+        return call.takeResult()!
     }
 
     /// Waits until something can be done with a descriptor.

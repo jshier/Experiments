@@ -1,6 +1,6 @@
 #!/bin/bash
-# Servers whose certificates are good, revoked, or can't be known to be either, for `--crlfile`'s tests (`mise run test`): brew's nginx, over TCP and QUIC, which
-# is an `https` proxy too. The name asked for chooses the certificate.
+# Servers whose certificates are good, revoked, or can't be known to be either, for `--crlfile`'s tests (`mise run test`), and some with odd names or for other uses, for those of
+# what's said of certificates: brew's nginx, over TCP and QUIC, which is an `https` proxy too. The name asked for chooses the certificate.
 # Usage: revocation DIRECTORY PORT. The directory gets everything it writes: `root.pem` is the root to trust, `*.crl` the revocation lists.
 set -euo pipefail
 mkdir -p "$1/temporary"
@@ -8,6 +8,7 @@ cd "$1"
 {
     printf '[req]\ndistinguished_name = dn\n[dn]\n[authority]\nbasicConstraints = critical, CA:TRUE\nsubjectKeyIdentifier = hash\nkeyUsage = critical, keyCertSign, cRLSign\n'
     printf '[silent]\nbasicConstraints = critical, CA:TRUE\nsubjectKeyIdentifier = hash\nkeyUsage = critical, keyCertSign\n'
+    printf '[enciphering]\nsubjectAltName = $ENV::NAMES\nkeyUsage = critical, keyEncipherment\n[issuing]\nsubjectAltName = $ENV::NAMES\nkeyUsage = critical, keyCertSign\n'
     printf '[server]\nsubjectAltName = $ENV::NAMES\n[list]\nauthorityKeyIdentifier = keyid\n[plain]\n'
     for authority in root middle revoked-middle silent-middle; do
         : > $authority.txt
@@ -19,11 +20,11 @@ cd "$1"
 } > cnf
 export NAMES=DNS:none.test
 
-key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1.key"; }
+key() { openssl genpkey ${KEY:--algorithm EC -pkeyopt ec_paramgen_curve:P-256} -out "$1.key"; }
 # issue NAME COMMON-NAME EXTENSIONS ISSUER [OPTION...]
 issue() {
     key "$1"
-    openssl req -config cnf -new -key "$1.key" -subj "/CN=$2" -out request
+    openssl req -config cnf -new -utf8 -key "$1.key" -subj "/CN=$2" -out request
     openssl x509 -req -in request -CA "$4.pem" -CAkey "$4.key" -extfile cnf -extensions "$3" -out "$1.pem" "${@:5}"
 }
 # list FILE ISSUER [OPTION...]
@@ -41,9 +42,12 @@ NAMES=DNS:revoked.test,DNS:revoked.localhost issue revoked revoked server middle
 NAMES=DNS:old.test issue old old server middle -not_before 20200101000000Z -not_after 20210101000000Z
 NAMES=DNS:below.test issue below below server revoked-middle -days 7
 NAMES=DNS:silent.test issue silent silent server silent-middle -days 7
+NAMES=DNS:other.test,DNS:*.odd.test issue odd 'odd/C=DE/O=Büro \+ Söhne GmbH/OU=a,b;c=d<e>/OU= blank first/OU=x+OU=y/emailAddress=a@odd.test' server middle -days 7
+KEY='-algorithm RSA -pkeyopt rsa_keygen_bits:2048' NAMES=DNS:enciphering.test issue enciphering enciphering enciphering middle -days 7
+NAMES=DNS:issuing.test issue issuing issuing issuing middle -days 7
 key self
 NAMES=DNS:self.test openssl req -config cnf -x509 -new -key self.key -subj "/CN=self" -extensions server -days 7 -out self.pem
-for name in good revoked old; do cat middle.pem >> $name.pem; done
+for name in good revoked old odd enciphering issuing; do cat middle.pem >> $name.pem; done
 cat revoked-middle.pem >> below.pem
 cat silent-middle.pem >> silent.pem
 
@@ -91,6 +95,7 @@ http {
   access_log off; client_body_temp_path $PWD/temporary; proxy_temp_path $PWD/temporary; fastcgi_temp_path $PWD/temporary;
   uwsgi_temp_path $PWD/temporary; scgi_temp_path $PWD/temporary;
   $(server good good default_server localhost) $(server revoked revoked) $(server old old) $(server below below) $(server silent silent) $(server self self)
+  $(server odd odd '' '*.odd.test') $(server enciphering enciphering) $(server issuing issuing)
   server { listen 127.0.0.1:$port ssl; listen [::1]:$port ssl; listen 127.0.0.1:$port quic; listen [::1]:$port quic; http2 on; server_name client.localhost; ssl_certificate $PWD/good.pem; ssl_certificate_key $PWD/good.key;
     ssl_verify_client optional_no_ca; return 200 "\$ssl_client_s_dn \$ssl_session_reused\n"; }
   server { listen 127.0.0.1:$((port + 1)) ssl default_server; server_name good.test; ssl_certificate $PWD/good.pem; ssl_certificate_key $PWD/good.key; location / { tunnel_pass; } }

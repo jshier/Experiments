@@ -24,7 +24,8 @@ public enum HTTPURLError: Error, Sendable, Hashable {
     case invalidIPv6
     /// The host has a character no host has, or ends with two dots.
     case invalidHost
-    /// The host has bytes above 0x7F: an internationalized name, which must be given in its `xn--` form.
+    /// The host has bytes above 0x7F: an internationalized name, which must be given in its `xn--` form, or read by who can make it that
+    /// (``HTTPURL/init(parsing:defaultScheme:options:asciiHost:)``).
     case internationalizedHost
     /// No host.
     case emptyHost
@@ -219,7 +220,9 @@ public extension HTTPURL {
     }
 
     /// Those of a URL's `bytes` from `start` to `end`, two of its layout's offsets.
-    @inlinable @inline(__always)
+    ///
+    /// (Unsafe, and every use of it: an unchecked sub-span. Safe: a URL's bytes and layout are made together, and never changed.)
+    @unsafe @inlinable @inline(__always)
     @_lifetime(copy bytes)
     internal static func part(_ bytes: RawSpan, _ start: UInt32, _ end: UInt32) -> RawSpan {
         assert(start <= end && Int(end) <= bytes.byteCount, "A URL's part outside it")
@@ -256,7 +259,7 @@ public extension HTTPURL {
     @inlinable
     var host: RawSpan {
         @_lifetime(borrow self)
-        get { Self.part(bytes, layout.hostStart, layout.hostEnd) }
+        get { unsafe Self.part(bytes, layout.hostStart, layout.hostEnd) }
     }
 
     /// The host's kind: `.registeredName`, `.ipv4`, or `.ipv6`.
@@ -283,7 +286,7 @@ public extension HTTPURL {
     @inlinable
     var path: RawSpan {
         @_lifetime(borrow self)
-        get { Self.part(bytes, layout.pathStart, layout.pathEnd) }
+        get { unsafe Self.part(bytes, layout.pathStart, layout.pathEnd) }
     }
 
     /// What follows `?`, if there's one.
@@ -292,7 +295,7 @@ public extension HTTPURL {
         @_lifetime(borrow self)
         get {
             guard layout.queryEnd > layout.pathEnd else { return nil }
-            return Self.part(bytes, layout.pathEnd &+ 1, layout.queryEnd)
+            return unsafe Self.part(bytes, layout.pathEnd &+ 1, layout.queryEnd)
         }
     }
 
@@ -327,7 +330,7 @@ public extension HTTPURL {
         @_lifetime(borrow self)
         get {
             guard layout.pathIsNormalized else { return nil }
-            return Self.part(bytes, layout.pathStart, layout.queryEnd)
+            return unsafe Self.part(bytes, layout.pathStart, layout.queryEnd)
         }
     }
 
@@ -350,7 +353,7 @@ public extension HTTPURL {
         @_lifetime(borrow self)
         get {
             guard layout.zoneStart == 0 else { return nil }
-            return Self.part(bytes, layout.authorityHostStart, port == scheme.defaultPort ? layout.authorityHostEnd : layout.pathStart)
+            return unsafe Self.part(bytes, layout.authorityHostStart, port == scheme.defaultPort ? layout.authorityHostEnd : layout.pathStart)
         }
     }
 
@@ -451,6 +454,21 @@ public extension HTTPURL {
         try self.init(parsing: text.utf8Span.span.bytes, defaultScheme: defaultScheme, options: options)
     }
 
+    /// The same with internationalized names, which someone else has to know: UTS 46's tables aren't here.
+    ///
+    /// - Parameter asciiHost: Asked only about a host with bytes above 0x7F, decoded if it was percent-encoded: its `xn--` form, or `nil` if it has
+    ///   none (``HTTPURLError/internationalizedHost``). What it says is the URL's host from then on, and read as any other: full-width digits may
+    ///   be an address, and a full-width `#` is refused.
+    init(parsing text: RawSpan, defaultScheme: Scheme? = .http, options: Options = [], asciiHost: (RawSpan) -> [UInt8]?) throws(HTTPURLError) {
+        do throws(HTTPURLError) {
+            try self.init(parsing: text, defaultScheme: defaultScheme, options: options)
+        } catch {
+            guard error == .internationalizedHost else { throw error }
+            let text = try Self.converting(text, needsSlash: defaultScheme != nil, asciiHost)
+            try self.init(parsing: text.span.bytes, defaultScheme: defaultScheme, options: options)
+        }
+    }
+
     /// What ``init(parsing:defaultScheme:options:)`` gives for any text.
     @inline(never)
     private static func normalizing(_ text: RawSpan, _ defaultScheme: Scheme?, _ options: Options) throws(HTTPURLError) -> HTTPURL {
@@ -493,6 +511,18 @@ public extension HTTPURL {
         }
         return resolvingPath(reference, options)
     }
+
+    /// The same with internationalized names, as ``init(parsing:defaultScheme:options:asciiHost:)`` has them.
+    func resolving(_ reference: RawSpan, options: Options = [], asciiHost: (RawSpan) -> [UInt8]?) throws(HTTPURLError) -> HTTPURL {
+        do throws(HTTPURLError) {
+            return try resolving(reference, options: options)
+        } catch {
+            guard error == .internationalizedHost else { throw error }
+            // (Bound first: without optimization, Swift 6.4 releases the unfinished result of a throwing call whose span is taken in the same expression.)
+            let reference = try Self.converting(reference, needsSlash: false, asciiHost)
+            return try resolving(reference.span.bytes, options: options)
+        }
+    }
 }
 
 extension HTTPURL {
@@ -529,6 +559,27 @@ extension HTTPURL {
         }
         guard 1...3 ~= slashes else { throw .invalidSlashes }
         return text.extracting(droppingFirst: slashes)
+    }
+
+    /// `text`, which was refused for its host alone, with what `asciiHost` makes of that in the host's place. (Apart from how others are read: they pay
+    /// nothing for it.)
+    static func converting(_ text: RawSpan, needsSlash: Bool, _ asciiHost: (RawSpan) -> [UInt8]?) throws(HTTPURLError) -> [UInt8] {
+        // The authority, as `normalizing` and `build` find it, and the host in it, as `writeAuthority` does.
+        let schemeCount = schemeByteCount(text, needsSlash: needsSlash)
+        var rest = schemeCount > 0 ? text.extracting(droppingFirst: schemeCount &+ 1) : text
+        if rest.byteCount > 0, rest.byte(at: 0) == 0x2F { rest = try afterSlashes(rest) }
+        let authority = rest.extracting(first: rest.firstByteOffset(where: endsAuthority) ?? rest.byteCount)
+        let userInfoCount = authority.firstByteOffset(where: { $0.matching(0x40) }).map { $0 &+ 1 } ?? 0
+        let hostAndPort = authority.extracting(droppingFirst: userInfoCount), start = text.byteCount &- rest.byteCount &+ userInfoCount
+        let host = hostAndPort.extracting(first: hostAndPort.firstByteOffset(where: { $0.matching(0x3A) }) ?? hostAndPort.byteCount)
+        let name = [UInt8](alignedByteCapacity: host.byteCount) { writer in
+            fitting { () throws(BytesError) in try HTTPPercentEncoding.decodeLeniently(host, to: &writer) }
+        }
+        guard let ascii = asciiHost(name.span.bytes) else { throw .internationalizedHost }
+        // (Nothing that would end the host, or be decoded again.)
+        guard !ascii.isEmpty else { throw .invalidHost }
+        try checkName(ascii.span.bytes)
+        return [UInt8](copying: text.extracting(first: start)) + ascii + [UInt8](copying: text.extracting(droppingFirst: start &+ host.byteCount))
     }
 
     /// Whether `text` has a control character, DEL, or (unless the options allow it) a space.

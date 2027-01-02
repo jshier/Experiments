@@ -167,9 +167,48 @@ import Testing
         return true
     }
 
+    /// For which each time it's asked is a second after the last.
+    private static func trustAfterSeconds() -> SharedTrust {
+        let time = Mutex<UInt64>(0)
+        return SharedTrust { time.withLock { time in
+            time += 1_000_000_000
+            return time
+        } }
+    }
+
+    /// Whether a file was replaced is asked once a second.
+    @Test func rootsWithinASecond() throws {
+        let directory = try TemporaryDirectory(prefix: "swurl"), host = Array("www.example.com".utf8), time = Mutex<UInt64>(1 << 40), trust = SharedTrust { time.withLock { $0 } }
+        defer { directory.remove() }
+        func contents(_ name: String, _ kind: String) throws -> Data { try Data(contentsOf: TestData.file(set: "tls-certificates", name: "\(name).\(kind).pem")) }
+        let chain = try X509Certificate.decodePEM([UInt8](contents("valid", "chain")).span.bytes), file = directory.url.appending(path: "roots.pem")
+        let right = try contents("valid", "store"), wrong = try contents("self-signed-trusted", "store")
+        var options = TLSOptions()
+        options.rootFiles = [Array(file.path(percentEncoded: false).utf8)]
+        func trusts() -> Bool { Self.trusts(trust, chain, host, options) }
+        try right.write(to: file)
+        #expect(trusts())
+        time.withLock { $0 += 999_999_999 }
+        try wrong.write(to: file)
+        #expect(trusts())
+        time.withLock { $0 += 1 }
+        #expect(!trusts())
+        // From then on: the next second begins when it was asked, or read.
+        time.withLock { $0 += 999_999_999 }
+        try right.write(to: file)
+        #expect(!trusts())
+        time.withLock { $0 += 1 }
+        #expect(trusts())
+        time.withLock { $0 += 1_000_000_000 }
+        #expect(trusts())
+        time.withLock { $0 += 999_999_999 }
+        try wrong.write(to: file)
+        #expect(trusts())
+    }
+
     /// Roots are read again when their file is another, or says something else; and a folder's when one comes or goes, or is written to.
     @Test func rootsReplaced() throws {
-        let directory = try TemporaryDirectory(prefix: "swurl"), host = Array("www.example.com".utf8), trust = ConnectionContext().trust
+        let directory = try TemporaryDirectory(prefix: "swurl"), host = Array("www.example.com".utf8), trust = Self.trustAfterSeconds()
         defer { directory.remove() }
         func contents(_ name: String, _ kind: String) throws -> Data { try Data(contentsOf: TestData.file(set: "tls-certificates", name: "\(name).\(kind).pem")) }
         let chain = try X509Certificate.decodePEM([UInt8](contents("valid", "chain")).span.bytes)
@@ -234,7 +273,7 @@ import Testing
 
     /// A pipe can be read once, so what it said counts for as long as it's there; not once it's gone, or another has its name.
     @Test(.timeLimit(.minutes(1))) func rootsFromPipes() throws {
-        let directory = try TemporaryDirectory(prefix: "swurl"), host = Array("www.example.com".utf8), trust = ConnectionContext().trust
+        let directory = try TemporaryDirectory(prefix: "swurl"), host = Array("www.example.com".utf8), trust = Self.trustAfterSeconds()
         defer { directory.remove() }
         func contents(_ name: String, _ kind: String) throws -> Data { try Data(contentsOf: TestData.file(set: "tls-certificates", name: "\(name).\(kind).pem")) }
         let chain = try X509Certificate.decodePEM([UInt8](contents("valid", "chain")).span.bytes), named = directory.url.appending(path: "pipe").path

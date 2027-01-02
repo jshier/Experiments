@@ -50,13 +50,13 @@ import Testing
         do {
             if testCase.type == "request" {
                 var parser = HTTP1RequestParser()
-                var version = HTTPVersion.http1_1
+                var version = HTTPVersion.http1_1, method: HTTPMethod?
                 while true {
                     switch try parser.next(in: bytes) {
-                    case let .requestLine(line): version = line.version
+                    case let .requestLine(line): (version, method) = (line.version, line.knownMethod)
                     case let .field(field): try framing.observe(field)
                     case let .end(length):
-                        do { _ = try framing.requestBody(version: version) } catch { return .framingError(error) }
+                        do { _ = try framing.requestBody(version: version, method: method) } catch { return .framingError(error) }
                         return .head(length)
                     case .needsMore: return .incomplete
                     }
@@ -108,6 +108,8 @@ import Testing
         "request/method: SOURCE request with ICE": "ICE isn't HTTP",
         "request/method: OPTIONS request with RTSP": "RTSP isn't HTTP",
         "request/method: ANNOUNCE request with RTSP": "RTSP isn't HTTP",
+        // A CONNECT has no body, and what a length would announce belongs to the tunnel: refused, as `requestBody(version:method:)` says. llhttp says `upgrade` and reads none.
+        "request/method: CONNECT with body": "CONNECT with a Content-Length",
         "request/sample: No HTTP version": "HTTP/0.9 isn't supported (RFC 9112 has no request line without a version)",
         "response/sample: RTSP response": "RTSP isn't HTTP",
         "response/sample: ICE response": "ICE isn't HTTP",

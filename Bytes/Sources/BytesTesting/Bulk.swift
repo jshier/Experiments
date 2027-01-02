@@ -37,3 +37,15 @@ public extension Trait where Self == ConditionTrait {
         .enabled(if: isOptimizedBuild, "optimized builds only: run with swift test -c release -Xswiftc -enable-testing")
     }
 }
+
+/// Whether this build has a sanitizer: `Tools/check --only asan,tsan` defines `SANITIZED` for all packages.
+#if SANITIZED
+public let isSanitizedBuild = true
+#else
+public let isSanitizedBuild = false
+#endif
+
+public extension Trait where Self == ConditionTrait {
+    /// Runs only without a sanitizer: for tests of a process's memory, as AddressSanitizer keeps what's freed for a while, to see who still uses it.
+    static var unsanitized: Self { .disabled(if: isSanitizedBuild, "a sanitizer's own memory would count") }
+}

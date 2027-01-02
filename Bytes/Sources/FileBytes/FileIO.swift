@@ -53,6 +53,17 @@ public enum FileIO {
         unsafe withPath(path) { unsafe systemOpen($0, flags | O_CLOEXEC, mode) }
     }
 
+    /// Sees to it that standard input, output, and errors are open: one that's closed leads to `/dev/null` from now on. For a program's first line: otherwise the first file or socket it
+    /// opens gets the number, and what it has to say goes there. (Whoever starts programs without them: daemons, `2>&-`.)
+    ///
+    /// They're for programs that this one starts, too.
+    public static func openStandardDescriptors() {
+        for descriptor in STDIN_FILENO...STDERR_FILENO where fcntl(descriptor, F_GETFD, 0) == -1 {
+            // Unsafe: C's string. Safe: a literal, which ends in a zero. (The lowest free number is this one: those below it are open.)
+            _ = unsafe systemOpen("/dev/null", descriptor == STDIN_FILENO ? O_RDONLY : O_WRONLY, 0)
+        }
+    }
+
     /// Whether there's something at `path` (at the end of its links).
     public static func exists(_ path: [UInt8]) -> Bool { status(path) != nil }
 

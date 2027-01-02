@@ -1,4 +1,5 @@
 import BytesSockets
+import BytesSocketsAsync
 import BytesTesting
 import BytesTestSupport
 import Darwin

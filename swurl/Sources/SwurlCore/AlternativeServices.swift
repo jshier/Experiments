@@ -2,12 +2,13 @@ internal import Bytes
 internal import Darwin
 internal import FileBytes
 internal import HTTPBytes
+internal import Synchronization
 
 /// `--alt-svc`: where else servers say they can be asked (`Alt-Svc`, RFC 7838), by curl 8.24's rules and in its file format. A server that has
 /// HTTP/3 says so this way, and is asked by it from the next request on.
 ///
-/// A class, and one command's, as ``StrictHosts`` is (hence `@unchecked`).
-public final class AlternativeServices: @unchecked Sendable, KeptContents {
+/// A class that any number of clients may share, as ``StrictHosts`` is.
+public final class AlternativeServices: Sendable, KeptContents {
     /// The versions of HTTP, by the names ALPN has for them.
     package enum Version: String, Sendable {
         case http1 = "h1", http2 = "h2", http3 = "h3"
@@ -23,7 +24,7 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
         package var version: Version, host: [UInt8], port: UInt16
     }
 
-    private struct Entry {
+    private struct Entry: Sendable {
         /// Who said so, and in which version: what a server says of itself over HTTP/1.1 it says to those who'd use that.
         var origin: Service
         var alternative: Service
@@ -32,8 +33,26 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
         var persists: Bool
     }
 
-    private var entries: [Entry] = [] { didSet { changeCount &+= 1 } }
-    public private(set) var changeCount = 0
+    private struct List: Sendable {
+        private(set) var entries: [Entry] = [] { didSet { changeCount &+= 1 } }
+        private(set) var changeCount = 0
+
+        mutating func removeExpired(_ now: Int) { if entries.contains(where: { $0.expires < now }) { entries.removeAll { $0.expires < now } } }
+
+        mutating func forget(_ origin: Service) {
+            entries.removeAll { $0.origin.port == origin.port && $0.origin.host.span.bytes.equalsIgnoringASCIICase(origin.host.span.bytes) }
+        }
+
+        mutating func add(_ entry: Entry) {
+            guard !entry.origin.host.isEmpty else { return }
+            // The oldest makes room.
+            if entries.count == maximumCount { entries.removeFirst() }
+            entries.append(entry)
+        }
+    }
+
+    private let list = Mutex(List())
+    public var changeCount: Int { list.withLock { $0.changeCount } }
     private static let maximumCount = 5000
     private static let maximumAge = 2 * 365 * 24 * 3600, usualAge = 24 * 3600
     private static let maximumHostByteCount = 2048, maximumDateByteCount = 17, maximumNameByteCount = 10, maximumLineByteCount = 4095
@@ -44,15 +63,17 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
 
     /// The alternative for the first of `versions` there's one for that speaks one of `allowed`.
     package func alternative(to host: RawSpan, _ port: UInt16, from versions: [Version], allowing allowed: [Version], now: Int = StrictHosts.now) -> Service? {
-        guard !entries.isEmpty else { return nil }
-        if entries.contains(where: { $0.expires < now }) { entries.removeAll { $0.expires < now } }
-        let host = HTTPHost.withoutTrailingDot(host)
-        for version in versions {
-            for entry in entries where entry.origin.version == version && entry.origin.port == port && allowed.contains(entry.alternative.version) {
-                if entry.origin.host.span.bytes.equalsIgnoringASCIICase(host) { return entry.alternative }
+        list.withLock { list in
+            guard !list.entries.isEmpty else { return nil }
+            list.removeExpired(now)
+            let host = HTTPHost.withoutTrailingDot(host)
+            for version in versions {
+                for entry in list.entries where entry.origin.version == version && entry.origin.port == port && allowed.contains(entry.alternative.version) {
+                    if entry.origin.host.span.bytes.equalsIgnoringASCIICase(host) { return entry.alternative }
+                }
             }
+            return nil
         }
-        return nil
     }
 
     // MARK: Learning
@@ -61,19 +82,22 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
     package func receive(_ field: RawSpan, host: RawSpan, port: UInt16, version: Version, now: Int = StrictHosts.now) {
         let origin = Service(version: version, host: [UInt8](copying: HTTPHost.withoutTrailingDot(host)), port: port)
         var text = Text([UInt8](copying: field)), start = text
-        if Self.isWord(Self.trimmed(start.word(until: ";")), "clear") { return forget(origin) }
-        var isFirst = true
+        if Self.isWord(Self.trimmed(start.word(until: ";")), "clear") { return list.withLock { $0.forget(origin) } }
+        var found: [Entry] = []
         while let name = text.word(until: "=") {
-            guard text.skip("="), let (host, port) = Self.destination(&text, origin) else { return }
+            guard text.skip("="), let (host, port) = Self.destination(&text, origin) else { break }
             var age = Self.usualAge, persists = false
             Self.readParameters(&text, &age, &persists)
             if let version = Version(Self.decoded(Self.trimmed(name))) {
-                // A field replaces what was said before.
-                if isFirst { forget(origin) }
-                isFirst = false
-                add(Entry(origin: origin, alternative: Service(version: version, host: host, port: port), expires: now + age, persists: persists))
+                found.append(Entry(origin: origin, alternative: Service(version: version, host: host, port: port), expires: now + age, persists: persists))
             }
-            guard text.skip(",") else { return }
+            guard text.skip(",") else { break }
+        }
+        guard !found.isEmpty else { return }
+        list.withLock { list in
+            // A field replaces what was said before.
+            list.forget(origin)
+            for entry in found { list.add(entry) }
         }
     }
 
@@ -149,7 +173,7 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
                   let expires = LooseDate.parse(date), now < expires else { continue }
             origin.host = [UInt8](copying: HTTPHost.withoutTrailingDot(origin.host.span.bytes))
             guard !origin.host.isEmpty else { continue }
-            add(Entry(origin: origin, alternative: alternative, expires: expires, persists: persists == 1))
+            list.withLock { $0.add(Entry(origin: origin, alternative: alternative, expires: expires, persists: persists == 1)) }
         }
     }
 
@@ -162,23 +186,10 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
             return "\(service.version.rawValue) \(IPAddress(ipv6: service.host.span.bytes) == nil ? host : "[\(host)]") \(service.port)"
         }
         var lines = "# Your alt-svc cache. https://curl.se/docs/alt-svc.html\n# This file was generated by libcurl! Edit at your own risk.\n"
-        for entry in entries {
+        for entry in list.withLock({ $0.entries }) {
             lines += "\(text(entry.origin)) \(text(entry.alternative)) \"\(UTCTime(entry.expires).spaced)\" \(entry.persists ? 1 : 0) 0\n"
         }
         return Array(lines.utf8)
-    }
-
-    // MARK: The list
-
-    private func forget(_ origin: Service) {
-        entries.removeAll { $0.origin.port == origin.port && $0.origin.host.span.bytes.equalsIgnoringASCIICase(origin.host.span.bytes) }
-    }
-
-    private func add(_ entry: Entry) {
-        guard !entry.origin.host.isEmpty else { return }
-        // The oldest makes room.
-        if entries.count == Self.maximumCount { entries.removeFirst() }
-        entries.append(entry)
     }
 
     // MARK: Words

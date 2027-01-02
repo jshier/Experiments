@@ -194,7 +194,7 @@ struct TLS12ResumptionTests {
         // Without the secret.
         changed = options
         changed.session?.master = TLS12MasterSecret([UInt8](repeating: 1, count: 48).span.bytes, suite: options.suite)
-        #expect(try handshake(changed, resuming(session)).error == .failed(.decryptError))
+        #expect(try handshake(changed, resuming(session)).error == .failed(.finished))
         // A session nobody offered: the ID repeated.
         var client = TLSClientHandshake(offering()), server = TLS12TestServer()
         let hello = client.takeOutput(at: .initial)

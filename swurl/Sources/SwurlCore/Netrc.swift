@@ -48,7 +48,7 @@ package enum Netrc {
         return SecretBytes(clearing: &kept)
     }
 
-    private static func withoutComments(_ text: [UInt8]) -> [UInt8] {
+    package static func withoutComments(_ text: [UInt8]) -> [UInt8] {
         var result: [UInt8] = []
         result.reserveCapacity(text.count + 1)
         for line in text.split(separator: 0x0A, omittingEmptySubsequences: false) where line.first(where: { $0 != 0x20 && $0 != 0x09 }) != UInt8(ascii: "#") {

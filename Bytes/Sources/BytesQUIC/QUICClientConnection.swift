@@ -310,7 +310,7 @@ public struct QUICClientConnection: ~Copyable {
     ///   - now: The time, in nanoseconds.
     /// - Precondition: At least one application protocol, which QUIC requires; datagram sizes of 1200 to 65,527 bytes.
     public init(_ tls: TLSClientConfiguration, _ configuration: QUICConfiguration = QUICConfiguration(), now: UInt64) {
-        var generator = SystemRandomNumberGenerator()
+        var generator = SystemGenerator()
         self.init(tls, configuration, now: now, using: &generator)
     }
 
@@ -455,7 +455,7 @@ public struct QUICClientConnection: ~Copyable {
     public mutating func rejectCertificate(_ alert: TLSAlert, now: UInt64) {
         guard state == .handshaking else { return }
         tls.rejectCertificate(alert)
-        fail(.tls(.failed(alert)), now: now)
+        fail(.tls(.failed(TLSFailure(alert, .certificateRefused))), now: now)
     }
 
     /// Sends what TLS has to say, and takes the keys it has made.

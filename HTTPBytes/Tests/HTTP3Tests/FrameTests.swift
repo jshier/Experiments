@@ -20,7 +20,10 @@ func describeAll(_ bytes: [UInt8], kind: HTTP3StreamKind, role: HTTP3Role? = nil
         var consumed = 0
         var needsMore = false
         do {
-            switch try parser.next(in: buffer.span.bytes, consumed: &consumed) {
+            var unread = buffer.span.bytes
+            let frame = try parser.next(in: &unread)
+            consumed = buffer.count - unread.byteCount
+            switch frame {
             case let .data(payload): described.append("DATA \(payload.byteCount)")
             case let .headers(section): described.append("HEADERS \(section.byteCount)")
             case let .cancelPush(id): described.append("CANCEL_PUSH \(id)")

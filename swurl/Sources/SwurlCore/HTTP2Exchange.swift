@@ -134,7 +134,7 @@ extension Client {
                 if !deadline.isNone, now() >= deadline.time { throw .socket(.timedOut) }
                 guard connection.hasWholeRecord || waitUntilReady(connection.descriptor, for: Int16(POLLIN), Deadline(time: 0)) != 0 else { continue }
             } else if isBlocked || waitsForSource {
-                let events = waitForUpload(connection, source: waitsForSource ? upload.sourceDescriptor : -1, Int16(POLLIN), isBlocked: isBlocked, options, deadline)
+                let events = waitForUpload(connection, source: waitsForSource ? upload.descriptorToWaitFor() : -1, Int16(POLLIN), isBlocked: isBlocked, options, deadline)
                 guard events.any else {
                     if !deadline.isNone, now() >= deadline.time { throw .socket(.timedOut) }
                     try watch(info, deadline, handler: &handler)

@@ -1,3 +1,4 @@
+import Bytes
 import BytesCrypto
 import BytesTesting
 import BytesTestSupport
@@ -191,6 +192,12 @@ func montgomeryOperands(_ n: [UInt64], random count: Int, _ generator: inout Spl
     func publicOperation(_ bits: Int) throws {
         try HostileRSA.checkPublicOperation(bits: bits, moduli: 6, exponents: [3])
     }
+
+    /// The keys that are apart, `RSA.LargePublicKey`: the smallest and the largest. (A modulus each, as the reference takes seconds for more: the bulk set has them.)
+    @Test(arguments: [4097, 8192])
+    func largePublicOperation(_ bits: Int) throws {
+        try HostileRSA.checkPublicOperation(bits: bits, moduli: 1, exponents: [3])
+    }
 }
 
 /// More random operands at every modulus, each product checked against the big numbers; the hostile moduli and
@@ -208,7 +215,7 @@ func montgomeryOperands(_ n: [UInt64], random count: Int, _ generator: inout Spl
         return sizes
     }()
 
-    @Test(arguments: hostileSizes)
+    @Test(arguments: hostileSizes + [4097, 4160, 4161, 4353, 6144, 6145, 8129, 8191, 8192])
     func hostilePublicOperation(_ bits: Int) throws {
         try HostileRSA.checkPublicOperation(bits: bits, moduli: 9, exponents: [3, 65537, 0x8000_0000_0001_0001])
     }
@@ -251,7 +258,7 @@ func montgomeryOperands(_ n: [UInt64], random count: Int, _ generator: inout Spl
 enum HostileRSA {
     static func limbCount(bits: Int) -> Int {
         let needed = (bits + 63) / 64
-        return [16, 24, 32, 48, 64].first { needed <= $0 }!
+        return [16, 24, 32, 48, 64, 128].first { needed <= $0 }!
     }
 
     /// R² mod n, R = 2^(64 · n.count), by the big numbers.
@@ -289,7 +296,8 @@ enum HostileRSA {
         case 24: run(InlineArray<24, UInt64>.self)
         case 32: run(InlineArray<32, UInt64>.self)
         case 48: run(InlineArray<48, UInt64>.self)
-        default: run(InlineArray<64, UInt64>.self)
+        case 64: run(InlineArray<64, UInt64>.self)
+        default: run(InlineArray<128, UInt64>.self)
         }
     }
 
@@ -385,11 +393,23 @@ enum HostileRSA {
             #expect(64 * significant - n[significant - 1].leadingZeroBitCount == bits)
             let modulusBytes = bytes(n, bits: bits), r2 = rSquared(n)
             for e in exponents {
-                let key = try RSA.PublicKey(modulus: modulusBytes.span.bytes, publicExponent: bytes([e], bits: 64 - e.leadingZeroBitCount).span.bytes)
-                for s in signatures(n, bits: bits, &generator) {
-                    let result = key.publicOperation(bytes(s, bits: bits).span.bytes)
-                    #expect(result == bytes(power(s, e, n, rSquared: r2), bits: bits), "\(bits) bits, modulus \(pattern), e = \(e)")
+                let exponent = bytes([e], bits: 64 - e.leadingZeroBitCount)
+                // (Made once: a key for each size there is.)
+                let raise: (RawSpan) -> [UInt8]?
+                if bits > RSA.PublicKey.maximumModulusBitCount {
+                    let key = try RSA.LargePublicKey(modulus: modulusBytes.span.bytes, publicExponent: exponent.span.bytes)
+                    raise = { signature in key.publicOperation(signature).map { [UInt8](copying: $0.span.bytes.extracting(first: key.modulusByteCount)) } }
+                } else {
+                    let key = try RSA.PublicKey(modulus: modulusBytes.span.bytes, publicExponent: exponent.span.bytes)
+                    raise = { key.publicOperation($0) }
                 }
+                for s in signatures(n, bits: bits, &generator) {
+                    let signature = bytes(s, bits: bits)
+                    #expect(raise(signature.span.bytes) == bytes(power(s, e, n, rSquared: r2), bits: bits), "\(bits) bits, modulus \(pattern), e = \(e)")
+                }
+                // n itself is none, nor is one that's a byte shorter or longer.
+                #expect(raise(modulusBytes.span.bytes) == nil)
+                for other in [Array(modulusBytes.dropFirst()), [0] + modulusBytes, []] { #expect(raise(other.span.bytes) == nil) }
             }
         }
     }

@@ -1,5 +1,6 @@
 import Benchmark
 import Bytes
+import BytesTestSupport
 import HTTPBytes
 import RawStructuredFieldValues
 
@@ -121,6 +122,24 @@ func referenceList(_ bytes: [UInt8]) -> Int {
     return total
 }
 
+/// A dictionary of `count` members, every tenth of whose keys comes twice.
+func manyMembers(_ count: Int, separator: String = ", ") -> [UInt8] {
+    Array((0..<count).map { "key\($0 % 10 == 9 ? $0 / 2 : $0)=\($0)" }.joined(separator: separator).utf8)
+}
+
+let writtenDictionary = Lazy { manyMembers(1_000) }
+let writtenItem = Lazy { Array("1;".utf8) + manyMembers(1_000, separator: ";") }
+let longDisposition = Lazy { Array("attachment".utf8) + (0..<1_000).flatMap { Array("; name\($0)=a".utf8) } }
+
+/// Writes a field from its parsed view; how many bytes that is.
+@inline(never)
+func rewrite(_ bytes: [UInt8], into output: inout [UInt8], _ write: (RawSpan, inout AlignedBytesWriter) throws(HTTPStructuredFieldError) -> Void) -> Int {
+    var span = output.mutableSpan
+    var writer = AlignedBytesWriter(&span)
+    do throws(HTTPStructuredFieldError) { try write(bytes.span.bytes, &writer) } catch { return -1 }
+    return writer.byteCount
+}
+
 func registerStructuredFieldBenchmarks() {
     func register(_ name: String, _ run: @escaping () -> Int) {
         // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
@@ -149,4 +168,29 @@ func registerStructuredFieldBenchmarks() {
             blackHole(walkHTTPBytesDictionary(dictionaryValue))
         }
     }
+
+    // Written again: a usual dictionary, and what a peer may send to take up time. (1,000 are what RFC 9651 wants to be taken.)
+    nonisolated(unsafe) var output = [UInt8](repeating: 0, count: 32 << 10)
+    registerCountedRows([
+        ("Structured Fields: 1,000 dictionaries (7 members) written", "StructuredFields_write_dictionaries", {
+            var total = 0
+            for _ in 0..<1_000 { total &+= rewrite(dictionaryValue, into: &output) { field, writer throws(HTTPStructuredFieldError) in try HTTPStructuredFieldEncoder.writeDictionary(HTTPStructuredDictionary(field), to: &writer) } }
+            return total
+        }),
+        ("Structured Fields: a dictionary of 1,000 members written", "StructuredFields_write_dictionary_of_1000", {
+            rewrite(writtenDictionary.value, into: &output) { field, writer throws(HTTPStructuredFieldError) in try HTTPStructuredFieldEncoder.writeDictionary(HTTPStructuredDictionary(field), to: &writer) }
+        }),
+        ("Structured Fields: 1,000 parameters written", "StructuredFields_write_1000_parameters", {
+            rewrite(writtenItem.value, into: &output) { field, writer throws(HTTPStructuredFieldError) in try HTTPStructuredFieldEncoder.write(HTTPStructuredItem(parsing: field), to: &writer) }
+        }),
+        ("Content-Disposition: 10 of 1,000 parameters", "FieldValues_dispositions_of_1000", {
+            let value = longDisposition.value
+            var total = 0
+            for _ in 0..<10 {
+                guard let disposition = try? HTTPContentDisposition(parsing: value.span.bytes) else { return -1 }
+                total &+= disposition.type.byteCount
+            }
+            return total
+        }),
+    ])
 }

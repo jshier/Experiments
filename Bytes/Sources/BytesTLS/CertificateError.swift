@@ -1,3 +1,5 @@
+public import BytesCrypto
+
 /// Why a certificate chain was refused.
 ///
 /// `description` is the sentence OpenSSL's `X509_verify_cert_error_string` has for the same problem where it has one, and
@@ -18,7 +20,7 @@ public enum CertificateError: Error, Hashable, Sendable, CaseIterable {
     case notYetValid
     /// No subject alternative name is the host's (common names aren't looked at).
     case hostNameMismatch
-    /// A critical extension, or a critical name constraint, that this verifier doesn't implement.
+    /// A critical extension that this verifier doesn't implement, or a name of a kind that's constrained and can't be compared.
     case unsupportedCriticalExtension
     /// A signature doesn't verify with its issuer's key.
     case signatureFailure
@@ -36,7 +38,7 @@ public enum CertificateError: Error, Hashable, Sendable, CaseIterable {
     case weakKey
     /// A signature over MD5, SHA-1, or SHA-224.
     case weakHash
-    /// A key or signature algorithm BytesCrypto doesn't verify with (Ed448, other curves, RSA over 4,096 bits).
+    /// A key or signature algorithm BytesCrypto doesn't verify with (Ed448, other curves, RSA over 8,192 bits).
     case unsupportedAlgorithm
     /// The path ends in a trusted certificate that isn't self-signed, and whose issuer isn't trusted: with revocation lists that's no end.
     case unableToGetIssuer
@@ -87,6 +89,18 @@ public enum CertificateError: Error, Hashable, Sendable, CaseIterable {
         case .hostNameMismatch: 62
         case .weakKey: 66
         case .weakHash: 68
+        }
+    }
+}
+
+public extension CertificateError {
+    /// What the server is told (``TLSClientConnection/rejectCertificate(_:)``).
+    var alert: TLSAlert {
+        switch self {
+        case .expired, .notYetValid: .certificateExpired
+        case .unableToGetLocalIssuer, .unableToGetIssuer, .selfSigned, .selfSignedInChain: .unknownCA
+        case .revoked: .certificateRevoked
+        default: .badCertificate
         }
     }
 }

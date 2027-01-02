@@ -846,7 +846,7 @@ with the real reason, in the place where read errors are handled anyway.
 
 **Deadlines are absolute times** on a clock that doesn't jump (`CLOCK_UPTIME_RAW`). A loop that waits five times for one
 answer passes the same deadline five times, and has nothing to subtract.
-<!-- src: Bytes/Sources/BytesSockets/EventQueue.swift, Deadline.swift, Clock.swift, SocketReadiness.swift; Bytes/Tests/BytesSocketsTests/EventQueueTests.swift; swurl/Sources/SwurlCore/ParallelClient.swift (connectionsByDescriptor, close) -->
+<!-- src: Bytes/Sources/BytesSockets/EventQueue.swift, Deadline.swift, Clock.swift; BytesSocketsAsync/SocketReadiness.swift; Bytes/Tests/BytesSocketsTests/EventQueueTests.swift; swurl/Sources/SwurlCore/ParallelClient.swift (connectionsByDescriptor, close) -->
 
 ### 4.8 Waiting for enough, not for any
 
@@ -1551,7 +1551,7 @@ WebSockets and WebTransport are different from a download: a program keeps one o
 send and receive on it at once. swurl's library has `AsyncWebSocket` and `AsyncWebTransport` for that, on Xcode's own
 toolchain. No task blocks a thread while it waits, and the work is done by whoever is there already.
 
-**One thread waits for all sockets.** `SocketReadiness`, in BytesSockets, has one kqueue and one thread for the whole
+**One thread waits for all sockets.** `SocketReadiness`, in BytesSocketsAsync, has one kqueue and one thread for the whole
 process. Each socket is added once, with `EV_CLEAR`, so an arrival is told once and nothing has to be asked for again. A
 task that finds nothing to read leaves its continuation in a list, and the thread resumes it when something comes.
 Deadlines and QUIC's timers are the timeout of the same `kevent`.
@@ -1563,7 +1563,7 @@ forward or removed in place and nothing stale is left behind. Everything that's 
 acted on, so a time set meanwhile waits for the next turn. In a trial of a heap on an M1 Max, 1,000 WebTransport
 sessions in use took 60% fewer instructions and 18% fewer cycles, and 400 took 41% and 12% fewer. With 100 there was no
 difference.
-<!-- src: BytesSockets DueTimes.swift, SocketReadiness.swift (look, expire); Writeups/Network-Survey-2026-12-28.md P2 (a probe's heap, before the final form) -->
+<!-- src: BytesSocketsAsync DueTimes.swift, SocketReadiness.swift (look, expire); Writeups/Network-Survey-2026-12-28.md P2 (a probe's heap, before the final form) -->
 
 **Whoever sends, sends.** A task takes the connection's lock, writes its frame or packet, makes the system call, and
 returns. There's no hop to another thread. In WebTransport, sends within 25 µs of each other are gathered: the first

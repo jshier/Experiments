@@ -117,7 +117,7 @@ folder, without which `notarize` refuses the app), and `Tools/release-cli TOOL b
 whoever links a generic function can copy it. The other kinds are for a package by itself: in a whole program half of their functions are inlined or not
 there, and patterns meet other modules' names.
 
-**`Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...|--changed|--since REV [--no-clients] [--list]`** — whether packages are right after a
+**`Tools/check [--quick] [--only tests,gates,thresholds,asan,tsan] [--workers N] [--jobs N] [--root DIR] PACKAGE...|--changed|--since REV [--no-clients] [--list]`** — whether packages are right after a
 change: name the changed one and its clients, or have `--changed` find them: every package with an uncommitted change (`--since REV`: or a committed one; Markdown alone is none),
 every one that uses it, directly or not, by the manifests as SwiftPM reads them (kept in the tools' cache by content; Unwrap's by its Xcode project), the thresholds of those that only
 measure with it (`PKG/Benchmarks`), and the changed tools' own checks. `--list` says which and why. It builds each package's tests (a warning of its own fails it, one of a package outside the repository doesn't), runs every test bundle of all of them in one pool,
@@ -131,7 +131,26 @@ still in it at the end, which is listed and removed, its disk images detached fi
 Tools/check HTTPBytes swurl                     # everything
 Tools/check --changed --quick                   # what changed and all that uses it, without thresholds
 Tools/check --quick --root ~/Scratch/work.noindex/bytes Bytes   # no thresholds, in a clone
+Tools/check --only asan,tsan                    # the sanitizers, for all that Tools/sanitizers.tsv has
 ```
+
+**The parts `asan` and `tsan`** run only when they're named: the tests of the packages in `Tools/sanitizers.tsv` (package, sanitizer, test targets; comments say why others aren't
+there) with AddressSanitizer and ThreadSanitizer, in build folders of their own (`.build-asan`, `.build-tsan`). Without a PACKAGE they take all that the list has. The first
+builds took six minutes on a busy M3 Ultra, and what they built runs in under two.
+Run them after a change to unsafe code, locks, threads, or who owns a socket, and before a release. What they need, that `swift test --sanitize=…` alone doesn't say:
+- A report fails its bundle, when all of its tests passed too, and is counted in the line; the first lines of it are shown, the rest is in the log.
+- `SANITIZED` is defined; BytesTesting's `isSanitizedBuild` says so to a test whose thousands of turns take a minute this way (it takes fewer), its `.unsanitized` leaves out one that measures
+  the process's memory, and `.ownThreads`' limits are four times as long. A test that fails for a second of real time is wrong: compare
+  with what else would have woken it (`WebTransportEndTests.serverSpeaksFirst`).
+- ThreadSanitizer takes an `inout` of a value without a size (`SystemRandomNumberGenerator`, an empty `~Copyable` struct) for a change of whatever is at that address: it reports races
+  that aren't there, and crashes. Such a value gets a stored byte; random numbers come from BytesCrypto's `SystemGenerator`.
+- `Tools/lib/thread-sanitizer.txt` has what isn't a race of ours, with the reasons: the empty array that all empty arrays share, and a continuation resumed before its task has
+  suspended. Both are Swift's own library's, which isn't built with the sanitizer; nothing else goes in there without having been reproduced without our code.
+- AddressSanitizer's tests are built in release. In debug `BytesTests` took five and a half minutes instead of 16 seconds, QUIC's
+  weren't done by then, and JSON's ended in the middle without a word (its deep nesting, most likely: in release it passes).
+- The library of a sanitizer has to be loaded first (`DYLD_INSERT_LIBRARIES`), which `swiftpm-testing-helper` doesn't by itself, and by the processes of exit tests as well (`strip_env=0`,
+  or they abort); `handle_sigtrap=0` leaves a trap one for who expects it; `replace_intrin=0` gets AddressSanitizer past a defect of Swift Testing's (LESSONS.md: look for
+  `replace_intrin`); ThreadSanitizer's build needs `-disable-llvm-verify` for BytesCompression.
 
 **`Tools/remarks FILE.swift [-- swiftc args]` / `Tools/remarks --target PKG TARGET`** — optimization remarks
 from Swift's own LLVM: loops vectorized (with width) or not and why ("Cannot vectorize early exit loop" =
@@ -367,7 +386,8 @@ operation runs in a process of its own, on a thread of its own; the secret, and 
 found is the operation's doing. Then all writable resident memory is searched for the secret's 8-byte words, and those of what's derived from it (round keys, traffic secrets, HMAC
 states). Rows of operation, phase (`connected`, where a connection's own keys are `held`, and `over`), secret, place (`stack`, `heap`, `other`), and words. Exit 1 for anything left on
 the heap; `--strict` counts the stack too; `--addresses` says how far from the stack's end each word is, which is how deep `erasingDeadStack(depth:)` has to go. macOS only, and in
-release: a debug build copies more. It can't see registers, or fewer than eight bytes in a row.
+release: a debug build copies more. It can't see registers, or fewer than eight bytes in a row. The search is a library, `BytesSecretScan`, for the programs of other packages' own
+operations: a `ScannedOperation` prepares the secrets in one process and runs with them in another. swurl's is `mise run scan` (credentials in requests, in `Benchmarks/Sources/CredentialScan`).
 
 **`Tools/runtime-count [--break SYM[@MODULE]]... [--who SYM=REG]... [--timeout S] -- PROGRAM ARGS`** — LLDB breakpoints
 that count and continue: `swift_task_switch@libswift_Concurrency.dylib` (executor hops), `swift_allocObject`,
@@ -483,7 +503,8 @@ records, and leaves out the libraries nothing uses;
 command-line tool's release, as `mise run release COMMAND` in its package. `build` runs the package's `build` task and
 keeps, in `~/Scratch/cli-release.noindex/TOOL-VERSION`, the stripped program, its dSYM, swurl's completions, and an unsigned
 zip; it fails on a path of this machine in the program, a library that isn't macOS's, or another minimum macOS than the
-cask's. The version and build number are literals in each package's `Version.swift`, the only place; `version` (`mise run version`) prints or
+cask's. Everything is checked on the program as it's signed later, with the Hardened Runtime and the entitlements of `Tools/lib/hardened-process.entitlements`: a heap that keeps types apart and stops at a
+double free, and dyld's own state read-only (macOS's Enhanced Security; no change to the program, none to its launch). The version and build number are literals in each package's `Version.swift`, the only place; `version` (`mise run version`) prints or
 raises them as Unwrap's task does, and `build` fails if `TOOL --version` says anything else. The rest takes the newest version in that folder, so it can be copied to the Mac that
 signs. `notarize` signs with a Developer ID Application certificate from the keychain
 (Unwrap's cloud-managed one never gets there), and a bare program can't be
@@ -1078,6 +1099,9 @@ Script gotchas met on this machine:
   `--list` names the targets, `--time 600 --all` is a good night's start, `--sanitize thread --all --parallel` looks for races (those of Swift's own runtime are passed over, with a note), `--replay FILE` runs a
   finding again and prints its stack. Findings stay in `~/Scratch/fuzz.noindex/TARGET`; a fixed one's input becomes a test that makes it, never a file of the fuzzer's.
   A seed repeats a run exactly with one worker and a target on one thread. A new format gets a target: `Fuzzing/Sources/FuzzTargets`, with seeds under 48 KB from `TestData` or made there.
+  What needs a package's own types is a library of that package, which doesn't import the fuzzer: functions from an input to what's wrong, or `nil`, with seeds beside them
+  (Bytes' `BytesFuzzing`: a TLS and a QUIC server that the input writes, its signatures and seals made right afterwards; swurl's `SwurlFuzzing`: cookies, HSTS, `Alt-Svc`, DNS,
+  `.netrc`, `-K`).
   Workers run under `sandbox-exec`: no network, and writes only in the run's folder. A new clone needs `Fuzzing/.swiftpm/configuration/mirrors.json`, as NativeArchives has it.
 - **Where a new expensive test goes:** large inputs, corpora, every capacity/size/vector, thousands of mutations go in a
   `@Suite(.bulk) struct XxxBulkTests` (the trait is Bytes' `BytesTesting` product, which every package uses) sharing

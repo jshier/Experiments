@@ -18,7 +18,7 @@
 #           Version.swift, has a path of this machine in it, needs a library that isn't macOS's, or needs another macOS
 #           than the cask says. (The folder can be copied to another Mac, for the rest to be done there: the newest version
 #           in DIR is what the other commands take.)
-# notarize  Signs the program (Developer ID, Hardened Runtime, a secure timestamp) and makes TOOL-VERSION.zip, the file to
+# notarize  Signs the program (Developer ID, Hardened Runtime, the entitlements for a hardened heap, a secure timestamp) and makes TOOL-VERSION.zip, the file to
 #           distribute; submits it to Apple, waits, and checks the ticket online. (A bare program can't have one
 #           stapled: Gatekeeper asks Apple the first time it runs.)
 # cask      Writes the version, that zip's SHA-256, and where it's downloaded from into the tap's Casks/TOOL.rb.
@@ -81,6 +81,14 @@ source_version() {
         $v = $1 if /^\s*package static let version = "(\d+\.\d+\.\d+)"\s*$/;
         $b = $1 if /^\s*package static let build = "([1-9]\d*)"\s*$/;
         END { defined $v && defined $b or exit 1; print "$v\t$b\n" }' "$file" || fail "$file doesn't have a version and a build number"
+}
+
+# sign_program PROGRAM CODESIGN_ARGS...: with the Hardened Runtime, and a heap and a dyld that are harder to misuse (macOS's Enhanced Security, by entitlements alone: nothing of the
+# program changes, nor what its launch costs). None of them needs a provisioning profile.
+sign_program() {
+    local program="$1"
+    shift
+    codesign --force --options runtime --entitlements "$TOOLS_DIR/lib/hardened-process.entitlements" "$@" "$program"
 }
 
 # The version a program says it is: the second word of `--version` ("swurl 1.0.0 (1) …").
@@ -214,8 +222,8 @@ build() {
     mkdir -p "$dir"
     dsymutil "$built" -o "$dir/$tool.dSYM"
     strip -o "$dir/$tool" "$built" 2> "$SCRATCH/strip.txt" || { cat "$SCRATCH/strip.txt" >&2; fail "couldn't strip $built"; }
-    # (Stripping undoes the linker's signature, without which nothing runs here.)
-    codesign --force --sign - "$dir/$tool" 2> /dev/null
+    # (Stripping undoes the linker's signature, without which nothing runs here. As it will be signed, but by nobody: what's checked from here on runs with the same protections.)
+    sign_program "$dir/$tool" --sign - 2> /dev/null || fail "couldn't sign $dir/$tool"
     [[ "$(dwarfdump --uuid "$dir/$tool" | cut -d' ' -f2)" == "$(dwarfdump --uuid "$dir/$tool.dSYM" | cut -d' ' -f2)" ]] || fail "$dir/$tool.dSYM isn't the program's"
     check_program "$dir/$tool"
     "$dir/$tool" --help > /dev/null || fail "$tool --help fails"
@@ -269,7 +277,7 @@ notarize() {
     [[ -n "$identity" ]] || die "no Developer ID Application certificate in the keychain: make one in Xcode, Settings, Accounts, Manage Certificates (Tools/release-cli --help)"
     xcrun notarytool history --keychain-profile "$profile" > /dev/null 2>&1 ||
         die "the keychain profile \"$profile\" doesn't work: xcrun notarytool store-credentials $profile --apple-id APPLE_ID --team-id TEAM"
-    codesign --force --options runtime --timestamp --identifier "com.jonshier.$tool" --sign "$identity" "$dir/$tool" || fail "couldn't sign $dir/$tool"
+    sign_program "$dir/$tool" --timestamp --identifier "com.jonshier.$tool" --sign "$identity" || fail "couldn't sign $dir/$tool"
     codesign --verify --strict "$dir/$tool" || fail "$dir/$tool's signature isn't valid"
     # (With the Hardened Runtime on now.)
     [[ "$(version_of "$dir/$tool")" == "$version" ]] || fail "$dir/$tool doesn't run signed"

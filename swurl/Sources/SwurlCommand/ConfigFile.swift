@@ -24,13 +24,13 @@ package enum ConfigFile {
             func isSeparator(_ byte: UInt8) -> Bool { !hasDash && (byte == UInt8(ascii: "=") || byte == UInt8(ascii: ":")) }
             let option = rest.prefix { !$0.isASCIIWhitespace && !isSeparator($0) }
             rest = rest[option.endIndex...].drop { $0.isASCIIBlank || isSeparator($0) }
-            var line = Line(number: number, option: String(decoding: option, as: UTF8.self))
+            var line = Line(number: number, option: CommandLineText.string(option))
             if rest.first == UInt8(ascii: "\"") {
-                line.value = String(decoding: unquoted(rest.dropFirst()), as: UTF8.self)
+                line.value = CommandLineText.string(unquoted(rest.dropFirst()))
             } else {
                 line.startsWithSingleQuote = rest.first == UInt8(ascii: "'")
                 let value = rest.prefix { !$0.isASCIIWhitespace }
-                if !value.isEmpty { line.value = String(decoding: value, as: UTF8.self) }
+                if !value.isEmpty { line.value = CommandLineText.string(value) }
                 let next = rest[value.endIndex...].dropFirst().drop(while: \.isASCIIBlank).first
                 line.hasMore = next.map { $0 != 0x0D && $0 != UInt8(ascii: "#") } ?? false
             }

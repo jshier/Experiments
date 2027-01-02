@@ -180,6 +180,29 @@ func encodeBody(_ body: [UInt8], encoder: inout HTTPContentEncoder, output: inou
     }) ?? -1
 }
 
+/// 1,000 events as an API streams them: a name, an ID, and a line of JSON, 250 bytes.
+let eventStream = Lazy { () -> [UInt8] in
+    var stream: [UInt8] = []
+    for index in 0..<1_000 {
+        stream += Array("event: content_delta\nid: \(index)\ndata: {\"index\":\(index),\"text\":\"".utf8) + [UInt8](repeating: 0x61, count: 180) + Array("\"}\n\n".utf8)
+    }
+    return stream
+}
+
+/// How many events are in a stream that comes in pieces of `size` bytes.
+@inline(never)
+func readEvents(_ stream: [UInt8], piecesOf size: Int) -> Int {
+    var parser = ServerSentEventParser(), count = 0, start = 0
+    while start < stream.count {
+        var piece = stream.span.bytes.extracting(start..<min(start + size, stream.count))
+        start += size
+        do throws(HTTPPayloadError) {
+            while let event = try parser.next(in: &piece) { count &+= event.data.isEmpty ? 0 : 1 }
+        } catch { return -1 }
+    }
+    return count
+}
+
 func registerPayloadBenchmarks() {
     nonisolated(unsafe) var output = [UInt8](repeating: 0, count: 64 << 10)
     func register(_ name: String, _ run: @escaping () -> Int) {
@@ -286,6 +309,16 @@ func registerPayloadBenchmarks() {
         for _ in benchmark.scaledIterations {
             body.reset()
             blackHole(decodeBody(message, body: &body, output: &output))
+        }
+    }
+    // Each event is a text of its own: an allocation.
+    registerCountedRows([("Server-sent events: 1,000 of 250 B, 16 KB at a time", "ServerSentEvents_1000", { readEvents(eventStream.value, piecesOf: 16 << 10) })])
+    // (In pieces, the instructions of one program differed by 1.5% between processes: they're no gate.)
+    for (name, configuration) in [("Server-sent events: 1,000 of 250 B, 100 B at a time", Benchmark.defaultConfiguration), ("Allocations:ServerSentEvents_1000_in_pieces", zeroAllocations)] {
+        Benchmark(name, configuration: configuration) { benchmark in
+            for _ in benchmark.scaledIterations { blackHole(readEvents(eventStream.value, piecesOf: 100)) }
+        } setup: {
+            precondition(readEvents(eventStream.value, piecesOf: 100) == 1_000)
         }
     }
 }

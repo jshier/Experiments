@@ -98,10 +98,13 @@ struct ClientHarness: ~Copyable {
     /// - Returns: Whether the connection goes on.
     private mutating func readEvents() -> Bool {
         while true {
-            var consumed = 0
+            var consumed = 0, needsMore = false
             if releases { connection.releaseMemory() }
             do {
-                switch try connection.next(in: buffer.unread, consumed: &consumed) {
+                var unread = buffer.unread
+                let event = try connection.next(in: &unread)
+                consumed = buffer.unreadByteCount - unread.byteCount
+                switch event {
                 case let .head(stream, status): events.note("\(stream.rawValue) \(status.code)")
                 case let .field(stream, field): events.note("\(stream.rawValue) \(Self.text(field.name)): \(Self.text(field.value))")
                 case let .headEnd(stream, head):
@@ -111,9 +114,7 @@ struct ClientHarness: ~Copyable {
                 case let .end(stream): events.note("\(stream.rawValue) end")
                 case let .reset(stream, reset): events.note("\(stream.rawValue) reset \(reset.cause) \(reset.code)\(reset.isUnprocessed ? " unprocessed" : "")")
                 case let .goingAway(last, code, debug): events.note("going away \(last.rawValue) \(code) \(Self.text(debug))")
-                case .needsMore:
-                    buffer.consume(consumed)
-                    return true
+                case .needsMore: needsMore = true
                 }
             } catch {
                 events.note("failed \(error.code)")
@@ -121,6 +122,7 @@ struct ClientHarness: ~Copyable {
                 return false
             }
             buffer.consume(consumed)
+            if needsMore { return true }
         }
     }
 

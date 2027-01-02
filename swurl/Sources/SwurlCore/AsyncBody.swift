@@ -1,4 +1,5 @@
 public import Bytes
+internal import BytesWaiting
 internal import Synchronization
 
 /// A request's body written by tasks, as fast as the server takes it: what isn't sent yet waits in a buffer, and ``write(_:)`` waits for room there.
@@ -11,17 +12,27 @@ internal import Synchronization
 /// body.finish()
 /// ```
 ///
+/// (A sequence that gives the pieces is a body itself: ``RequestBody/pieces(_:byteCount:)``.)
+///
 /// It's one request's, and can't be sent twice: a redirect that asks for the body again after some of it was sent is an error, and so is a kept connection that turns out to be closed after
 /// some of it was taken.
 public final class AsyncBody: BodySource {
     /// Why nothing more can be written.
-    public enum Failure: Error {
+    public enum Failure: Error, CustomStringConvertible {
         /// The request is over, or its answer came without all of the body being needed: a refusal, for instance. Its response, or its error, says why.
         case notWanted
         /// The task was cancelled. (The request fails: nobody knows how much of the bytes it has.)
         case cancelled
         /// ``AsyncBody/finish()`` or ``AsyncBody/fail(_:)`` was called.
         case finished
+
+        public var description: String {
+            switch self {
+            case .notWanted: "The request doesn't need its body any more: its response, or its error, says why"
+            case .cancelled: "The task that wrote the request's body was cancelled"
+            case .finished: "The request's body was ended before"
+            }
+        }
     }
 
     private struct State: ~Copyable {
@@ -30,15 +41,19 @@ public final class AsyncBody: BodySource {
         var isFinished = false, isEnded = false
         var failure: any Error?
         /// Tasks that wait for room, first come first.
-        var writers: [(number: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        var writers = WaiterQueue<Writer>()
         var nextNumber = 0
+    }
 
-        /// Those that can go on.
-        mutating func takeWriters() -> [CheckedContinuation<Void, Never>] {
-            guard !writers.isEmpty else { return [] }
-            defer { writers = [] }
-            return writers.map(\.continuation)
-        }
+    private struct Writer: ~Copyable {
+        let number: Int, continuation: Continuation<Void, Never>
+    }
+
+    /// What leaves the lock: tasks are resumed without it.
+    private struct Woken: ~Copyable {
+        var writers = WaiterQueue<Writer>()
+
+        consuming func resume() { while let writer = writers.popFirst() { writer.continuation.resume() } }
     }
 
     private let state: Mutex<State>
@@ -59,6 +74,11 @@ public final class AsyncBody: BodySource {
     public func write(_ bytes: RawSpan) async throws(Failure) {
         var written = 0
         while true {
+            // (Though there may be room: with a fast server there always is, and the task would never hear of it.)
+            if Task.isCancelled {
+                fail(CancellationError())
+                throw .cancelled
+            }
             let (count, waker, failure) = state.withLock { state -> (Int, BodyWaker?, Failure?) in
                 if state.isEnded { return (0, nil, .notWanted) }
                 if state.isFinished || state.failure != nil { return (0, nil, .finished) }
@@ -76,10 +96,6 @@ public final class AsyncBody: BodySource {
             written &+= count
             if written == bytes.byteCount { return }
             await waitForRoom()
-            if Task.isCancelled {
-                fail(CancellationError())
-                throw .cancelled
-            }
         }
     }
 
@@ -93,18 +109,14 @@ public final class AsyncBody: BodySource {
             return state.nextNumber
         }
         await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let waits = state.withLock { state in
-                    // (Cancelled before this: the handler has found nobody.)
-                    guard state.buffer.unreadByteCount >= capacity, !state.isEnded, !state.isFinished, state.failure == nil, !Task.isCancelled else { return false }
-                    state.writers.append((number, continuation))
-                    return true
-                }
-                if !waits { continuation.resume() }
+            await wait(in: state) { state, continuation -> Void? in
+                // (Cancelled before this: the handler has found nobody.)
+                guard state.buffer.unreadByteCount >= capacity, !state.isEnded, !state.isFinished, state.failure == nil, !Task.isCancelled else { return () }
+                state.writers.append(Writer(number: number, continuation: continuation.take()!))
+                return nil
             }
         } onCancel: {
-            let writer = state.withLock { state in state.writers.firstIndex { $0.number == number }.map { state.writers.remove(at: $0).continuation } }
-            writer?.resume()
+            if let writer = state.withLock({ $0.writers.removeFirst { $0.number == number } }) { writer.continuation.resume() }
         }
     }
 
@@ -115,30 +127,32 @@ public final class AsyncBody: BodySource {
     public func fail(_ error: any Error) { end(error) }
 
     private func end(_ error: any Error?) {
-        let (waker, writers) = state.withLock { state -> (BodyWaker?, [CheckedContinuation<Void, Never>]) in
-            guard !state.isEnded, !state.isFinished, state.failure == nil else { return (nil, []) }
+        var waker: BodyWaker?
+        let woken = state.withLock { state in
+            guard !state.isEnded, !state.isFinished, state.failure == nil else { return Woken() }
             if let error { state.failure = error } else { state.isFinished = true }
-            return (state.waker, state.takeWriters())
+            waker = state.waker
+            return Woken(writers: state.writers.removeAll())
         }
         waker?.wake()
-        for writer in writers { writer.resume() }
+        woken.resume()
     }
 
     // MARK: Being read
 
     public func read(into bytes: inout OutputRawSpan) throws(BodySourceFailure) -> BodySourceState {
-        let (result, writers) = state.withLock { state -> (Result<BodySourceState, BodySourceFailure>, [CheckedContinuation<Void, Never>]) in
-            if let failure = state.failure { return (.failure(BodySourceFailure(failure)), []) }
+        var result = BodySourceState.notYet
+        let woken = try state.withLock { state throws(BodySourceFailure) in
+            if let failure = state.failure { throw BodySourceFailure(failure) }
             let count = min(bytes.freeCapacity, state.buffer.unreadByteCount)
             bytes.append(copying: state.buffer.unread.extracting(first: count))
             state.buffer.consume(count)
-            let isEmpty = state.buffer.isEmpty
+            result = !state.buffer.isEmpty ? .more : state.isFinished ? .end : .notYet
             // (Not for every byte: a writer that's woken has half of the buffer to fill.)
-            let writers = state.buffer.unreadByteCount <= capacity / 2 ? state.takeWriters() : []
-            return (.success(!isEmpty ? .more : state.isFinished ? .end : .notYet), writers)
+            return state.buffer.unreadByteCount <= capacity / 2 ? Woken(writers: state.writers.removeAll()) : Woken()
         }
-        for writer in writers { writer.resume() }
-        return try result.get()
+        woken.resume()
+        return result
     }
 
     public func rewind() -> Bool { false }
@@ -152,11 +166,78 @@ public final class AsyncBody: BodySource {
     }
 
     public func didEnd() {
-        let writers = state.withLock { state in
+        let woken = state.withLock { state in
             state.isEnded = true
             state.buffer = ByteBuffer(capacity: 0)
-            return state.takeWriters()
+            return Woken(writers: state.writers.removeAll())
         }
-        for writer in writers { writer.resume() }
+        woken.resume()
+    }
+}
+
+// MARK: - From a sequence
+
+public extension RequestBody {
+    /// The pieces of a sequence, as it gives them: what a stream of events or another response's body has is sent on without all of it ever being in memory.
+    ///
+    /// ```swift
+    /// options.request.body = .pieces(otherResponse.body)
+    /// ```
+    ///
+    /// A task reads the sequence, as fast as the server takes it. It's started once the request can send something, with the priority of who calls this, and cancelled when the request is over. An
+    /// error that the sequence throws is the request's (``TransferError/underlying``). It can't be sent twice: see ``AsyncBody``.
+    ///
+    /// - Parameter byteCount: How many bytes they have together, if that's known; without it they're sent in chunks.
+    static func pieces<Pieces: AsyncSequence & Sendable>(_ pieces: Pieces, byteCount: Int? = nil) -> RequestBody where Pieces.Element == [UInt8] {
+        .source(PiecesBody(Task.currentPriority) { body in
+            do {
+                for try await piece in pieces {
+                    do throws(AsyncBody.Failure) { try await body.write(piece.span.bytes) } catch { return }
+                }
+                body.finish()
+            } catch { body.fail(error) }
+        }, byteCount: byteCount)
+    }
+}
+
+/// An ``AsyncBody`` that a task of its own writes.
+///
+/// (What it writes is a closure's, which knows the sequence: this needn't be generic.)
+private final class PiecesBody: BodySource {
+    typealias Write = @Sendable (AsyncBody) async -> Void
+
+    private struct State {
+        /// Until the task has it.
+        var write: Write?
+        var task: Task<Void, Never>?
+    }
+
+    private let body = AsyncBody(), priority: TaskPriority
+    private let state: Mutex<State>
+
+    init(_ priority: TaskPriority, _ write: @escaping Write) {
+        self.priority = priority
+        state = Mutex(State(write: write))
+    }
+
+    func read(into bytes: inout OutputRawSpan) throws(BodySourceFailure) -> BodySourceState {
+        // (Not before: a request may be given up before it's made, and the sequence would have been read for nobody.)
+        state.withLock { state in
+            guard let write = state.write.take() else { return }
+            state.task = Task(priority: priority) { [body] in await write(body) }
+        }
+        return try body.read(into: &bytes)
+    }
+
+    func rewind() -> Bool { false }
+    func attach(_ wake: BodyWaker) -> Bool { body.attach(wake) }
+
+    func didEnd() {
+        body.didEnd()
+        let task = state.withLock { state in
+            state.write = nil
+            return state.task.take()
+        }
+        task?.cancel()
     }
 }

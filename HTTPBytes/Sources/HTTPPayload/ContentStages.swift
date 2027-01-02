@@ -32,12 +32,8 @@ extension HTTPContentDecoder: ResettableByteTransform {
     /// Prepares to decode another body with the same codings, keeping the codecs and buffers (a pipeline reused per
     /// message); ``reset(applied:then:)`` changes the codings.
     public mutating func reset() {
-        let then: HTTPContentCoding? = switch first {
-        case let .some(stage): stage.coding
-        case .none: nil
-        }
         do throws(HTTPPayloadError) {
-            try reset(applied: last.coding, then: then)
+            try reset(codings)
         } catch {
             preconditionFailure("the decoder's own codings, decoded before: \(error)")
         }

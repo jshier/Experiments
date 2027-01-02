@@ -164,8 +164,10 @@ struct ClientHarness: ~Copyable {
                 }
                 if releases { connection.releaseMemory() }
                 do {
-                    switch try connection.next(in: bytes.span.bytes.extracting(droppingFirst: start), isFinished: ended.contains(stream), on: HTTP3StreamID(stream),
-                                               consumed: &consumed) {
+                    var rest = bytes.span.bytes.extracting(droppingFirst: start)
+                    let event = try connection.next(in: &rest, isFinished: ended.contains(stream), on: HTTP3StreamID(stream))
+                    consumed = bytes.count - start - rest.byteCount
+                    switch event {
                     case let .head(stream, status): events.note("\(stream.rawValue) \(status.code)")
                     case let .field(stream, field): events.note("\(stream.rawValue) \(text(field.name)): \(text(field.value))")
                     case let .headEnd(stream, head):

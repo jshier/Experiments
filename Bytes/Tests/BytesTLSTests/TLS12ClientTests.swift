@@ -172,7 +172,7 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
         let error: TLSClientError?
         var configuration = offering()
 
-        init(_ description: String, _ options: TLS12TestServer.Options, _ alert: TLSAlert?) {
+        init(_ description: String, _ options: TLS12TestServer.Options, _ alert: TLSFailure?) {
             (testDescription, self.options, error) = (description, options, alert.map { .failed($0) })
         }
 
@@ -199,13 +199,13 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
         let older = offering(.tls1_2, .tls1_2)
         return [
             Rule("as it should be", .init(), nil),
-            Rule("downgraded from TLS 1.3", suffix(1), .illegalParameter),
-            Rule("downgraded from TLS 1.2", suffix(0), .illegalParameter),
+            Rule("downgraded from TLS 1.3", suffix(1), .downgrade),
+            Rule("downgraded from TLS 1.2", suffix(0), .downgrade),
             Rule("a mark that isn't one", suffix(2), nil),
-            Rule("downgraded, and an older version", editing(.serverHello, suffix(0)) { $0[1] = 2 }, .illegalParameter),
+            Rule("downgraded, and an older version", editing(.serverHello, suffix(0)) { $0[1] = 2 }, .downgrade),
             // A server with TLS 1.3 says so to a client that offers 1.2 only: rightly.
             Rule("TLS 1.3's mark, not offered", suffix(1), error: nil, older),
-            Rule("TLS 1.1's mark, 1.3 not offered", suffix(0), error: .failed(.illegalParameter), older),
+            Rule("TLS 1.1's mark, 1.3 not offered", suffix(0), error: .failed(.downgrade), older),
             Rule("TLS 1.3 chosen, not offered", extensions([(43, [3, 4]), secure]), error: .failed(.unsupportedExtension), older),
             Rule("TLS 1.1", change(1, 2), error: .unsupportedServerVersion),
             Rule("SSL 3", change(1, 0), error: .unsupportedServerVersion),
@@ -230,10 +230,10 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
             Rule("TLS_DHE_RSA_WITH_AES_128_GCM_SHA256", suite(0x00, 0x9E), .illegalParameter),
             Rule("TLS_NULL_WITH_NULL_NULL", suite(0, 0), .illegalParameter),
             Rule("TLS_AES_128_GCM_SHA256", suite(0x13, 0x01), .illegalParameter),
-            Rule("no extensions", editing(.serverHello) { $0.removeSubrange(serverHelloExtensions...) }, .handshakeFailure),
-            Rule("no secure renegotiation", extensions([(23, [])]), .handshakeFailure),
-            Rule("renegotiation_info of a renegotiation", extensions([(0xFF01, [1, 9])]), .handshakeFailure),
-            Rule("renegotiation_info empty", extensions([(0xFF01, [])]), .handshakeFailure),
+            Rule("no extensions", editing(.serverHello) { $0.removeSubrange(serverHelloExtensions...) }, .insecureRenegotiation),
+            Rule("no secure renegotiation", extensions([(23, [])]), .insecureRenegotiation),
+            Rule("renegotiation_info of a renegotiation", extensions([(0xFF01, [1, 9])]), .insecureRenegotiation),
+            Rule("renegotiation_info empty", extensions([(0xFF01, [])]), .insecureRenegotiation),
             Rule("renegotiation_info twice", extensions([secure, secure]), .illegalParameter),
             Rule("extended_master_secret with contents", extensions([secure, (23, [0])]), .decodeError),
             Rule("server_name acknowledged", extensions([secure, (0, []), (23, [])]), nil),
@@ -290,24 +290,24 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
             }, .badCertificate),
             Rule("not a certificate", certificate { $0 += [0, 0, 2, 0x30, 0] }, .badCertificate),
             Rule("bytes after the certificates", editing(.certificate) { $0.append(0) }, .decodeError),
-            Rule("an RSA certificate for an ECDSA suite", rsaCertificate, .illegalParameter),
-            Rule("an ECDSA certificate for an RSA suite", ecdsaCertificate, .illegalParameter),
-            Rule("explicit curve parameters", exchange { $0[0] = 1 }, .illegalParameter),
-            Rule("a group not offered", exchange { $0[2] = 0x19 }, .illegalParameter),
-            Rule("the hybrid group, TLS 1.3's", exchange { $0.replaceSubrange(1..<3, with: [0x11, 0xEC]) }, .illegalParameter),
-            Rule("a key of another group's length", exchange { $0[2] = 0x17 }, .illegalParameter),
-            Rule("an empty key", exchange { $0.replaceSubrange(3..<36, with: [0]) }, .illegalParameter),
+            Rule("an RSA certificate for an ECDSA suite", rsaCertificate, .signatureAlgorithm),
+            Rule("an ECDSA certificate for an RSA suite", ecdsaCertificate, .signatureAlgorithm),
+            Rule("explicit curve parameters", exchange { $0[0] = 1 }, .keyExchange),
+            Rule("a group not offered", exchange { $0[2] = 0x19 }, .keyExchange),
+            Rule("the hybrid group, TLS 1.3's", exchange { $0.replaceSubrange(1..<3, with: [0x11, 0xEC]) }, .keyExchange),
+            Rule("a key of another group's length", exchange { $0[2] = 0x17 }, .keyExchange),
+            Rule("an empty key", exchange { $0.replaceSubrange(3..<36, with: [0]) }, .keyExchange),
             Rule("another key than the one signed", exchange { $0[10] ^= 1 }, .decryptError),
             Rule("a wrong signature", exchange { $0[$0.count - 1] ^= 1 }, .decryptError),
             Rule("an empty signature", exchange { $0.replaceSubrange(38..., with: [0, 0]) }, .decryptError),
             Rule("no signature", exchange { $0.removeSubrange(36...) }, .decodeError),
             Rule("bytes after the signature", exchange { $0.append(0) }, .decodeError),
             Rule("another hash than the one signed with", exchange { $0[36] = 5 }, .decryptError),
-            Rule("ECDSA with SHA-1", exchange { $0.replaceSubrange(36..<38, with: [2, 3]) }, .illegalParameter),
-            Rule("RSA's scheme for an ECDSA key", exchange { $0.replaceSubrange(36..<38, with: [8, 4]) }, .illegalParameter),
-            Rule("ECDSA's scheme for an RSA key", exchange(rsa) { $0.replaceSubrange(36..<38, with: [4, 3]) }, .illegalParameter),
+            Rule("ECDSA with SHA-1", exchange { $0.replaceSubrange(36..<38, with: [2, 3]) }, .signatureAlgorithm),
+            Rule("RSA's scheme for an ECDSA key", exchange { $0.replaceSubrange(36..<38, with: [8, 4]) }, .signatureAlgorithm),
+            Rule("ECDSA's scheme for an RSA key", exchange(rsa) { $0.replaceSubrange(36..<38, with: [4, 3]) }, .signatureAlgorithm),
             Rule("PKCS #1's scheme for a PSS signature", exchange(rsa) { $0.replaceSubrange(36..<38, with: [4, 1]) }, .decryptError),
-            Rule("RSA with SHA-1", exchange(rsa) { $0.replaceSubrange(36..<38, with: [2, 1]) }, .illegalParameter),
+            Rule("RSA with SHA-1", exchange(rsa) { $0.replaceSubrange(36..<38, with: [2, 1]) }, .signatureAlgorithm),
             Rule("a compressed point's form", exchange(p256) { $0[4] = 2 }, .decryptError),
             Rule("CertificateRequest", request([1, 64, 0, 2, 4, 3, 0, 0]), nil),
             Rule("CertificateRequest without types", request([0, 0, 2, 4, 3, 0, 0]), .decodeError),
@@ -316,7 +316,7 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
             Rule("CertificateRequest with an empty name", request([1, 64, 0, 2, 4, 3, 0, 2, 0, 0]), .decodeError),
             Rule("CertificateRequest cut", request([1, 64, 0, 2, 4, 3, 0]), .decodeError),
             Rule("ServerHelloDone with contents", editing(.serverHelloDone) { $0.append(0) }, .decodeError),
-            Rule("a wrong Finished", editing(.finished) { $0[0] ^= 1 }, .decryptError),
+            Rule("a wrong Finished", editing(.finished) { $0[0] ^= 1 }, .finished),
             Rule("a short Finished", editing(.finished) { $0.removeLast() }, .decodeError),
             Rule("a long Finished", editing(.finished) { $0.append(0) }, .decodeError),
             Rule("an empty Finished", editing(.finished) { $0 = [] }, .decodeError),
@@ -335,7 +335,7 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
             var client = makeClient(), server = TLS12TestServer()
             try client.receive(server.serverHello(for: client.takeOutput(at: .initial)) + server.certificate(), at: .initial)
             let message = server.serverKeyExchange(parameters: [3, 0, UInt8(group.rawValue), UInt8(key.count)] + key)
-            #expect(throws: TLSClientError.failed(.illegalParameter)) { try client.receive(message, at: .initial) }
+            #expect(throws: TLSClientError.failed(.keyExchange)) { try client.receive(message, at: .initial) }
         }
     }
 
@@ -362,7 +362,7 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
         #expect(client.status == .failed && !client.expectsChangeCipherSpec)
         #expect(client.takeOutput(at: .initial).isEmpty)
         #expect(client.takeOutput(at: .handshake).isEmpty)
-        #expect(throws: TLSClientError.failed(.unknownCA)) { try client.receive([20], at: .handshake) }
+        #expect(throws: TLSClientError.failed(TLSFailure(.unknownCA))) { try client.receive([20], at: .handshake) }
     }
 
     // MARK: Order
@@ -405,7 +405,7 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
                 continue
             }
             try client.acceptCertificate()
-            #expect(throws: TLSClientError.failed(.decryptError)) { try client.receive(messages[5].bytes, at: .handshake) }
+            #expect(throws: TLSClientError.failed(.finished)) { try client.receive(messages[5].bytes, at: .handshake) }
         }
         #expect(orders.count == 119 + 10)
     }
@@ -776,7 +776,7 @@ private func connect(_ peer: inout Peer, recordLimit: UInt64? = nil) throws -> T
             (TestRecords.plain(.handshake, [20]) + good, .unexpectedMessage),
             (good + TestRecords.plain(.handshake, [20, 0, 0, 12] + [UInt8](repeating: 0, count: 12)), .badRecordMAC),
             (good + [23, 3, 3, 0, 40], .unexpectedMessage),
-        ] as [([UInt8], TLSAlert)] {
+        ] as [([UInt8], TLSFailure)] {
             var client = makeConnection(), peer = Peer()
             _ = try client.take(peer.answer(client.written()))
             var flight = try client.written()
@@ -784,7 +784,7 @@ private func connect(_ peer: inout Peer, recordLimit: UInt64? = nil) throws -> T
             #expect(throws: TLSClientError.failed(alert), "\(bytes)") { _ = try client.take(bytes) }
             // The alert under this side's keys, which have been in use since its Finished.
             var written = try client.written([9])
-            try peer.reading!.expect(.alert, [2, alert.rawValue], in: &written)
+            try peer.reading!.expect(.alert, [2, alert.alert.rawValue], in: &written)
             #expect(written.isEmpty)
         }
     }

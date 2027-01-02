@@ -1,0 +1,11 @@
+# What ThreadSanitizer reports that's no race of ours (TSAN_OPTIONS=suppressions=FILE), for `Tools/check --only tsan`: both are in Swift's own library, which isn't built
+# with it, so that it doesn't see what orders them. Both were seen without any code of ours. (Tools/fuzz passes over the same two: Supervisor.isTheRuntimes.)
+#
+# All empty arrays share one object. `Array(unsafeUninitializedCapacity: 0)` and `append(addingCapacity: 0)` write the count that it has already, 0, into it, while
+# another thread reads the count of its own empty array. Only that one address is meant, by its symbol: a race in an array of ours is at another.
+race:_swiftEmptyArrayStorage
+# A task that's resumed before it has suspended goes on at once, and the next wait, in the same memory, comes "at the same time" as the end of the last one's
+# `resume(returning:)`. Only accesses that `resume` itself makes are meant (race_top), not what its callers do.
+race_top:Continuation<>.resume<>(returning:)
+# (The same by another name, as the compiler makes it for a continuation that returns nothing.)
+race_top:Continuation<>.resume(returning:)

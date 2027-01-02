@@ -11,7 +11,7 @@ check() { if [[ "$2" == "$3" ]]; then echo "ok: $1"; else echo "FAIL: $1: got '$
 
 mkdir -p "$work/repo/Tools/lib" "$work/repo/swing/.build/release" "$work/repo/swing/Sources/SwingCommand" "$work/bin" "$work/tap/Casks" "$work/brew/Library/Homebrew"
 cp "$tools/release-cli" "$work/repo/Tools/"
-cp "$tools/lib/common.sh" "$work/repo/Tools/lib/"
+cp "$tools/lib/common.sh" "$tools/lib/hardened-process.entitlements" "$work/repo/Tools/lib/"
 printf '#!/bin/bash\n' > "$work/bin/mise"
 printf '#!/bin/bash\n[[ "$1" != --repository ]] || echo "%s"\n' "$work/brew" > "$work/bin/brew"
 # The gates: pass, unless there's a file that says not to, and keep what they were asked.
@@ -69,6 +69,8 @@ check "build" "$?" 0
 check "the gates of every package in it, and the program's" "$(grep -cE "/swing --dependencies --program .*/swing/.build/release/swing$" "$work/gates-asked")" 1
 check "what's there" "$(cd "$work/out/swing-1.2.3" && echo *)" "swing swing-1.2.3-unsigned.zip swing.dSYM"
 check "the zip" "$(zipinfo -1 "$work/out/swing-1.2.3/swing-1.2.3-unsigned.zip")" swing
+check "signed as it will be: the Hardened Runtime" "$(codesign -dv "$work/out/swing-1.2.3/swing" 2>&1 | grep -c "flags=.*runtime")" 1
+check "and the hardened heap" "$(codesign -d --entitlements - --xml "$work/out/swing-1.2.3/swing" 2> /dev/null | plutil -extract "com\\.apple\\.security\\.hardened-process\\.hardened-heap" raw -)" true
 run cask --dry-run
 check "cask, dry" "$?" 0
 cmp -s "$work/tap/Casks/swing.rb" "$work/swing.rb"

@@ -103,6 +103,6 @@ struct ConnectionRace: ~Copyable {
         let descriptor = connected
         connected = -1
         if deadline.isNone { SocketOptions.setNonblocking(descriptor, false) }
-        return Connection(descriptor: descriptor, isNonblocking: !deadline.isNone, route: route)
+        return Connection(descriptor: descriptor, isNonblocking: !deadline.isNone, route: route, terms: options.terms)
     }
 }

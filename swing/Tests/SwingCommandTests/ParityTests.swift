@@ -105,6 +105,18 @@ struct ParityTests {
         #expect(result.output == "PING 127.0.0.1 (127.0.0.1): 56 data bytes\n" && result.exitCode == 0)
     }
 
+    /// Started without standard output, it doesn't take its socket for it.
+    @Test(.timeLimit(.minutes(1))) func `no output at all`() throws {
+        let program = try Program("/bin/sh", ["-c", "exec '\(#require(Self.swing))' 127.0.0.1 >&-"])
+        var kinds: [Int32: Int32] = [:]
+        // (The shell has none of its own.)
+        while !kinds.values.contains(PROX_FDTYPE_SOCKET) { kinds = OpenSockets.kinds(in: program.identifier) }
+        #expect(kinds[STDOUT_FILENO] == PROX_FDTYPE_VNODE)
+        // (Which it may not be ready for yet: then it just ends.)
+        program.send(SIGINT)
+        _ = program.finish()
+    }
+
     /// An output that has been set not to block, and is full: what's written waits, signals are taken, and nothing is lost.
     @Test func `an output that doesn't block`() throws {
         let script = #"""

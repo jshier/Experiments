@@ -23,6 +23,14 @@ public enum OpenSockets {
         }
     }
 
+    /// What each descriptor of a program is, by its number: `PROX_FDTYPE_VNODE` for a file, `PROX_FDTYPE_SOCKET`, `PROX_FDTYPE_KQUEUE`, …
+    public static func kinds(in process: Int32) -> [Int32: Int32] {
+        var entries = [proc_fdinfo](repeating: proc_fdinfo(), count: 4096)
+        // Unsafe: the system writes one entry for each. Safe: it's told how many bytes there are, and says how many it wrote.
+        let byteCount = entries.withUnsafeMutableBytes { unsafe proc_pidinfo(process, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+        return Dictionary(uniqueKeysWithValues: entries.prefix(max(Int(byteCount), 0) / MemoryLayout<proc_fdinfo>.stride).map { ($0.proc_fd, Int32($0.proc_fdtype)) })
+    }
+
     private static func port(_ descriptor: Int32, _ name: (Int32, UnsafeMutablePointer<sockaddr>?, UnsafeMutablePointer<socklen_t>?) -> Int32) -> UInt16? {
         var storage = sockaddr_storage(), byteCount = socklen_t(MemoryLayout<sockaddr_storage>.size)
         return withUnsafeMutableBytes(of: &storage) { bytes in

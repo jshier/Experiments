@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Testing
 
@@ -166,7 +167,7 @@ import Testing
 
     /// Many at once, and again after they're gone, with small blocks made in between that stay: glibc's malloc takes the second round from
     /// the heap, below them (on other threads than the main one, as here, from about 64 of 1 MB on).
-    @Test func manyBuffersMemoryGoesBackEveryTime() async {
+    @Test(.unsanitized) func manyBuffersMemoryGoesBackEveryTime() async {
         await #expect(processExitsWith: .success) {
             let page = [UInt8](repeating: 1, count: 64 << 10), count = 128, size = 1 << 20
             var small: [[UInt8]] = []

@@ -62,11 +62,12 @@ public enum HTTPPayloadError: Error, Sendable, Hashable {
     /// `Content-Encoding` names a coding this module doesn't decode (a server answers 415), or the coded bytes use a
     /// part of the coding its decoder doesn't do (a zstd frame needing a dictionary).
     case unsupportedCoding
-    /// More than two codings applied in turn.
+    /// More than five codings applied in turn.
     case tooManyCodings
     /// The coded bytes are malformed, or end before the stream does.
     case malformed
-    /// The decoded body would pass the decoder's limit: a decompression bomb, or a body larger than allowed.
+    /// The decoded body would pass the decoder's limit: a decompression bomb, or a body larger than allowed. Or a server-sent event is larger than that
+    /// (``ServerSentEventParser``).
     case tooLarge
     /// The output had no room.
     case outOfRoom
@@ -93,6 +94,9 @@ struct ContentDecodingStage: ~Copyable {
 
     /// At an end after which no more data may come: the body's data must end here.
     @inlinable var isClosed: Bool { finished && !continuesAfterEnd }
+
+    /// Whether the body may end here: one without a coding may anywhere.
+    var mayEnd: Bool { finished || coding == .identity }
 
     @inlinable
     init(_ coding: HTTPContentCoding) throws(HTTPPayloadError) {
@@ -156,7 +160,7 @@ struct ContentDecodingStage: ~Copyable {
 
 /// A body's content codings undone, as the bytes arrive (RFC 9110 §8.4): `Content-Encoding` lists the codings in the
 /// order they were applied, so they're decoded in reverse. One coding decodes straight from the input into the output;
-/// two (rare: `Content-Encoding: gzip, br`) decode through a 64 KiB buffer made once.
+/// of several (rare: `Content-Encoding: gzip, br`), up to five, each decodes into a 64 KiB buffer that the next reads from.
 ///
 /// ```swift
 /// var decoder = try HTTPContentDecoder(contentEncoding: fields.firstValue(of: .contentEncoding)!)
@@ -165,7 +169,7 @@ struct ContentDecodingStage: ~Copyable {
 /// ```
 ///
 /// Decoders are those of BytesCompression (no zlib or Compression framework): DEFLATE, Brotli, Zstandard. A limit on the
-/// decoded size guards against decompression bombs (a few KB that decode to gigabytes).
+/// decoded size guards against decompression bombs (a few KB that decode to gigabytes, perhaps only between two codings).
 ///
 /// Input may arrive in any pieces, each passed once: a body's pieces aren't contiguous (chunked data between size
 /// lines), so bytes a codec can't use yet (a symbol cut by a piece's end) are kept in a carry buffer, made the first
@@ -179,10 +183,10 @@ public struct HTTPContentDecoder: ~Copyable {
     public let maximumDecodedByteCount: Int
     /// Decoded bytes so far.
     public private(set) var decodedByteCount = 0
-    @usableFromInline var last: ContentDecodingStage
-    @usableFromInline var first: ContentDecodingStage?
-    /// For two codings: the outer coding's output, waiting for the inner coding's decoder (64 KiB, made once).
-    @usableFromInline var middle: ByteBuffer?
+    /// The coding applied first, so undone last.
+    @usableFromInline var stage: ContentDecodingStage
+    /// The one applied after it, if there is one.
+    @usableFromInline var outer: OuterCoding?
     /// Input a codec left unconsumed at the end of a piece, kept for the next piece (made the first time it's needed).
     @usableFromInline var carry: ByteBuffer?
     /// The carry buffer's size: twice the most unconsumed input any codec here needs before it can make progress
@@ -197,33 +201,52 @@ public struct HTTPContentDecoder: ~Copyable {
         return 2 &* Swift.max(brotli, Swift.max(deflate, zstd))
     }
 
-    @inlinable static var middleCapacity: Int { 64 << 10 }
+    /// The most codings that are undone in turn: curl's limit.
+    static var maximumCodingCount: Int { 5 }
 
     /// A decoder for `contentEncoding`, a `Content-Encoding` field value (a comma-separated list of codings).
     ///
     /// - Throws: ``HTTPPayloadError/unsupportedCoding`` for a coding this module doesn't decode,
-    ///   ``HTTPPayloadError/tooManyCodings`` for more than two (not counting `identity`).
+    ///   ``HTTPPayloadError/tooManyCodings`` for more than five (not counting `identity`).
     public init(contentEncoding: RawSpan, maximumDecodedByteCount: Int = 1 << 30) throws(HTTPPayloadError) {
-        let (coding, then) = try Self.codings(contentEncoding)
-        try self.init(applied: coding, then: then, maximumDecodedByteCount: maximumDecodedByteCount)
+        try self.init(Self.codings(contentEncoding), maximumDecodedByteCount)
     }
 
-    /// The codings a `Content-Encoding` value lists, in the order applied (`identity` left out).
-    @usableFromInline
-    static func codings(_ contentEncoding: RawSpan) throws(HTTPPayloadError) -> (HTTPContentCoding, HTTPContentCoding?) {
-        var codings: InlineArray<2, HTTPContentCoding> = .init(repeating: .identity)
-        var count = 0
+    /// The codings a `Content-Encoding` value lists, in the order applied (`identity` left out), and how many: of the rest nothing is said.
+    private static func codings(_ contentEncoding: RawSpan) throws(HTTPPayloadError) -> Codings {
+        var codings = Codings(names: .init(repeating: .identity), count: 0)
         var unsupported = false, tooMany = false
         HTTPList.forEachElement(of: contentEncoding) { token in
             guard let coding = HTTPContentCoding(token: token) else { unsupported = true; return }
             guard coding != .identity else { return }
-            guard count < 2 else { tooMany = true; return }
-            codings[count] = coding
-            count &+= 1
+            guard codings.count < maximumCodingCount else { tooMany = true; return }
+            codings.names[codings.count] = coding
+            codings.count &+= 1
         }
         if unsupported { throw .unsupportedCoding }
         if tooMany { throw .tooManyCodings }
-        return (count == 0 ? .identity : codings[0], count == 2 ? codings[1] : nil)
+        return codings
+    }
+
+    /// (``maximumCodingCount`` of them at most.)
+    typealias Codings = (names: InlineArray<5, HTTPContentCoding>, count: Int)
+
+    private static func codings(_ coding: HTTPContentCoding, _ then: HTTPContentCoding?) -> Codings {
+        var codings = Codings(names: .init(repeating: .identity), count: 1)
+        codings.names[0] = coding
+        if let then { (codings.names[1], codings.count) = (then, 2) }
+        return codings
+    }
+
+    /// Those in use.
+    var codings: Codings {
+        var codings = Self.codings(stage.coding, nil), next = outer
+        while let coding = next {
+            codings.names[codings.count] = coding.coding
+            codings.count &+= 1
+            next = coding.outer
+        }
+        return codings
     }
 
     /// Prepares to decode another body (the next message on a connection), coded as `contentEncoding` says, keeping the
@@ -232,47 +255,57 @@ public struct HTTPContentDecoder: ~Copyable {
     /// - Throws: As ``init(contentEncoding:maximumDecodedByteCount:)``; the decoder is then unusable until a reset
     ///   succeeds.
     public mutating func reset(contentEncoding: RawSpan) throws(HTTPPayloadError) {
-        let (coding, then) = try Self.codings(contentEncoding)
-        try reset(applied: coding, then: then)
+        try reset(Self.codings(contentEncoding))
     }
 
     /// Prepares to decode another body coded with `coding`, then (if not `nil`) with `then`, keeping the codecs and
     /// buffers made for earlier bodies.
     public mutating func reset(applied coding: HTTPContentCoding, then: HTTPContentCoding? = nil) throws(HTTPPayloadError) {
+        try reset(Self.codings(coding, then))
+    }
+
+    mutating func reset(_ codings: Codings) throws(HTTPPayloadError) {
         decodedByteCount = 0
         carry?.removeAll()
-        middle?.removeAll()
-        if let then {
-            try last.reset(coding)
-            if first == nil { first = try ContentDecodingStage(then) } else { try first!.reset(then) }
-            if middle == nil { middle = ByteBuffer(capacity: Self.middleCapacity) }
-        } else {
-            first = nil
-            try last.reset(coding)
-        }
+        try stage.reset(codings.names[0])
+        // (Compared first: nearly every body has one coding, and the decoder had none around it before.)
+        if codings.count > 1 || outer != nil { outer = try Self.outer(codings, 1, reusing: outer) }
+    }
+
+    /// The codings from `index` on, each around the one before it, in the stages of `old` as far as there are any.
+    private static func outer(_ codings: Codings, _ index: Int, reusing old: OuterCoding?) throws(HTTPPayloadError) -> OuterCoding? {
+        guard index < codings.count else { return nil }
+        let around = try outer(codings, index &+ 1, reusing: old?.detach())
+        guard let old else { return try OuterCoding(codings.names[index], outer: around) }
+        try old.reset(codings.names[index], outer: around)
+        return old
     }
 
     /// A decoder for a body coded with `coding`, then (if not `nil`) with `then`.
     public init(applied coding: HTTPContentCoding, then: HTTPContentCoding? = nil, maximumDecodedByteCount: Int = 1 << 30) throws(HTTPPayloadError) {
+        try self.init(Self.codings(coding, then), maximumDecodedByteCount)
+    }
+
+    private init(_ codings: Codings, _ maximumDecodedByteCount: Int) throws(HTTPPayloadError) {
         self.maximumDecodedByteCount = maximumDecodedByteCount
-        // Decoding runs in reverse: the coding applied last is undone first.
-        if let then {
-            first = try ContentDecodingStage(then)
-            last = try ContentDecodingStage(coding)
-            middle = ByteBuffer(capacity: Self.middleCapacity)
-        } else {
-            first = nil
-            last = try ContentDecodingStage(coding)
-        }
+        // Decoding runs in reverse: the coding applied last is undone first, and each has the one after it.
+        outer = try Self.outer(codings, 1, reusing: nil)
+        stage = try ContentDecodingStage(codings.names[0])
     }
 
     /// Whether the coded stream is at an end: the body may end here (for gzip and zstd, the end of a member or frame,
     /// which more may follow).
-    public var isFinished: Bool { last.finished }
+    public var isFinished: Bool { stage.finished && outer?.isFinished ?? true }
 
     /// Whether the coded stream has ended for good: no more body data may follow (after a gzip member or a zstd frame,
-    /// the next one may).
-    @inlinable var isClosed: Bool { last.isClosed }
+    /// the next one may). Of several codings the outermost says so, whose stream the body is.
+    @inlinable var isClosed: Bool { outer?.isClosed ?? stage.isClosed }
+
+    /// What may go between two codings: as much as the body, and what coding can add to bytes that don't get smaller.
+    private var maximumCodedByteCount: Int {
+        let (sum, overflows) = maximumDecodedByteCount.addingReportingOverflow(maximumDecodedByteCount &>> 3 &+ 64 << 10)
+        return overflows ? .max : sum
+    }
 
     /// Decodes as much of `input` as it can into `output`.
     ///
@@ -280,11 +313,17 @@ public struct HTTPContentDecoder: ~Copyable {
     ///   coded stream has ended.
     public mutating func decode(_ input: RawSpan, into output: inout OutputRawSpan) throws(HTTPPayloadError) -> TransformProgress {
         let before = output.byteCount
-        let progress = carriedByteCount == 0 ? try decodeDirect(input, into: &output) : try decodeCarried(input, into: &output)
+        var progress = carriedByteCount == 0 ? try decodeDirect(input, into: &output) : try decodeCarried(input, into: &output)
         decodedByteCount &+= output.byteCount &- before
         guard decodedByteCount <= maximumDecodedByteCount else { throw .tooLarge }
+        // A member or frame that ends where the carried bytes do: what's left of the piece begins the next one.
+        if progress.status == .finished, progress.consumed < input.byteCount, !isClosed { progress.status = .needsInput }
         return progress
     }
+
+    /// Whether bytes came after the end that nothing follows, and were kept as what completes a unit would be: the body is malformed then. (Others that came after it
+    /// are left: ``decode(_:into:)`` has finished without having consumed them.)
+    public var hasBytesAfterEnd: Bool { isClosed && carriedByteCount > 0 }
 
     /// Decodes straight from `input`. When the codecs stop short of its end wanting more input (a symbol or a unit cut by
     /// the piece's end: they ask for the rest again with what follows), the rest is kept in the carry buffer and reported
@@ -292,9 +331,11 @@ public struct HTTPContentDecoder: ~Copyable {
     /// more. The common case, a piece decoded to its end, copies nothing.
     @usableFromInline
     mutating func decodeDirect(_ input: RawSpan, into output: inout OutputRawSpan) throws(HTTPPayloadError) -> TransformProgress {
-        var progress = first == nil
-            ? try last.decode(input, into: &output)
-            : try Self.decodeStacked(input, into: &output, last: &last, first: &first!, middle: &middle!)
+        var progress = if let outer {
+            try outer.decode(input, before: &stage, into: &output, limit: maximumCodedByteCount)
+        } else {
+            try stage.decode(input, into: &output)
+        }
         if progress.status == .needsInput, progress.consumed < input.byteCount {
             try stash(input.extracting(droppingFirst: progress.consumed))
             progress.consumed = input.byteCount
@@ -307,14 +348,16 @@ public struct HTTPContentDecoder: ~Copyable {
     mutating func decodeCarried(_ input: RawSpan, into output: inout OutputRawSpan) throws(HTTPPayloadError) -> TransformProgress {
         let take = Swift.min(input.byteCount, Self.carryCapacity &- carriedByteCount)
         carry!.append(copying: input.extracting(0..<take))
-        let progress: TransformProgress
-        // A `~Copyable` optional: borrowed with `switch` (`carry!` would consume it). The stages and the middle buffer
-        // are other stored properties, so they can change while the carry buffer is borrowed.
+        let progress: TransformProgress, limit = maximumCodedByteCount
+        // A `~Copyable` optional: borrowed with `switch` (`carry!` would consume it). The stages are other stored
+        // properties, so they can change while the carry buffer is borrowed.
         switch carry {
         case let .some(buffer):
-            progress = first == nil
-                ? try last.decode(buffer.unread, into: &output)
-                : try Self.decodeStacked(buffer.unread, into: &output, last: &last, first: &first!, middle: &middle!)
+            progress = if let outer {
+                try outer.decode(buffer.unread, before: &stage, into: &output, limit: limit)
+            } else {
+                try stage.decode(buffer.unread, into: &output)
+            }
         case .none: preconditionFailure("Carried bytes have a carry buffer")
         }
         carry!.consume(progress.consumed)
@@ -343,55 +386,102 @@ public struct HTTPContentDecoder: ~Copyable {
         carry!.append(copying: rest)
     }
 
-    /// Decodes two codings: `first` (the outer, applied last) from `input` into `middle`, and `last` from `middle` into
-    /// `output`. Static, taking the stages and the buffer `inout`: a `mutating` method would hold all of `self` while
-    /// a caller's span over the carry buffer, another of its properties, is alive.
-    static func decodeStacked(
-        _ input: RawSpan, into output: inout OutputRawSpan, last: inout ContentDecodingStage, first: inout ContentDecodingStage,
-        middle: inout ByteBuffer
+    /// Checks that the coded stream ended (call when the body has): throws ``HTTPPayloadError/malformed`` if it was
+    /// cut short. Identity bodies end anywhere.
+    public func finish() throws(HTTPPayloadError) {
+        // Every stage: an outer stream can be cut short after the inner one happened to end.
+        guard stage.mayEnd, outer?.mayEnd ?? true else { throw .malformed }
+    }
+}
+
+/// A coding applied after another, so undone before it. (On the heap: nearly every body has one coding or none.)
+@usableFromInline
+final class OuterCoding {
+    private var state: State
+
+    /// What's kept of it: its decoder, what that has made for the next stage to read, and the coding applied after this one.
+    fileprivate struct State: ~Copyable {
+        var stage: ContentDecodingStage
+        var decoded = ByteBuffer(capacity: 64 << 10)
+        var decodedByteCount = 0
+        var outer: OuterCoding?
+    }
+
+    init(_ coding: HTTPContentCoding, outer: OuterCoding?) throws(HTTPPayloadError) { state = try State(stage: ContentDecodingStage(coding), outer: outer) }
+
+    /// As ``ContentDecodingStage/reset(_:)``.
+    func reset(_ coding: HTTPContentCoding, outer: OuterCoding?) throws(HTTPPayloadError) {
+        state.decoded.removeAll()
+        state.decodedByteCount = 0
+        state.outer = outer
+        try state.stage.reset(coding)
+    }
+
+    var coding: HTTPContentCoding { state.stage.coding }
+    var outer: OuterCoding? { state.outer }
+
+    /// The codings around this one, which then has none.
+    func detach() -> OuterCoding? {
+        defer { state.outer = nil }
+        return state.outer
+    }
+
+    /// Whether this stream is at its end, and those around it; whether the outermost has ended for good; and whether the body may end here.
+    var isFinished: Bool { state.stage.finished && state.decoded.isEmpty && state.outer?.isFinished ?? true }
+    @usableFromInline var isClosed: Bool { state.outer?.isClosed ?? state.stage.isClosed }
+    var mayEnd: Bool { state.stage.mayEnd && state.outer?.mayEnd ?? true }
+
+    /// Decodes `input`, as it was sent, and what comes of that by `next`, the coding applied before this one, into `output`.
+    ///
+    /// - Parameter limit: The most bytes that may go between two codings.
+    func decode(
+        _ input: RawSpan, before next: inout ContentDecodingStage, into output: inout OutputRawSpan, limit: Int
     ) throws(HTTPPayloadError) -> TransformProgress {
-        var consumed = 0
-        let produced0 = output.byteCount
-        var stalled = false
+        try state.decode(input, before: &next, into: &output, limit: limit)
+    }
+}
+
+private extension OuterCoding.State {
+    mutating func decode(
+        _ input: RawSpan, before next: inout ContentDecodingStage, into output: inout OutputRawSpan, limit: Int
+    ) throws(HTTPPayloadError) -> TransformProgress {
+        var consumed = 0, isStalled = false
+        let before = output.byteCount
         while true {
-            // Refill the middle buffer from the input when the inner decoder has used it up, or has stalled on a partial
-            // unit at its end: what's left moves to the front, and more is appended after it.
-            if middle.isEmpty || stalled, consumed < input.byteCount, !first.finished {
-                middle.compact()
-                guard !middle.isFull else { throw .malformed }
-                let rest = input.extracting(droppingFirst: consumed)
-                let stageProgress = try middle.fill { (buffer: inout OutputRawSpan) throws(HTTPPayloadError) in
-                    try first.decode(rest, into: &buffer)
-                }
-                consumed &+= stageProgress.consumed
-                if stalled, stageProgress.consumed == 0, stageProgress.produced == 0 {
-                    // Neither stage can go on with what it has: more input is needed.
-                    return TransformProgress(consumed: consumed, produced: output.byteCount &- produced0, status: .needsInput)
-                }
+            // More for the next stage when it has used up what there was, or has stalled on a partial unit at its end: what's left moves to
+            // the front, and more is appended after it. Without more input too: this stream may hold more than there was room for, and has a
+            // trailer to read, or its next member, when that one is at its end.
+            var wentOn = true
+            if decoded.isEmpty || isStalled {
+                decoded.compact()
+                guard !decoded.isFull else { throw .malformed }
+                let used = try decodeMore(input.extracting(droppingFirst: consumed), limit: limit)
+                consumed &+= used.consumed
+                wentOn = used.consumed > 0 || used.produced > 0
             }
-            let innerProgress = try last.decode(middle.unread, into: &output)
-            middle.consume(innerProgress.consumed)
-            if innerProgress.status == .finished || innerProgress.status == .needsOutput || output.freeCapacity == 0 {
-                return TransformProgress(consumed: consumed, produced: output.byteCount &- produced0, status: innerProgress.status)
+            if next.isClosed, !decoded.isEmpty { throw .malformed }
+            let used = try next.decode(decoded.unread, into: &output)
+            decoded.consume(used.consumed)
+            isStalled = used.consumed == 0 && used.produced == 0
+            if used.status == .needsOutput || output.freeCapacity == 0 && (wentOn || !isStalled) {
+                return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: .needsOutput)
             }
-            stalled = innerProgress.consumed == 0 && innerProgress.produced == 0
-            let inputDone = consumed == input.byteCount || first.finished
-            if inputDone, middle.isEmpty || stalled {
-                return TransformProgress(consumed: consumed, produced: output.byteCount &- produced0, status: .needsInput)
+            if !wentOn, decoded.isEmpty || isStalled {
+                let isFinished = next.finished && stage.finished && decoded.isEmpty && outer?.isFinished ?? true
+                return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: isFinished ? .finished : .needsInput)
             }
         }
     }
 
-    /// Checks that the coded stream ended (call when the body has): throws ``HTTPPayloadError/malformed`` if it was
-    /// cut short. Identity bodies end anywhere.
-    public func finish() throws(HTTPPayloadError) {
-        // Every stage: with two codings, the outer stream can be cut short after the inner one happened to end.
-        guard last.coding == .identity || last.finished else { throw .malformed }
-        // A `~Copyable` optional: borrowed with `switch` (`if let` would consume it).
-        switch first {
-        case let .some(stage): if stage.coding != .identity, !stage.finished { throw .malformed }
-        case .none: break
+    /// Decodes what it can of `input` to the end of `decoded`.
+    private mutating func decodeMore(_ input: RawSpan, limit: Int) throws(HTTPPayloadError) -> TransformProgress {
+        let progress = try decoded.fill { (output: inout OutputRawSpan) throws(HTTPPayloadError) in
+            if let outer { return try outer.decode(input, before: &stage, into: &output, limit: limit) }
+            return try stage.decode(input, into: &output)
         }
+        decodedByteCount &+= progress.produced
+        guard decodedByteCount <= limit else { throw .tooLarge }
+        return progress
     }
 }
 

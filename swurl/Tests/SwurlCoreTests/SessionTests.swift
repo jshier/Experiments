@@ -76,6 +76,14 @@ struct SessionTests {
             #expect(try resumes(&client, at: Self.port!) { _ in })
             #expect(try resumes(&client, at: Self.port!, change))
         }
+        // What the packets ask of the network is no such rule, though it has a connection of its own.
+        var end = LocalEnd()
+        let isEnd = end.setInterface(Array("host!127.0.0.1".utf8))
+        #expect(isEnd)
+        var other = Client()
+        #expect(try !resumes(&other, at: Self.port!) { _ in })
+        #expect(try resumes(&other, at: Self.port!) { $0.connection.trafficClass = 0x20 })
+        #expect(try !resumes(&other, at: Self.port!) { $0.connection.localEnd = end })
         var client = Client()
         #expect(try !resumes(&client, at: Self.port!) { _ in })
         client.closeIdleConnections()

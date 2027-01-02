@@ -24,25 +24,40 @@ public struct WriteOutContext: Sendable {
     /// The URL as given, after globbing.
     public var url: [UInt8]
     public var urlNumber: Int
+    /// `%{xfer_id}`, or -1.
+    public var transferNumber: Int
     /// The `-o` or `-O` file, or `nil`.
     public var fileName: [UInt8]?
-    public var referer: [UInt8] = []
+    public var referer: [UInt8]
     /// `%{json}`'s `curl_version`.
-    public var version: [UInt8] = []
-    public var pathAsIs = false
+    public var version: [UInt8]
+    public var pathAsIs: Bool
 
-    public init(info: TransferInfo, exitCode: Int32 = 0, errorMessage: [UInt8] = [], url: [UInt8], urlNumber: Int = 0, fileName: [UInt8]? = nil) {
+    /// (Nothing has a default: what nobody gave would be shown as if it were so.)
+    public init(
+        info: TransferInfo, exitCode: Int32, errorMessage: [UInt8], url: [UInt8], urlNumber: Int, transferNumber: Int, fileName: [UInt8]?, referer: [UInt8], version: [UInt8],
+        pathAsIs: Bool
+    ) {
         self.info = info
         self.exitCode = exitCode
         self.errorMessage = errorMessage
         self.url = url
         self.urlNumber = urlNumber
+        self.transferNumber = transferNumber
         self.fileName = fileName
+        self.referer = referer
+        self.version = version
+        self.pathAsIs = pathAsIs
     }
 }
 
 /// curl 8.24's `--write-out` formats.
 public enum WriteOut {
+    /// Whether `format` may say something of the server's certificates: they aren't gathered for nothing. (What looks like it is enough.)
+    static func needsCertificates(_ format: [UInt8]) -> Bool {
+        (["certs}", "ssl_verify_result}", "{json}"] as [StaticString]).contains { format.span.bytes.firstByteOffset(of: $0.bytes) != nil }
+    }
+
     /// The output of `format`, in order, split where its destination changes.
     public static func expand(_ format: [UInt8], _ context: WriteOutContext) -> [WriteOutSegment] {
         var writer = WriteOutWriter(context: context)
@@ -310,13 +325,18 @@ private struct WriteOutWriter {
         return .text(text)
     }
 
+    /// Those of the last handshake: a proxy's where it didn't come to the server's, as curl has it.
+    private var lastCertificates: ServerCertificates? { context.info.certificates ?? context.info.proxyCertificates }
+
     mutating func value(_ variable: Variable) -> Value {
         let info = context.info
         let isConnected = !info.remoteAddress.isEmpty
         switch variable {
-        case .certs: return .text([])
+        case .certs: return .text(lastCertificates?.details ?? [])
         case .connID: return .number(info.connectionNumber)
-        case .numCerts, .proxySSLVerifyResult, .sslVerifyResult: return .number(0)
+        case .numCerts: return .number(lastCertificates?.sent.count ?? 0)
+        case .proxySSLVerifyResult: return .number(info.proxyCertificates?.verifyResult ?? 0)
+        case .sslVerifyResult: return .number(info.certificates?.verifyResult ?? 0)
         case .proxyUsed: return .number(info.usesProxy ? 1 : 0)
         case .tlsEarlyData: return .number(info.earlyDataByteCount)
         case .contentType: return info.contentType.isEmpty ? .null : .text(info.contentType)
@@ -353,7 +373,7 @@ private struct WriteOutWriter {
             return .text(scheme)
         case .sizeDelivered, .sizeDownload: return .number(info.downloaded)
         case .sizeHeader: return .number(info.headerByteCount)
-        case .sizeRequest: return .number(info.requestByteCount)
+        case .sizeRequest: return .number(info.requestByteCount &+ info.uploaded)
         case .sizeUpload: return .number(info.uploaded)
         case .speedDownload: return .number(speed(info.downloaded))
         case .speedUpload: return .number(speed(info.uploaded))
@@ -368,7 +388,8 @@ private struct WriteOutWriter {
         case .timeTotal: return since(info.ended)
         case .url: return .text(context.url)
         case .urlEffective: return info.effectiveURL.isEmpty ? .null : .text(info.effectiveURL)
-        case .urlNumber, .transferID: return .number(context.urlNumber)
+        case .urlNumber: return .number(context.urlNumber)
+        case .transferID: return .number(context.transferNumber)
         case .urlFragment, .urlHost, .urlOptions, .urlPassword, .urlPath, .urlPort, .urlQuery, .urlScheme, .urlUser,
              .urlZoneID, .urleFragment, .urleHost, .urleOptions, .urlePassword, .urlePath, .urlePort, .urleQuery, .urleScheme,
              .urleUser, .urleZoneID:

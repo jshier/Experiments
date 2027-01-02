@@ -219,6 +219,9 @@ final class HTTP3State {
 
 /// Between requests nobody is there to be told of a response.
 private struct NoResponse: ~Copyable, ResponseHandler {
+    /// (A value without a size has no address of its own, and ThreadSanitizer takes an `inout` of one for changes of whatever is there.)
+    private let size: UInt8 = 0
+
     mutating func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .discard }
     mutating func receiveBody(_: RawSpan) throws(TransferError) {}
 }
@@ -302,7 +305,7 @@ extension Client {
                 let expected = info.expectedDownload < 0 ? info.downloaded > 0 ? .max : 0 : info.expectedDownload &- info.downloaded
                 if mayHaveAnswer { mayHaveAnswer = false } else {
                     do {
-                        if try state.session.step(until: limit, source: waitsForSource ? upload.sourceDescriptor : -1, waits: !hasMore, expecting: expected) { isSourceReady = true }
+                        if try state.session.step(until: limit, source: waitsForSource ? upload.descriptorToWaitFor() : -1, waits: !hasMore, expecting: expected) { isSourceReady = true }
                     } catch { throw .socket(error) }
                 }
                 try state.readEvents(stream, &reader, handler: &handler, info: &info)
@@ -375,34 +378,35 @@ extension Client {
 
         /// - Parameter takesKeptSocket: Whether one that's kept will do: then the server may not answer, though it would on a new one.
         init?(
-            _ address: SocketAddress, _ route: Route, _ configuration: TLSClientConfiguration, _ options: TransferOptions, _ context: ConnectionContext, takesKeptSocket: Bool = false
+            _ address: SocketAddress, _ route: Route, _ configuration: TLSClientConfiguration, _ options: TransferOptions, _ context: ConnectionContext, bodyWindow: Int,
+            takesKeptSocket: Bool = false
         ) {
             let keeper = context.socketKeeper(for: route, to: address, options.connection), kept = takesKeptSocket ? keeper?.take() : nil
             // (Without a place on one, it gets a socket of its own.)
             let line = context.line(for: route, to: address, options.connection)
             keptRoundTrip = kept?.roundTrip
-            func open() -> Int32? { QUICSession.open(address, from: route.localEnd, options.connection) }
+            func open() -> Int32? { QUICSession.open(address, from: route.way.localEnd, options.connection) }
             guard let descriptor = line?.socket.descriptor ?? kept?.descriptor ?? open() ?? (context.makesRoom(after: errno) ? open() : nil) else { return nil }
             // (Its end closes the socket, or leaves it.)
-            let connection = Connection(descriptor: descriptor, isNonblocking: true, route: route, line: line)
+            let connection = Connection(descriptor: descriptor, isNonblocking: true, route: route, terms: options.connection.terms, line: line)
             connection.socketKeeper = keeper
             if kept != nil { connection.socketUse = .handedOn } else if line != nil { connection.socketUse = options.connection.datagramSockets }
             self.connection = connection
             var configuration = configuration
-            connection.prepareToResume(&configuration, options.tls, context)
+            connection.prepareToResume(&configuration, route.security, context)
             connection.sessionKeeper?.origin = SessionOrigin(address)
             webTransport = options.webTransport
-            session = QUICSession(descriptor: descriptor, isLoopback: address.isLoopback, configuration, options.webTransport?.quic ?? Self.quicConfiguration(options),
+            session = QUICSession(descriptor: descriptor, isLoopback: address.isLoopback, configuration, options.webTransport?.quic ?? Self.quicConfiguration(bodyWindow: bodyWindow),
                                   keeping: connection.sessionKeeper, on: line)
         }
 
         /// With ``ParallelLimits/bodyWindow``, that for each stream. The connection's is given again only once half of it is consumed: with every other stream held
         /// back, the one that's read has a window left in the other half.
-        private static func quicConfiguration(_ options: TransferOptions) -> QUICConfiguration {
+        private static func quicConfiguration(bodyWindow: Int) -> QUICConfiguration {
             var configuration = QUICConfiguration()
-            guard options.bodyWindow > 0 else { return configuration }
-            (configuration.streamReceiveWindow, configuration.windowsFollowPath) = (options.bodyWindow, true)
-            configuration.connectionReceiveWindow = 2 * (ParallelConnection.maximumStreamCount + 1) * options.bodyWindow
+            guard bodyWindow > 0 else { return configuration }
+            (configuration.streamReceiveWindow, configuration.windowsFollowPath) = (bodyWindow, true)
+            configuration.connectionReceiveWindow = 2 * (ParallelConnection.maximumStreamCount + 1) * bodyWindow
             return configuration
         }
 
@@ -443,11 +447,14 @@ extension Client {
         }
     }
 
-    func quicConfiguration(for route: Route, _ options: TransferOptions) throws(TransferError) -> TLSClientConfiguration {
+    func quicConfiguration(for route: Route) throws(TransferError) -> TLSClientConfiguration {
+        let tls = route.security
         var configuration = TLSClientConfiguration(serverName: String(decoding: route.securedName ?? [], as: UTF8.self), applicationProtocols: [[UInt8]("h3".utf8)], minimumVersion: .tls1_3)
-        try options.tls.choices.apply(to: &configuration)
-        configuration.identity = try identity(options.tls)
-        configuration.requestsCertificateStatus = options.tls.asksStatus
+        try tls.choices.apply(to: &configuration)
+        configuration.serverKeyUsage = .asOpenSSL
+        configuration.keyLog = context.keyLog
+        configuration.identity = try identity(tls)
+        configuration.requestsCertificateStatus = tls.asksStatus
         return configuration
     }
 
@@ -457,7 +464,7 @@ extension Client {
         to addresses: [SocketAddress], for route: Route, orByTCP plain: Route?, _ options: TransferOptions, deadline: Deadline
     ) throws(HTTP3ConnectFailure) -> Connection {
         let configuration: TLSClientConfiguration
-        do { configuration = try quicConfiguration(for: route, options) } catch { throw .transfer(error) }
+        do { configuration = try quicConfiguration(for: route) } catch { throw .transfer(error) }
         var waiting = ConnectionRace.interleaved(addresses)[...]
         // (Whom TCP doesn't stand by has nothing to turn to, and learns nothing.)
         let isDoubtful = plain != nil && context.blockedDatagrams.contains(route)
@@ -477,7 +484,7 @@ extension Client {
             if let abort, abort.isAborted { throw .system(ECANCELED) }
             switch race.next(at: time) {
             case .startQUIC:
-                guard let address = waiting.popFirst(), let attempt = QUICAttempt(address, route, configuration, options, context, takesKeptSocket: keptAddress == nil) else {
+                guard let address = waiting.popFirst(), let attempt = QUICAttempt(address, route, configuration, options, context, bodyWindow: bodyWindow, takesKeptSocket: keptAddress == nil) else {
                     last = .system(errno)
                     race.didFailQUIC(at: time)
                     continue
@@ -490,7 +497,7 @@ extension Client {
                 continue
             case .startQUICAnew:
                 // (Beside the other, which may still be answered. A session or a token that one took is spent.)
-                guard let keptAddress, let attempt = QUICAttempt(keptAddress, route, configuration, options, context) else {
+                guard let keptAddress, let attempt = QUICAttempt(keptAddress, route, configuration, options, context, bodyWindow: bodyWindow) else {
                     last = .system(errno)
                     race.didFailQUIC(at: time)
                     continue
@@ -596,7 +603,7 @@ extension Client {
                 switch event {
                 case .certificateDecision:
                     do throws(Connection.CertificateRefusal) {
-                        try verify(session.quic.certificateChain, status: session.quic.certificateStatus, host: route.securedName ?? [], options.tls)
+                        try verify(session.quic.certificateChain, status: session.quic.certificateStatus, host: route.securedName ?? [], route.security, for: options)
                     } catch {
                         session.quic.rejectCertificate(error.alert, now: now())
                         try? session.sendDatagrams()
@@ -627,7 +634,7 @@ extension QUICConnectionError {
         case let .protocolError(code): TransferError(.quicConnect, "QUIC: the server broke the protocol: \(code)")
         case let .tls(error): error.connectError()
         case let .peerClosed(code, reason):
-            TransferError(isConnecting ? .quicConnect : .receiveError, "QUIC: the server closed the connection: \(code)\(reason.isEmpty ? "" : ": " + Self.shown(reason))")
+            TransferError(isConnecting ? .quicConnect : .receiveError, "QUIC: " + (code.alert?.sentence ?? "the server closed the connection: \(code)") + (reason.isEmpty ? "" : ": " + Self.shown(reason)))
         case let .peerApplicationClosed(code, _): TransferError(.http3, "HTTP/3: the server closed the connection: \(HTTP3ErrorCode(rawValue: code))")
         case .versionNegotiation: TransferError(.quicConnect, "QUIC: the server doesn't speak version 1")
         case .idleTimeout: TransferError(.receiveError, "QUIC: the server went silent")

@@ -11,6 +11,7 @@ public enum SwurlTool {
 
     /// Runs the command line and ends the process.
     public static func main() -> Never {
+        FileIO.openStandardDescriptors()
         // A closed pipe is an error to report (23), not the end.
         signal(SIGPIPE, SIG_IGN)
         // Nothing here waits to be flushed or closed (output is written as it comes), so the process ends at once.
@@ -19,21 +20,21 @@ public enum SwurlTool {
 
     static func run() -> Int32 {
         let operations: [Swurl]
-        do { operations = try Arguments.operations(CommandLine.arguments.dropFirst(), hideSecrets: Arguments.hideSecrets).map(parse) } catch { return refuse(error) }
+        do { operations = try Arguments.operations(CommandLineText.arguments.dropFirst(), hideSecrets: Arguments.hideSecrets).map(parse) } catch { return refuse(error) }
         // (The options for the whole command are in each.)
         let options = operations[0]
         if options.showsVersion {
             writeAll(STDOUT_FILENO, [UInt8]("""
             swurl \(SwurlVersion.version) (\(SwurlVersion.build)) \(architecture)-apple-macos HTTPBytes
-            Protocols: http https
-            Features: alt-svc brotli HSTS HTTP2 HTTP3 HTTPS-proxy IPv6 Largefile libz SSL UnixSockets zstd
+            Protocols: http https ws wss
+            Features: alt-svc brotli GSS-API HSTS HTTP2 HTTP3 HTTPS-proxy IPv6 Kerberos Largefile libz SPNEGO SSL UnixSockets zstd
 
             """.utf8))
             return 0
         }
         var messages = Messages(isSilent: options.silent, showsErrors: options.showError, isVerbose: options.verbose || options.trace != nil || options.traceASCII != nil)
         if let path = options.standardError {
-            messages.descriptor = path == "-" ? STDOUT_FILENO : FileIO.open([UInt8](path.utf8), O_WRONLY | O_CREAT | O_TRUNC)
+            messages.descriptor = path == "-" ? STDOUT_FILENO : FileIO.open(path.commandLineBytes, O_WRONLY | O_CREAT | O_TRUNC)
             if messages.descriptor < 0 {
                 messages.descriptor = STDERR_FILENO
                 messages.warning("Failed to open \(path)")
@@ -78,7 +79,7 @@ public enum SwurlTool {
         let descriptor: Int32 = switch path {
         case "-": STDOUT_FILENO
         case "%": messages.descriptor
-        default: FileIO.open([UInt8](path.utf8), O_WRONLY | O_CREAT | O_TRUNC)
+        default: FileIO.open(path.commandLineBytes, O_WRONLY | O_CREAT | O_TRUNC)
         }
         guard descriptor >= 0 else {
             messages.warning("Failed to create/open output")
@@ -95,14 +96,15 @@ public enum SwurlTool {
         return Swurl.completionScript(for: shell)
     }
 
-    /// Help, which the parser "throws" too, or a command line it can't read.
+    /// Help, which the arguments' reader "throws" too, or a command line that can't be read.
     private static func refuse(_ error: any Error) -> Int32 {
-        if let script = completionScript() {
-            writeAll(STDOUT_FILENO, [UInt8]((script + "\n").utf8))
+        if let subject = (error as? ArgumentFailure)?.helpSubject {
+            let help = Help.text(about: subject, columns: TerminalWidth.columns)
+            writeAll(help.isMistake ? STDERR_FILENO : STDOUT_FILENO, help.text.commandLineBytes)
             return 0
         }
-        if Swurl.exitCode(for: error) == .success {
-            writeAll(STDOUT_FILENO, [UInt8]((Swurl.fullMessage(for: error) + "\n").utf8))
+        if let script = completionScript() {
+            writeAll(STDOUT_FILENO, [UInt8]((script + "\n").utf8))
             return 0
         }
         Messages().error("\(reason(error))\nswurl: try 'swurl --help' for more information")

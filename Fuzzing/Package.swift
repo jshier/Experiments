@@ -27,6 +27,7 @@ let package = Package(
         .package(path: "../Disk"),
         .package(path: "../HTTPBytes"),
         .package(path: "../NativeArchives"),
+        .package(path: "../swurl"),
     ],
     targets: [
         // The coverage callbacks, and a handler for signals.
@@ -41,6 +42,7 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),
+                .product(name: "BytesFuzzing", package: "Bytes"),
                 .product(name: "BytesBase64", package: "Bytes"),
                 .product(name: "BytesJSON", package: "Bytes"),
                 .product(name: "BytesJSONMacros", package: "Bytes"),
@@ -64,8 +66,11 @@ let package = Package(
                 .product(name: "HTTP1", package: "HTTPBytes"),
                 .product(name: "HTTP2", package: "HTTPBytes"),
                 .product(name: "HTTP3", package: "HTTPBytes"),
+                .product(name: "HTTPPayload", package: "HTTPBytes"),
                 .product(name: "WebSocket", package: "HTTPBytes"),
+                .product(name: "WebSocketDeflate", package: "HTTPBytes"),
                 .product(name: "NativeArchives", package: "NativeArchives"),
+                .product(name: "SwurlFuzzing", package: "swurl"),
             ],
             swiftSettings: commonSettings
         ),

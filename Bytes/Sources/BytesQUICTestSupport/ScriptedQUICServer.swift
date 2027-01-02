@@ -69,6 +69,9 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         /// How many streams that go one way the client may open.
         public var unidirectionalStreamCount: UInt64?
 
+        /// Whether it sends again what hasn't been acknowledged for 200 ms. Not for a test of a client that nobody calls any more, which a busy machine may keep for longer: it can't
+        /// acknowledge the second.
+        public var sendsAgain = true
         /// The bytes of a certificate after its own; `nil` for a small one.
         public var otherCertificateByteCount: Int?
 
@@ -337,6 +340,7 @@ private final class Loop: @unchecked Sendable {
         if let count = options.otherCertificateByteCount { result.tls.otherCertificates = [[UInt8](repeating: 0x30, count: count)] }
         if options.earlyData != .forgotten { result.tls.sessions = peers.compactMap(\.session) }
         result.acceptsEarlyData = options.earlyData == .taken
+        if !options.sendsAgain { result.retransmissionTimeout = 3_600_000_000_000 }
         if options.endlessHandshake == peers.count { (result.cryptoFrameByteCount, result.helloByteCount) = (50, 50) }
         let options = options, window = peers.isEmpty ? options.streamWindow : options.laterStreamWindow ?? options.streamWindow
         result.editParameters = { parameters in

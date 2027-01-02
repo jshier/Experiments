@@ -197,3 +197,14 @@ public enum PasswordEncoding {
         return units
     }
 }
+
+/// The system's secure generator, as a value with a size. The standard library's has none, so the address that an `inout` of it hands over is
+/// some other value's: ThreadSanitizer takes what's done with it for changes of that value, reports races that aren't there, and crashes.
+package struct SystemGenerator: RandomNumberGenerator {
+    private let size: UInt8 = 0
+
+    package init() {}
+
+    /// (Of a range that's all there is, which is the system's own next word: no generator of our own, whose address this is about.)
+    @inlinable package mutating func next() -> UInt64 { .random(in: .min ... .max) }
+}

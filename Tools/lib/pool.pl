@@ -1,14 +1,15 @@
-# pool.pl CORES COUNT WEIGHTS: runs `run_bundle LINE` (an exported Bash function) for each line `ROOT|PACKAGE|BUNDLE` of stdin: the longest first, at most
+# pool.pl CORES COUNT WEIGHTS: runs `run_bundle LINE` (an exported Bash function) for each line `ROOT|PACKAGE|BUNDLE|SANITIZER` of stdin: the longest first, at most
 # COUNT at once, and together at most CORES cores' worth, one alone whatever it takes. WEIGHTS has what they took the last time, a line each: package,
-# bundle's name, cores kept busy, seconds. One that hasn't run yet counts as half the cores, and goes first.
+# bundle's name (and its sanitizer), cores kept busy, seconds. One that hasn't run yet counts as half the cores, and goes first.
 use strict; use warnings;
 my ($cores, $count, $weights) = @ARGV;
 my %known;
 if (open my $file, '<', $weights) { while (<$file>) { chomp; my @part = split /\t/; $known{"$part[0]\t$part[1]"} = [@part[2, 3]] if @part == 4 } }
 my @waiting = sort { $b->[1] <=> $a->[1] } map {
     chomp;
-    my (undef, $package, $bundle) = split /\|/;
+    my (undef, $package, $bundle, $sanitizer) = split /\|/;
     my ($name) = $bundle =~ m{([^/]*)\.xctest$};
+    $name .= "-$sanitizer" if $sanitizer;
     my ($busy, $seconds) = @{$known{"$package\t$name"} // [$cores / 2, 9999]};
     [$busy > $cores ? $cores : $busy, $seconds, $_]
 } <STDIN>;

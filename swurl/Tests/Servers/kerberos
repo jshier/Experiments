@@ -1,0 +1,53 @@
+#!/bin/bash
+# A Kerberos realm of its own for the tests of --negotiate (`mise run test`), on the loopback interface, without root, by what macOS has of Heimdal, until it's killed:
+#   Tests/Servers/kerberos FOLDER PORT
+# FOLDER/krb5.conf is for KRB5_CONFIG, FOLDER/cc for KRB5CCNAME (FILE:…): the tickets of user@SWURL.TEST, those for its services among them: HTTP and web on localhost, HTTP on
+# other.test. FOLDER/keytab has the services' keys. FOLDER/empty.cc isn't there: a user without tickets. FOLDER/ready is there once all of that is.
+set -euo pipefail
+folder=$1 port=$2 helpers=/System/Library/PrivateFrameworks/Heimdal.framework/Helpers
+[ -x $helpers/kdc ] && [ -x /usr/sbin/kadmin ] && [ -x /usr/bin/kgetcred ] || { echo "no Heimdal KDC here" >&2; exit 2; }
+mkdir -p "$folder"; : > "$folder/acl"
+cat > "$folder/krb5.conf" << CONF
+[libdefaults]
+ default_realm = SWURL.TEST
+ dns_lookup_kdc = false
+ dns_lookup_realm = false
+ dns_canonicalize_hostname = false
+ rdns = false
+[realms]
+ SWURL.TEST = {
+  kdc = tcp/127.0.0.1:$port
+ }
+[domain_realm]
+ localhost = SWURL.TEST
+ other.test = SWURL.TEST
+[kdc]
+ database = {
+  dbname = db:$folder/heimdal
+  realm = SWURL.TEST
+  mkey_file = $folder/mkey
+  acl_file = $folder/acl
+  log_file = $folder/hdb.log
+ }
+[logging]
+ kdc = FILE:$folder/kdc.log
+CONF
+export KRB5_CONFIG=$folder/krb5.conf KRB5CCNAME=FILE:$folder/cc KRB5_KTNAME=FILE:$folder/keytab
+admin() { /usr/sbin/kadmin -l -c "$folder/krb5.conf" -r SWURL.TEST "$@" < /dev/null; }
+admin init --realm-max-ticket-life=1day --realm-max-renewable-life=1week SWURL.TEST
+admin add --use-defaults --password=secret user@SWURL.TEST
+for service in HTTP/localhost web/localhost HTTP/other.test; do
+    admin add --use-defaults --random-key $service@SWURL.TEST
+    admin ext_keytab -k "FILE:$folder/keytab" $service@SWURL.TEST
+done
+$helpers/kdc --config-file="$folder/krb5.conf" --no-sandbox --listen-on-network --addresses=127.0.0.1 --ports="$port/tcp" > "$folder/kdc.out" 2>&1 &
+kdc=$!
+trap 'kill $kdc' EXIT
+trap 'exit 0' TERM INT
+until /usr/bin/nc -z 127.0.0.1 "$port" 2> /dev/null; do kill -0 $kdc; done
+printf 'secret\n' > "$folder/password"
+/usr/bin/kinit --password-file="$folder/password" -c "FILE:$folder/cc" user@SWURL.TEST
+# (Fetched once: the tests only read them, side by side.)
+for service in HTTP/localhost web/localhost HTTP/other.test; do /usr/bin/kgetcred -c "FILE:$folder/cc" $service@SWURL.TEST; done
+touch "$folder/ready"
+wait $kdc

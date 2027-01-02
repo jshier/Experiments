@@ -1,11 +1,14 @@
 internal import Bytes
 internal import BytesSockets
+internal import BytesSocketsAsync
+internal import BytesWaiting
 internal import HTTPBytes
+internal import Synchronization
 
 /// What the tasks of an ``AsyncClient`` leave for its thread, in the order they leave it.
 ///
 /// The thread is woken by the first of several, while the lock is held: that's what has its queue still be there. Tasks that run on it (``AsyncClient/executor``) leave theirs without.
-final class AsyncClientMailbox: TaskExecutor, @unchecked Sendable {
+final class AsyncClientMailbox: TaskExecutor, Sendable {
     enum Command {
         case start(AsyncRequest)
         /// Its reader has taken what there was, and it was held back.
@@ -14,17 +17,30 @@ final class AsyncClientMailbox: TaskExecutor, @unchecked Sendable {
         case cancel(AsyncRequest)
         /// One like it will come: a connection for that is made.
         case prepare(AsyncRequest)
+        /// Something to do on the client's thread with what it makes its requests with; `nil` if it's over.
+        case visit(@Sendable (Client?) -> Void)
         /// The client is gone.
         case stop
+
+        /// It won't be done. (Without the lock.)
+        func refuse(_ failure: TransferError) {
+            switch self {
+            case let .start(request): if let task = request.refuse(failure) { task.resume() }
+            case let .visit(body): body(nil)
+            case .goOn, .cancel, .prepare, .stop: break
+            }
+        }
     }
 
-    // (`@unchecked`: what changes is only used with the lock.)
-    private let lock = ThreadLock()
-    private var commands: [Command] = []
-    /// The thread's; `nil` until there is one.
-    private var waker: EventQueue.Waker?
-    /// Why nothing is taken any more.
-    private var failure: TransferError?
+    private struct State {
+        var commands: [Command] = []
+        /// The thread's; `nil` until there is one.
+        var waker: EventQueue.Waker?
+        /// Why nothing is taken any more.
+        var failure: TransferError?
+    }
+
+    private let state = Mutex(State())
 
     /// What tasks do on the client's thread.
     private let jobs = LoopJobs()
@@ -37,83 +53,82 @@ final class AsyncClientMailbox: TaskExecutor, @unchecked Sendable {
     func runJobs() -> Bool {
         // Unsafe: a reference that isn't counted. Safe: the client's thread, which calls this, keeps the mailbox.
         let hasJobs = unsafe jobs.run(on: asUnownedTaskExecutor())
-        lock.lock()
-        defer { lock.unlock() }
-        return hasJobs || !commands.isEmpty
+        return state.withLock { hasJobs || !$0.commands.isEmpty }
     }
 
-    /// Leaves a command, or, once nothing is taken any more, has a request that was to start fail.
+    /// Leaves a command, or, once nothing is taken any more, has whoever waits for it hear so.
     func leave(_ command: Command) {
-        lock.lock()
-        let failure = failure
-        if failure == nil {
-            commands.append(command)
-            if commands.count == 1, !jobs.isOnThread { waker?.wake() }
+        let failure = state.withLock { state in
+            if state.failure == nil {
+                state.commands.append(command)
+                if state.commands.count == 1, !jobs.isOnThread { state.waker?.wake() }
+            }
+            return state.failure
         }
-        lock.unlock()
-        guard let failure, case let .start(request) = command else { return }
-        request.refuse(failure)?.wake()
+        if let failure { command.refuse(failure) }
     }
 
     /// The thread is there.
     func open(waking waker: EventQueue.Waker) {
-        lock.lock()
-        self.waker = waker
-        if !commands.isEmpty { waker.wake() }
-        lock.unlock()
+        state.withLock { state in
+            state.waker = waker
+            if !state.commands.isEmpty { waker.wake() }
+        }
         jobs.open(waking: waker.wake)
     }
 
     /// Exchanges what has been left for `taken`, which is empty: its memory is used next.
     func take(_ taken: inout [Command]) {
-        lock.lock()
-        swap(&commands, &taken)
-        lock.unlock()
+        state.withLock { swap(&$0.commands, &taken) }
     }
 
     /// Takes nothing any more, and has everything that's left fail. Before the thread's queue goes.
     func close(_ failure: TransferError) {
         var left: [Command] = []
-        lock.lock()
-        self.failure = failure
-        waker = nil
-        swap(&commands, &left)
-        lock.unlock()
-        for case let .start(request) in left { request.refuse(failure)?.wake() }
+        state.withLock { state in
+            state.failure = failure
+            state.waker = nil
+            swap(&state.commands, &left)
+        }
+        for command in left { command.refuse(failure) }
         jobs.close()
     }
 }
 
-/// A task that waits.
-@safe struct WaitingTask: Sendable {
-    // Unsafe: it must be resumed, and only once. Safe: it's in one place at a time, and whoever takes it from there wakes it.
-    private let continuation: UnsafeContinuation<Void, Never>
-
-    init(_ continuation: UnsafeContinuation<Void, Never>) { unsafe self.continuation = continuation }
-    func wake() { unsafe continuation.resume() }
-}
+/// A task that waits, to be resumed once.
+typealias WaitingTask = Continuation<Void, Never>
 
 /// A request to an ``AsyncClient``: what its task and the client's thread share, and where the response goes.
 final class AsyncRequest: @unchecked Sendable {
     let url: HTTPURL, options: TransferOptions
+    /// When it was made, from which on its time counts: it may have to wait for its turn.
+    let created = now()
+    var deadline: Deadline { .limit(options.connection.transferTimeout, from: created) }
     /// Whether its body comes as it's read (ResponseBody.swift), not in one piece.
     private let isStreamed: Bool
 
-    // (`@unchecked`: these are only used with the lock…)
-    private let lock = ThreadLock()
-    private var task: WaitingTask?
-    private var isOver = false, failure: TransferError?
-    /// The response, once it's whole; a streamed one's head, once it's there.
-    private var response: Response?
-    /// Of a streamed one, once it's over.
-    private var finalMetrics: TransferMetrics?
-    /// Of a streamed body, what nobody has read, as it was sent.
-    private var bytes = ByteBuffer(capacity: 0)
-    /// Whether there was enough of that to have its server wait.
-    private var isHeldBack = false
-    private var isBeingRead = false, hasBeenCancelled = false
+    /// What both use.
+    private struct Shared: ~Copyable {
+        var task: WaitingTask?
+        var isOver = false, failure: TransferError?
+        /// The response, once it's whole; a streamed one's head, once it's there.
+        var response: Response?
+        /// Of a streamed one, once it's over.
+        var finalMetrics: TransferMetrics?
+        /// Of a streamed body, what nobody has read, as it was sent.
+        var bytes = ByteBuffer(capacity: 0)
+        /// Whether there was enough of that to have its server wait.
+        var isHeldBack = false
+        var isBeingRead = false, hasBeenCancelled = false
+        /// Nobody will read the rest: ``ResponseBody/cancel()``.
+        var isDropped = false
+        /// Its reader was told that there's nothing more.
+        var isAtEnd = false
+    }
 
-    // (… and these only by the client's thread.)
+    private let shared = Mutex(Shared())
+
+    // (`@unchecked`: these are only used by the client's thread.)
     /// While it's under way, or next, and who makes it.
     var transfer: ParallelTransfer?
     var loop: AsyncClientLoop?
@@ -131,12 +146,6 @@ final class AsyncRequest: @unchecked Sendable {
         self.progress = progress
     }
 
-    private func withLock<Value>(_ body: () -> Value) -> Value {
-        lock.lock()
-        defer { lock.unlock() }
-        return body()
-    }
-
     // MARK: The task's
 
     private enum Awaited { case response, bytes }
@@ -147,10 +156,10 @@ final class AsyncRequest: @unchecked Sendable {
         // (Cancelled before it began.)
         guard !Task.isCancelled else {
             SuppliedBody.end(of: options.request)
-            throw .cancelled
+            throw TransferError.cancelled.sent(false)
         }
         await wait(for: .response, mailbox, starts: true)
-        let (response, failure) = withLock { (response, failure) }
+        let (response, failure) = shared.withLock { ($0.response, $0.failure) }
         guard let response else { throw failure ?? .emptyReply }
         return response
     }
@@ -159,48 +168,59 @@ final class AsyncRequest: @unchecked Sendable {
     private func wait(for awaited: Awaited, _ mailbox: AsyncClientMailbox, starts: Bool = false) async {
         await withTaskCancellationHandler {
             if starts { mailbox.leave(.start(self)) }
-            // Unsafe: it must be resumed, once. Safe: it's kept in one place, and taken from there to be woken, or it's woken here.
-            await unsafe withUnsafeContinuation { continuation in
-                let task = unsafe WaitingTask(continuation)
-                let isThere = withLock {
-                    let isThere = isOver || (awaited == .bytes ? !bytes.isEmpty : response != nil)
-                    if !isThere { self.task = task }
-                    return isThere
-                }
-                if isThere { task.wake() }
+            await BytesWaiting.wait(in: shared) { state, task -> Void? in
+                if state.isOver || (awaited == .bytes ? !state.bytes.isEmpty : state.response != nil) { return () }
+                state.task = task.take()
+                return nil
             }
         } onCancel: { abandon(mailbox) }
     }
 
     /// Nobody wants it any more.
     func abandon(_ mailbox: AsyncClientMailbox) {
-        let isOver = withLock {
-            hasBeenCancelled = true
-            return isOver
+        let isOver = shared.withLock { state in
+            state.hasBeenCancelled = true
+            return state.isOver
         }
         if !isOver { mailbox.leave(.cancel(self)) }
     }
 
     // MARK: The reader's
 
-    func beginReading() {
-        withLock {
-            precondition(!isBeingRead, "A response's body has one reader at a time")
-            isBeingRead = true
+    func beginReading() throws(TransferError) {
+        let (isOnly, isDropped) = shared.withLock { state in
+            defer { if !state.isDropped { state.isBeingRead = true } }
+            return (!state.isBeingRead, state.isDropped)
         }
+        if isDropped { throw .cancelled }
+        guard isOnly else { throw TransferError(.badArgument, "A response's body has one reader at a time, and another task is reading it") }
     }
 
-    func endReading() { withLock { isBeingRead = false } }
+    /// Nobody wants the rest, and the request ends. Who's reading now hears so, and who'd read later; of a body that was read to its end there's nothing to drop.
+    func drop(_ mailbox: AsyncClientMailbox) {
+        let isOver = shared.withLock { state in
+            if state.isAtEnd { return true }
+            (state.isDropped, state.hasBeenCancelled) = (true, true)
+            state.bytes = ByteBuffer(capacity: 0)
+            return state.isOver
+        }
+        if !isOver { mailbox.leave(.cancel(self)) }
+    }
+
+    func endReading() { shared.withLock { $0.isBeingRead = false } }
+    /// The reader has all of it, and was told so: nothing's left that could be dropped.
+    func didReachEnd() { shared.withLock { $0.isAtEnd = true } }
 
     /// Exchanges what has come of the body, once there's something, for `buffer`, which is empty.
     ///
     /// - Returns: `false` once there's nothing more.
     func takeBytes(_ buffer: inout ByteBuffer, _ mailbox: AsyncClientMailbox) async throws(TransferError) -> Bool {
         while true {
-            let (wasHeldBack, isOver, failure) = withLock {
-                if !bytes.isEmpty { swap(&bytes, &buffer) }
-                defer { isHeldBack = false }
-                return (isHeldBack, isOver, failure)
+            let (wasHeldBack, isOver, failure) = shared.withLock { state -> (Bool, Bool, TransferError?) in
+                if state.isDropped { return (false, true, .cancelled) }
+                if !state.bytes.isEmpty { swap(&state.bytes, &buffer) }
+                defer { state.isHeldBack = false }
+                return (state.isHeldBack, state.isOver, state.failure)
             }
             if wasHeldBack, !isOver { mailbox.leave(.goOn(self)) }
             if !buffer.isEmpty { return true }
@@ -210,9 +230,12 @@ final class AsyncRequest: @unchecked Sendable {
         }
     }
 
+    /// Whether all of it was taken, and nothing went wrong.
+    var isTaken: Bool { shared.withLock { $0.isOver && $0.bytes.isEmpty && $0.failure == nil && !$0.isDropped } }
+
     /// The codings its body has, if they're the reader's to undo: the client's thread leaves them.
     var contentEncoding: [UInt8] {
-        guard options.keepsContentCoding, let fields = withLock({ response?.fields }) else { return [] }
+        guard options.keepsContentCoding, let fields = shared.withLock({ $0.response?.fields }) else { return [] }
         var list: [UInt8] = [], index = fields.firstIndex(of: .contentEncoding)
         while let next = index {
             let value = fields.field(at: next).value
@@ -227,48 +250,54 @@ final class AsyncRequest: @unchecked Sendable {
 
     // MARK: The client's thread's
 
-    var isCancelled: Bool { withLock { hasBeenCancelled } }
+    /// Whether nobody wants it any more, or it's over before its turn.
+    var isGivenUp: Bool { shared.withLock { $0.hasBeenCancelled || $0.isOver } }
 
     /// A streamed one's, once it's over.
-    var metrics: TransferMetrics? { withLock { finalMetrics } }
+    var metrics: TransferMetrics? { shared.withLock { $0.finalMetrics } }
 
     /// Gives the task a streamed one's head. Not when that comes: what its transfer notes is being written then.
     func giveHead() {
         guard hasNewHead, let transfer else { return }
         hasNewHead = false
         guard let response = gatherer.takeResponse(from: transfer.course.current, transfer.info, isOver: false) else { return }
-        give { self.response = response }
+        give { $0.response = response }
     }
 
     /// Whatever became of it is known.
     ///
     /// - Returns: The task to be woken, by now or a little later.
     func end(_ failure: TransferError?, _ response: Response? = nil) -> WaitingTask? {
-        withLock {
+        shared.withLock { state in
             // (Cancelled when it was over, it stays what it was.)
-            guard !isOver else { return nil }
-            (isOver, self.failure) = (true, failure)
-            if let response { self.response = response }
-            defer { task = nil }
-            return task
+            guard !state.isOver else { return nil }
+            (state.isOver, state.failure) = (true, failure)
+            if let response { state.response = response }
+            return state.task.take()
         }
     }
 
     /// No transfer will be made of it: whoever makes its body hears so here.
     func refuse(_ failure: TransferError?) -> WaitingTask? {
-        if !withLock({ isOver }) { SuppliedBody.end(of: options.request) }
-        return end(failure)
+        if !shared.withLock({ $0.isOver }) { SuppliedBody.end(of: options.request) }
+        return end(failure?.sent(false))
     }
 
     /// Its transfer is over, or won't be made.
     func didEnd(_ failure: TransferError?) -> WaitingTask? {
         guard let transfer else { return refuse(failure) }
+        var failure = failure?.sent(transfer.info.mayHaveArrived)
+        // (Who writes its body is often cancelled along with who waits for the answer, and heard first: it's one and the same end.)
+        if let cause = failure?.underlying, cause is CancellationError, failure!.code != .cancelled {
+            failure!.code = .cancelled
+            failure!.message = TransferError.cancelled.message
+        }
         giveHead()
         progress?.update(transfer.info)
         var response: Response?
         if isStreamed {
             let metrics = TransferMetrics(transfer.info, isOver: true)
-            withLock { finalMetrics = metrics }
+            shared.withLock { $0.finalMetrics = metrics }
         } else if failure == nil {
             response = gatherer.takeResponse(from: transfer.course.current, transfer.info)
         }
@@ -277,13 +306,12 @@ final class AsyncRequest: @unchecked Sendable {
     }
 
     /// A streamed one's head is there, or more of its body.
-    private func give(_ change: () -> Void) {
-        let task = withLock {
-            change()
-            defer { self.task = nil }
-            return self.task
+    private func give(_ change: (inout Shared) -> Void) {
+        let task = shared.withLock { state in
+            change(&state)
+            return state.task.take()
         }
-        if let task { loop!.wake(task) }
+        if let task = consume task { loop!.wake(task) }
     }
 }
 
@@ -306,13 +334,13 @@ extension AsyncRequest: ResponseHandler {
     func receiveBody(_ bytes: RawSpan) throws(TransferError) {
         guard isStreamed else { return try gatherer.receiveBody(bytes) }
         var isEnough = false
-        give {
-            if self.bytes.availableCapacity < bytes.byteCount {
-                self.bytes.reserveCapacity(max(self.bytes.unreadByteCount + bytes.byteCount, 2 * self.bytes.capacity))
+        give { state in
+            if state.bytes.availableCapacity < bytes.byteCount {
+                state.bytes.reserveCapacity(max(state.bytes.unreadByteCount + bytes.byteCount, 2 * state.bytes.capacity))
             }
-            self.bytes.append(copying: bytes)
-            isEnough = self.bytes.unreadByteCount >= loop!.enoughByteCount
-            if isEnough { isHeldBack = true }
+            state.bytes.append(copying: bytes)
+            isEnough = state.bytes.unreadByteCount >= loop!.enoughByteCount
+            if isEnough { state.isHeldBack = true }
         }
         if isEnough { loop!.pause(self) }
     }

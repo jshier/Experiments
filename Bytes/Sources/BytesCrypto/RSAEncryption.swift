@@ -79,7 +79,7 @@ extension RSA.PublicKey {
     private func encodeOAEP(_ message: RawSpan, _ hash: RSA.DigestAlgorithm, _ maskHash: RSA.DigestAlgorithm, _ label: RawSpan, into block: inout InlineArray<512, UInt8>) {
         let k = modulusByteCount, hashCount = hash.digestByteCount
         var seed = InlineArray<64, UInt8>(repeating: 0)
-        var generator = SystemRandomNumberGenerator()
+        var generator = SystemGenerator()
         randomFill(&seed, count: 64, using: &generator)
         var labelHash = InlineArray<64, UInt8>(repeating: 0)
         hash.hash(label, into: &labelHash)
@@ -99,7 +99,7 @@ extension RSA.PublicKey {
     /// EME-PKCS1-v1_5's encoding (RFC 8017, 7.2.1): 00 ‖ 02 ‖ at least 8 random bytes, none of them 0 ‖ 00 ‖ message.
     private func encodePKCS1(_ message: RawSpan, into block: inout InlineArray<512, UInt8>) {
         let start = modulusByteCount &- message.byteCount
-        var generator = SystemRandomNumberGenerator()
+        var generator = SystemGenerator()
         randomFill(&block, count: 512, using: &generator)
         for index in 2..<(start &- 1) {
             while block[index] == 0 {

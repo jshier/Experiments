@@ -299,7 +299,7 @@ extension Client {
     ///
     /// - Returns: `false` if it's to be asked again on another connection.
     func openTunnelStream(
-        on connection: Connection, _ route: Route, _ options: TransferOptions, tries: inout Int, deadline: Deadline,
+        on connection: Connection, _ route: Route, _ options: TransferOptions, _ hop: borrowing Hop, tries: inout Int, deadline: Deadline,
         handler: inout some ResponseHandler & TransferObserver & ~Copyable
     ) throws(TransferError) -> Bool {
         let tunnel = ProxyTunnel(), proxyTLS = connection.tls!, authority = String(decoding: route.tunnel, as: UTF8.self)
@@ -309,16 +309,17 @@ extension Client {
         defer { tunnel.frames.eraseFreeCapacity() }
         while true {
             tries &+= 1
-            options.authentication?.prepareTunnel(to: route.tunnel.span.bytes)
+            hop.authentication?.prepareTunnel(to: route.tunnel.span.bytes)
+            if let failure = hop.authentication?.takeFailure() { handler.didSecure(failure) }
             handler.didSecure("Establishing HTTP/2 proxy tunnel to \(authority)")
-            guard try Self.sendConnect(tunnel, route, options) else {
+            guard try Self.sendConnect(tunnel, route, options, hop) else {
                 guard tries < Self.maximumTunnelTryCount else { throw Self.tunnelError }
                 return false
             }
-            let status = try receiveAnswer(tunnel, proxyTLS, on: connection, options.authentication, deadline: deadline)
+            let status = try receiveAnswer(tunnel, proxyTLS, on: connection, hop.authentication, deadline: deadline)
             handler.didSecure("CONNECT Response Status \(status)")
             // (A proxy may call every answer stale: it has had enough of them.)
-            if options.authentication?.asksAgain ?? false, tries < Self.maximumTunnelTryCount {
+            if hop.authentication?.asksAgain ?? false, tries < Self.maximumTunnelTryCount {
                 // Whatever else it says to this one isn't waited for.
                 tunnel.connection.cancel(tunnel.stream)
                 continue
@@ -337,11 +338,11 @@ extension Client {
     private static var tunnelError: TransferError { TransferError(.receiveError, "Failure when receiving data from the peer") }
 
     /// - Returns: `false` if the connection takes no more streams.
-    private static func sendConnect(_ tunnel: ProxyTunnel, _ route: Route, _ options: TransferOptions) throws(TransferError) -> Bool {
-        let proxy = options.proxy!
+    private static func sendConnect(_ tunnel: ProxyTunnel, _ route: Route, _ options: TransferOptions, _ hop: borrowing Hop) throws(TransferError) -> Bool {
+        let proxy = hop.proxy!
         var text: [UInt8] = [], fields = HTTPFieldStore()
         // (Enough for all of it: one that grew would leave the credentials where it was.)
-        let byteCount = proxy.headers.reduce(256 &+ (options.authentication?.proxy.value.count ?? 0) &+ options.request.userAgent.count) { $0 &+ $1.line.count &+ 4 }
+        let byteCount = proxy.headers.reduce(256 &+ (hop.authentication?.proxy.value.count ?? 0) &+ options.request.userAgent.count) { $0 &+ $1.line.count &+ 4 }
         text.reserveCapacity(byteCount)
         fields = HTTPFieldStore(byteCapacity: byteCount, fieldCapacity: proxy.headers.count &+ 2)
         defer {
@@ -354,7 +355,7 @@ extension Client {
             text += value
             text += [0x0D, 0x0A]
         }
-        if let authorization = options.authentication?.proxy.value, !authorization.isEmpty { append("Proxy-Authorization: ", authorization) }
+        if let authorization = hop.authentication?.proxy.value, !authorization.isEmpty { append("Proxy-Authorization: ", authorization) }
         if !options.request.userAgent.isEmpty, proxy.header("User-Agent") == nil { append("User-Agent: ", options.request.userAgent) }
         for header in proxy.headers where header.kind != .removal { header.append(to: &text) }
         do throws(ExchangeFailure) { _ = try StreamedRequestHead(text.span.bytes, fields: &fields) } catch { throw TransferError.unsentTunnel }

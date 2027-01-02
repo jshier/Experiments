@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesBase64
 internal import BytesCrypto
 internal import HTTPBytes
 
@@ -9,7 +10,9 @@ public struct AuthenticationSchemes: OptionSet, Sendable {
     public init(rawValue: UInt8) { self.rawValue = rawValue }
 
     public static let basic = Self(rawValue: 1), digest = Self(rawValue: 2), bearer = Self(rawValue: 4)
-    /// `--anyauth`: the best of what the server offers, which a first request without credentials asks.
+    /// Negotiate (RFC 4559): who the user is by the tickets of their Kerberos realm, whatever name and password there are. Only for the origin that's asked first, and the user's own proxy, by their names.
+    public static let negotiate = Self(rawValue: 8)
+    /// The best of what the server offers, which a first request without credentials asks. (`--anyauth` is this and ``negotiate``, which goes by what isn't given here.)
     public static let any: Self = [.basic, .digest, .bearer]
     /// None of them would do.
     fileprivate static let unusable = Self(rawValue: 128)
@@ -27,6 +30,12 @@ final class Authentication: @unchecked Sendable {
     struct Party {
         var credentials: Credentials?
         var bearer: SecretBytes?
+        /// Who Negotiate is for, if it may be used here.
+        private(set) var target: NegotiationTarget?
+        /// What made the last token, which there may be an answer to, and the next one, if it's made already.
+        private var negotiation: Negotiation?, token: SecretBytes?
+        /// Why there's no token, until it's told.
+        var failure: String?
         var wanted = AuthenticationSchemes.basic
         /// The user's own header takes this one's place.
         var isOverridden = false
@@ -53,7 +62,7 @@ final class Authentication: @unchecked Sendable {
         mutating func prepare(method: RawSpan, target: RawSpan) -> Bool {
             clear()
             hasReadDigest = false
-            guard credentials != nil || bearer != nil else {
+            guard !isEmpty else {
                 isDone = true
                 return false
             }
@@ -74,9 +83,40 @@ final class Authentication: @unchecked Sendable {
                     bearer.withBytes { value.append(copying: $0) }
                 }
                 isDone = true
+            case .negotiate:
+                isDone = true
+                guard !isOverridden, token != nil || makeToken(), let token else { break }
+                self.token = nil
+                let byteCount = Base64.encodedByteCount(of: token.byteCount)
+                value.reserveCapacity(10 &+ byteCount)
+                value.append(ascii: "Negotiate ")
+                // Can't throw: exactly the room the characters need.
+                token.withBytes { bytes in try! value.append(alignedByteCapacity: byteCount) { writer throws(BytesError) in try Base64.encode(bytes, into: &writer) } }
             default: break
             }
             return false
+        }
+
+        /// Makes the first token for ``target``: each request has one of its own.
+        ///
+        /// - Returns: Whether there's one.
+        private mutating func makeToken() -> Bool {
+            guard let target else { return false }
+            do {
+                let negotiation = try Negotiation(target)
+                token = try negotiation.nextToken()
+                self.negotiation = negotiation
+            } catch { failure = error.words }
+            return token != nil
+        }
+
+        /// Reads what a service says to the last token.
+        ///
+        /// - Returns: Whether there's something to say to that.
+        private mutating func receiveAnswer(_ text: RawSpan) -> Bool {
+            guard let negotiation, let answer = try? Base64.decodedBytes(text), !answer.isEmpty else { return false }
+            do { token = try negotiation.nextToken(after: answer) } catch { failure = error.words }
+            return token != nil
         }
 
         /// Reads a challenge's field.
@@ -97,6 +137,10 @@ final class Authentication: @unchecked Sendable {
                             isFine = false
                         }
                     }
+                } else if Self.isScheme("Negotiate", rest) {
+                    offered.insert(.negotiate)
+                    let answer = rest.extracting(droppingFirst: 9).trimmingASCIIBlanks()
+                    if picked == .negotiate, !receiveAnswer(HTTPToken.prefix(answer, upTo: UInt8(ascii: ","))) { isFine = false }
                 } else if Self.isScheme("Basic", rest) || Self.isScheme("Bearer", rest) {
                     let scheme = Self.isScheme("Basic", rest) ? AuthenticationSchemes.basic : .bearer
                     offered.insert(scheme)
@@ -143,7 +187,9 @@ final class Authentication: @unchecked Sendable {
             let usable = offered.intersection(wanted)
             offered = []
             hasReadDigest = false
-            if usable.contains(.bearer), bearer != nil { picked = .bearer
+            // (Without a token it's another's turn: curl asks for nothing then.)
+            if usable.contains(.negotiate), !isOverridden, token != nil || makeToken() { picked = .negotiate
+            } else if usable.contains(.bearer), bearer != nil { picked = .bearer
             } else if usable.contains(.digest), credentials != nil { picked = .digest
             } else if usable.contains(.basic), credentials != nil { picked = .basic
             } else {
@@ -154,13 +200,17 @@ final class Authentication: @unchecked Sendable {
         }
 
         /// Another server's hop: its own credentials, and nothing of the last one's challenge.
-        mutating func change(credentials: Credentials?, bearer: SecretBytes?, isSameOrigin: Bool) {
+        mutating func change(credentials: Credentials?, bearer: SecretBytes?, target: NegotiationTarget?, isSameOrigin: Bool) {
+            if target != self.target { (negotiation, token) = (nil, nil) }
+            self.target = target
             if !isSameOrigin || self.credentials != credentials { digest = DigestChallenge() }
             self.credentials = credentials
             self.bearer = bearer
         }
 
-        var isEmpty: Bool { credentials == nil && bearer == nil }
+        /// Whether ``value`` is a token of Negotiate's.
+        var sendsToken: Bool { picked == .negotiate && !value.isEmpty }
+        var isEmpty: Bool { credentials == nil && bearer == nil && target == nil }
     }
 
     var server = Party(), proxy = Party()
@@ -171,6 +221,13 @@ final class Authentication: @unchecked Sendable {
     private(set) var isProbe = false
     /// The response's request is to be made again, with what it said.
     private(set) var asksAgain = false
+
+    /// What to tell the user about, once: that there's no token, and why.
+    func takeFailure() -> String? {
+        guard let failure = server.failure ?? proxy.failure else { return nil }
+        (server.failure, proxy.failure) = (nil, nil)
+        return failure
+    }
 
     deinit {
         server.clear()

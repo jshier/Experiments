@@ -18,14 +18,15 @@ public enum NameLookup {
     ///   - isNumeric: Whether only a numeric address will do, which asks nobody.
     ///   - deadline: When to stop waiting. With one the lookup has a thread of its own, which goes on until the system answers.
     public static func addresses(of name: [UInt8], port: UInt16, family: Int32 = AF_UNSPEC, isNumeric: Bool = false, deadline: Deadline = .none) throws(Failure) -> [SocketAddress] {
-        let lookup = Lookup(name, port: port, family: family, flags: name.isEmpty ? AI_PASSIVE : isNumeric ? AI_NUMERICHOST : 0)
+        let lookup = Lookup(name, port: port, family: family, flags: name.isEmpty ? AI_PASSIVE : isNumeric ? AI_NUMERICHOST : 0), answer: Lookup.Answer
         if !deadline.isNone, !isNumeric, let call = BlockingCall({ lookup.run() }) {
             guard waitUntilReady(call.descriptor, for: Int16(POLLIN), deadline) != 0 else { throw .timedOut }
+            answer = call.takeResult()!
         } else {
-            lookup.run()
+            answer = lookup.run()
         }
-        guard !lookup.found.isEmpty else { throw .notFound(lookup.error) }
-        return lookup.found
+        guard !answer.found.isEmpty else { throw .notFound(answer.error) }
+        return answer.found
     }
 
     /// What the system says about ``Failure/notFound(_:)``'s number.
@@ -35,10 +36,10 @@ public enum NameLookup {
     }
 
     /// A lookup, which outlives the wait for it when that ends first.
-    private final class Lookup: @unchecked Sendable {
+    private struct Lookup: Sendable {
+        struct Answer: Sendable { var found: [SocketAddress] = [], error = EAI_NONAME }
+
         let name: [CChar], port: UInt16, family: Int32, flags: Int32
-        /// Written by a ``BlockingCall``, and read only when that's done (hence `@unchecked`).
-        var found: [SocketAddress] = [], error = EAI_NONAME
 
         init(_ name: [UInt8], port: UInt16, family: Int32, flags: Int32) {
             self.name = name.map(CChar.init(bitPattern:)) + [0]
@@ -47,7 +48,8 @@ public enum NameLookup {
             self.flags = flags
         }
 
-        func run() {
+        func run() -> Answer {
+            var answer = Answer()
             // Unsafe: a structure with pointers, all nil. Safe: `getaddrinfo` reads only the fields set here.
             var hints = unsafe addrinfo()
             unsafe hints.ai_flags = flags
@@ -56,18 +58,19 @@ public enum NameLookup {
             var list: UnsafeMutablePointer<addrinfo>?, service: [CChar] = [0x30, 0]
             // Unsafe: C's list of addresses, read and freed here. Safe: the name ends in a zero, and each entry's address is as
             // long as the entry says. (A service is needed only where there's no name.)
-            error = name.withUnsafeBufferPointer { name in
+            answer.error = name.withUnsafeBufferPointer { name in
                 unsafe name.count == 1 ? getaddrinfo(nil, &service, &hints, &list) : getaddrinfo(name.baseAddress!, nil, &hints, &list)
             }
-            guard error == 0 else { return }
+            guard answer.error == 0 else { return answer }
             defer { unsafe freeaddrinfo(list) }
             var next = unsafe list
             while let entry = unsafe next {
                 if let address = unsafe entry.pointee.ai_addr {
-                    found.append(unsafe SocketAddress(address, byteCount: entry.pointee.ai_addrlen, port: port))
+                    answer.found.append(unsafe SocketAddress(address, byteCount: entry.pointee.ai_addrlen, port: port))
                 }
                 unsafe next = entry.pointee.ai_next
             }
+            return answer
         }
     }
 }
@@ -86,27 +89,27 @@ public func waitUntilReady(_ descriptor: Int32, for events: Int16, _ deadline: D
 }
 
 /// Waits until one of some descriptors has something to read, or has ended: with `select`, the only call here that hears of what's written to a named pipe while
-/// it waits. (`kevent`, and `poll`, which is made of it, look at one only when they begin.)
+/// it waits, and of its end at all. (`kevent`, and `poll`, which is made of it, see what's in one when they begin, and never that its last writer has gone.)
 ///
-/// (Descriptors from 1,024 on, which `select` can't take, wait with `poll` after all.)
-///
+/// - Parameter descriptors: Any number of any value; negative ones are passed over.
 /// - Returns: Which have; none when the deadline passed first or a signal came.
 public func waitUntilReadable(_ descriptors: [Int32], _ deadline: Deadline) -> [Bool] {
-    guard descriptors.allSatisfy({ 0..<FD_SETSIZE ~= $0 }) else {
-        var entries = descriptors.map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
-        // Unsafe: `poll` reads and writes the entries. Safe: it's given their number.
-        guard unsafe poll(&entries, nfds_t(entries.count), deadline.pollTimeout) > 0 else { return descriptors.map { _ in false } }
-        return entries.map { $0.revents != 0 }
-    }
-    var set = fd_set(), timeout = timeval()
-    // (Whole words, little-endian: a descriptor's bit is that of its byte.) Unsafe: bytes by index. Safe: no descriptor is outside the set, as was just seen.
-    withUnsafeMutableBytes(of: &set) { bytes in for descriptor in descriptors { unsafe bytes[Int(descriptor) >> 3] |= 1 << UInt8(descriptor & 7) } }
+    let last = max(descriptors.max() ?? -1, -1)
+    // A bit for each descriptor, in whole words, as C's `fd_set` has them (but of any size): a descriptor's is that of its byte, as words are little-endian.
+    var set = [UInt64](repeating: 0, count: Int(max(last, 0)) / 64 + 1), timeout = timeval()
+    for descriptor in descriptors where descriptor >= 0 { set[Int(descriptor) / 64] |= 1 << UInt64(descriptor % 64) }
     if !deadline.isNone {
         let current = now(), left = deadline.time > current ? deadline.time - current : 0
         timeout = timeval(tv_sec: Int(min(left / 1_000_000_000, 86400)), tv_usec: Int32(left % 1_000_000_000 / 1000))
     }
-    // Unsafe: `select` reads and writes the set, and reads the time. Safe: each is the type it takes, and no descriptor is outside the set.
-    let count = withUnsafePointer(to: &timeout) { unsafe select((descriptors.max() ?? -1) + 1, &set, nil, nil, deadline.isNone ? nil : UnsafeMutablePointer(mutating: $0)) }
+    // Unsafe: C reads and writes the set, and reads the time. Safe: the set has a bit for each descriptor below the number it's told, and both are only used for the call.
+    let count = withUnsafeMutablePointer(to: &timeout) { timeout in set.withUnsafeMutableBytes { unsafe selectAny(last + 1, $0.baseAddress!, nil, nil, deadline.isNone ? nil : timeout) } }
     guard count > 0 else { return descriptors.map { _ in false } }
-    return withUnsafeBytes(of: &set) { bytes in descriptors.map { unsafe bytes[Int($0) >> 3] >> UInt8($0 & 7) & 1 != 0 } }
+    return descriptors.map { $0 >= 0 && set[Int($0) / 64] >> UInt64($0 % 64) & 1 != 0 }
 }
+
+/// `select` for any number of descriptors: what C has by that name with `_DARWIN_UNLIMITED_SELECT`. The usual one refuses those from 1,024 on.
+@_extern(c, "select$DARWIN_EXTSN")
+private func selectAny(
+    _ count: Int32, _ reading: UnsafeMutableRawPointer?, _ writing: UnsafeMutableRawPointer?, _ failing: UnsafeMutableRawPointer?, _ timeout: UnsafeMutablePointer<timeval>?
+) -> Int32

@@ -87,8 +87,8 @@ package struct DynamicFieldTable: ~Copyable {
             slots &<<= 1
         }
         entryMask = slots &- 1
-        // In place of the ring, until there's an entry.
-        entries = MaskedTable(uninitializedCount: 1)
+        // In place of the ring, until there's an entry. (Unsafe: uninitialized. Safe: it isn't read: no number is an entry's.)
+        entries = unsafe MaskedTable(uninitializedCount: 1)
         // Unsafe: an address made up. Safe: it isn't used (`hasMemory`), and 16 isn't null.
         unsafe bytes = UnsafeMutableRawPointer(bitPattern: 16).unsafelyUnwrapped
     }
@@ -96,8 +96,8 @@ package struct DynamicFieldTable: ~Copyable {
     /// Makes the ring and the store, for the first entry.
     @usableFromInline @inline(never)
     mutating func makeMemory() {
-        // Each slot is written by an insertion before it's read (`contains(number:)`).
-        entries = MaskedTable(uninitializedCount: entryMask &+ 1)
+        // Unsafe: uninitialized. Safe: each slot is written by an insertion before it's read (`contains(number:)`).
+        entries = unsafe MaskedTable(uninitializedCount: entryMask &+ 1)
         // Unsafe: an allocation owned by this table and freed in `deinit`.
         unsafe bytes = UnsafeMutableRawPointer.allocate(byteCount: byteCapacity, alignment: 16)
         hasMemory = true

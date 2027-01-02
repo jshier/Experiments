@@ -1,5 +1,5 @@
 package import Bytes
-package import BytesCrypto
+import BytesCrypto
 
 // The handshake's wire types (RFC 8446, 4 and B.3), and the two halves of reading and writing its messages: a reader
 // whose every failure is `decode_error`, and length-prefixed vectors in a growing array.
@@ -116,35 +116,35 @@ package struct TLSMessageReader: ~Copyable, ~Escapable {
     package var isAtEnd: Bool { reader.isAtEnd }
 
     @_lifetime(self: copy self)
-    package mutating func uint8() throws(TLSAlert) -> UInt8 {
+    package mutating func uint8() throws(TLSFailure) -> UInt8 {
         do throws(BytesError) { return try reader.read(UInt8.self) } catch { throw .decodeError }
     }
 
     @_lifetime(self: copy self)
-    package mutating func uint16() throws(TLSAlert) -> UInt16 {
+    package mutating func uint16() throws(TLSFailure) -> UInt16 {
         do throws(BytesError) { return try reader.read(UInt16.self) } catch { throw .decodeError }
     }
 
     /// The next `count` bytes.
     @_lifetime(copy self)
-    package mutating func bytes(_ count: Int) throws(TLSAlert) -> RawSpan {
+    package mutating func bytes(_ count: Int) throws(TLSFailure) -> RawSpan {
         do throws(BytesError) { return try reader.readSection(byteCount: count).span } catch { throw .decodeError }
     }
 
     /// A vector whose length comes first, in as many bytes as `L` has.
     @_lifetime(copy self)
-    package mutating func vector<L: ByteGroup>(_ length: L.Type) throws(TLSAlert) -> RawSpan {
+    package mutating func vector<L: ByteGroup>(_ length: L.Type) throws(TLSFailure) -> RawSpan {
         do throws(BytesError) { return try reader.read(bytesPrefixedBy: L.self) } catch { throw .decodeError }
     }
 
     /// A vector whose length comes first, in one byte (which isn't a `ByteGroup`).
     @_lifetime(copy self)
-    package mutating func vector(_: Byte.Type) throws(TLSAlert) -> RawSpan {
+    package mutating func vector(_: Byte.Type) throws(TLSFailure) -> RawSpan {
         try bytes(Int(uint8()))
     }
 
     /// Fails unless everything was read.
-    package func expectEnd() throws(TLSAlert) {
+    package func expectEnd() throws(TLSFailure) {
         guard reader.isAtEnd else { throw .decodeError }
     }
 }
@@ -152,7 +152,7 @@ package struct TLSMessageReader: ~Copyable, ~Escapable {
 extension TLSMessageReader {
     /// `CertificateStatus` (RFC 6066, 8): an OCSP response, the only kind there is.
     @_lifetime(copy self)
-    mutating func certificateStatus() throws(TLSAlert) -> RawSpan {
+    mutating func certificateStatus() throws(TLSFailure) -> RawSpan {
         guard try uint8() == 1 else { throw .illegalParameter }
         let response = try vector(Byte3.self)
         guard !response.isEmpty else { throw .decodeError }
@@ -175,7 +175,7 @@ struct TLSExtensionReader: ~Copyable, ~Escapable {
 
     /// The next extension's contents, its type in `type`, or nil at the block's end.
     @_lifetime(copy self)
-    mutating func next(type: inout UInt16) throws(TLSAlert) -> RawSpan? {
+    mutating func next(type: inout UInt16) throws(TLSFailure) -> RawSpan? {
         guard !reader.isAtEnd else { return nil }
         type = try reader.uint16()
         // RFC 8446, 4.2: no more than one extension of a type in a block. (64 is a local limit, which bounds the search.)

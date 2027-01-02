@@ -58,6 +58,31 @@ package slow 'public let two = 2' 'two == 2'
 echo '@Test func waits() { Issue.record("Time limit was exceeded: 60.000 seconds") }' >> "$work/slow/Tests/LibTests/Tests.swift"
 check "a time limit" "$(lines slow | grep -oE 'FAIL slow LibTests[^ ]*' | paste -s -d ' ' -)" "FAIL slow LibTests FAIL slow LibTests-alone"
 
+# With a sanitizer: what the list has, and nothing else. A race and a read past an end fail a bundle whose tests pass.
+mkdir -p "$work/Tools"
+printf "# a comment\ngood\ttsan\tLibTests\nracing\ttsan\tLibTests\npast\tasan\t*\n" > "$work/Tools/sanitizers.tsv"
+package racing 'import Foundation
+nonisolated(unsafe) var count = 0
+@inline(never) func add() { count += 1 }
+public func race() -> Int {
+    let ended = DispatchSemaphore(value: 0)
+    for _ in 0..<2 { Thread.detachNewThread { for _ in 0..<1000 { add() }; ended.signal() } }
+    for _ in 0..<2 { ended.wait() }
+    return count
+}' 'race() > 0'
+package past 'public func past(_ count: Int) -> Int {
+    let memory = UnsafeMutablePointer<Int>.allocate(capacity: count)
+    defer { memory.deallocate() }
+    memory.initialize(repeating: 1, count: count)
+    return memory[count]
+}' 'past(4) != 1'
+sanitized() { "$tool" --jobs 2 --root "$work" "$@" 2> "$work/errors" | cut -f1-3,5 | sed -E "s/ after .*//; s/[0-9]+ reports/reports/" | LC_ALL=C sort | tr "\t\n" " ;"; echo "${PIPESTATUS[0]}"; }
+check "what the thread sanitizer finds" "$(sanitized --only tsan | sed -E 's/Test run[^;]*//g')" "FAIL racing LibTests-tsan reports of the sanitizer; ;ok good LibTests-tsan ;ok good build-tsan ;ok racing build-tsan ;1"
+check "the race is shown" "$(grep -c "ThreadSanitizer: data race" "$work/errors" | sed "s/[1-9][0-9]*/some/")" some
+check "what the address sanitizer finds" "$(sanitized --only asan past | grep -o "FAIL past LibTests-asan reports of the sanitizer")" "FAIL past LibTests-asan reports of the sanitizer"
+check "a package without any" "$(sanitized --only asan good; cat "$work/errors")" "0
+good: nothing for asan in sanitizers.tsv"
+
 # What changed, and who uses it.
 export EXPERIMENTS_TOOLS_CACHE="$work/cache"
 repository="$work/repository"

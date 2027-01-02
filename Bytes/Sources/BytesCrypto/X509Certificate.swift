@@ -18,8 +18,8 @@ public import Bytes
 /// Strict DER: definite lengths in their shortest form, no bytes after any element inside its parent or after the
 /// certificate, booleans `00` or `FF`, integers in their shortest form, bit strings with zero padding, times in
 /// RFC 5280's forms (UTC, to the second), the outer and inner signature algorithms identical, no extension twice,
-/// extensions only in v3 certificates, and no field equal to its `DEFAULT` written out (a `critical` or `cA` of `FALSE`,
-/// a `version` of v1; none of the system's 151 root certificates has one). The order of `SET OF` elements (relative
+/// extensions only in v3 certificates, and no version written out that's its `DEFAULT`, v1. Two other defaults may be: a
+/// `critical` or `cA` of `FALSE`, which some tools write, and OpenSSL reads. The order of `SET OF` elements (relative
 /// names with several attributes) isn't checked. Anything malformed throws; nothing traps.
 public struct X509Certificate: ~Escapable {
     /// The certificate's DER encoding, exactly.
@@ -72,7 +72,7 @@ public struct X509Certificate: ~Escapable {
     }
 
     /// The serial number's contents: a big-endian two's-complement integer in its shortest form.
-    package var serialNumber: RawSpan {
+    public var serialNumber: RawSpan {
         @_lifetime(copy self) get { layout.serialNumber }
     }
 
@@ -659,10 +659,8 @@ struct X509Layout: ~Escapable {
         let identifier = try fields.readASN1Contents(.objectIdentifier)
         try ASN1ObjectIdentifier.validate(identifier)
         var isCritical = false
-        if fields.nextASN1Tag == .boolean {
-            isCritical = try boolean(fields.readASN1Contents(.boolean))
-            guard isCritical else { throw .invalidValue } // FALSE is the default: omitted in DER.
-        }
+        // (FALSE is the default, which DER omits; but it's written, and means the same.)
+        if fields.nextASN1Tag == .boolean { isCritical = try boolean(fields.readASN1Contents(.boolean)) }
         let value = try fields.readASN1Contents(.octetString)
         try fields.expectEnd()
         return X509Extension(identifierContents: identifier, isCritical: isCritical, value: value)
@@ -672,10 +670,8 @@ struct X509Layout: ~Escapable {
     static func parseBasicConstraints(_ value: RawSpan) throws(BytesError) -> X509BasicConstraints {
         try parseDER(value, .sequence) { fields throws(BytesError) in
             var constraints = X509BasicConstraints(isCertificateAuthority: false, pathLengthConstraint: nil)
-            if fields.nextASN1Tag == .boolean {
-                constraints.isCertificateAuthority = try boolean(fields.readASN1Contents(.boolean))
-                guard constraints.isCertificateAuthority else { throw .invalidValue } // FALSE is the default: omitted in DER.
-            }
+            // (FALSE may be written out, as in `extensionParts`.)
+            if fields.nextASN1Tag == .boolean { constraints.isCertificateAuthority = try boolean(fields.readASN1Contents(.boolean)) }
             if fields.nextASN1Tag == .integer {
                 constraints.pathLengthConstraint = try fields.readASN1SmallInteger() // Negative ones throw.
             }
@@ -861,7 +857,7 @@ public extension X509Certificate {
     /// Whether this certificate's signature verifies with `issuer`'s public key: RSA PKCS #1 v1.5
     /// (`sha1WithRSAEncryption`, `sha224WithRSAEncryption`, `sha256WithRSAEncryption`, `sha384WithRSAEncryption`,
     /// `sha512WithRSAEncryption`, their parameters `NULL` or absent) or RSASSA-PSS (SHA-256, SHA-384, or SHA-512 with
-    /// MGF1 over the same hash) with an RSA key of 1024 to 4096 bits, ECDSA (`ecdsaWithSHA256`, `ecdsaWithSHA384`,
+    /// MGF1 over the same hash) with an RSA key of 1024 to 8192 bits, ECDSA (`ecdsaWithSHA256`, `ecdsaWithSHA384`,
     /// `ecdsaWithSHA512`) with a P-256, P-384, or P-521 key, or Ed25519 (RFC 8410).
     ///
     /// Only the signature is checked: a chain needs the names, validity, and constraints checked too, and its root

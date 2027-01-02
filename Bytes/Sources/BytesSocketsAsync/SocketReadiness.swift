@@ -1,3 +1,6 @@
+internal import Bytes
+public import BytesSockets
+internal import BytesWaiting
 internal import Darwin
 internal import Synchronization
 
@@ -27,7 +30,7 @@ public final class SocketReadiness: Sendable {
         /// Something may have come. (Or may not: whoever is told tries, and waits again.)
         case ready
         case timedOut
-        /// The task was cancelled.
+        /// A task that waited was cancelled: this one, or another that waited beside it. (`Task.isCancelled` says which; if it isn't, wait again.)
         case cancelled
     }
 
@@ -39,21 +42,25 @@ public final class SocketReadiness: Sendable {
         case time
     }
 
-    /// Safe: a continuation has to be resumed exactly once. It's kept in one list, with the lock, and whoever takes it out resumes it.
-    @safe
-    private struct Waiter {
-        private let continuation: UnsafeContinuation<Outcome, Never>
+    /// A task that waits: it has to be resumed once, which the compiler sees to.
+    private struct Waiter: ~Copyable {
+        let continuation: Continuation<Outcome, Never>
         let deadline: Deadline
-
-        init(_ continuation: UnsafeContinuation<Outcome, Never>, _ deadline: Deadline) {
-            unsafe self.continuation = continuation
-            self.deadline = deadline
-        }
-
-        func resume(_ outcome: Outcome) { unsafe continuation.resume(returning: outcome) }
     }
 
-    private struct State {
+    /// What leaves the lock: tasks to be resumed without it. Resuming a task takes a lock of the task's own, which whoever cancels it has while the cancellation handler waits for
+    /// ours. (With one each they'd wait for ever, and the shared thread with them.)
+    private struct Woken: ~Copyable {
+        var readers = WaiterQueue<Waiter>(), senders = WaiterQueue<Waiter>()
+        /// Whether there's a call to make, and when there's something to do next.
+        var calls = false, next = UInt64.max
+
+        consuming func resume(_ outcome: Outcome) {
+            while let waiter = readers.popFirst() ?? senders.popFirst() { waiter.continuation.resume(returning: outcome) }
+        }
+    }
+
+    private struct State: ~Copyable {
         /// Something came that nobody waited for.
         var isReadable = false
         /// Somebody called ``SocketReadiness/wake()`` when nobody waited. Apart from the above, which a sender may take that watches reading.
@@ -68,7 +75,7 @@ public final class SocketReadiness: Sendable {
         var callTime = UInt64.max
         /// How often senders were woken.
         var sendingTurn: UInt = 0
-        var readers: [Waiter] = [], senders: [Waiter] = []
+        var readers = WaiterQueue<Waiter>(), senders = WaiterQueue<Waiter>()
     }
 
     /// -1 for none.
@@ -122,26 +129,29 @@ public final class SocketReadiness: Sendable {
 
     /// Says that something came, as a socket would. From any thread, and it does nothing at once but wake tasks: a call that's due comes from the shared thread, after whatever it's doing.
     public func tell() {
-        let isCallDue = state.withLock { state in
-            guard !state.isOver else { return false }
-            Self.arrive(&state)
-            guard state.watchesReading else { return false }
+        let woken = state.withLock { state in
+            guard !state.isOver else { return Woken() }
+            var woken = Woken(readers: Self.arrive(&state))
+            guard state.watchesReading else { return woken }
             state.watchesReading = false
-            guard state.callTime > 0 else { return false }
+            guard state.callTime > 0 else { return woken }
             state.callTime = 0
-            return true
+            woken.calls = true
+            return woken
         }
+        let isCallDue = woken.calls
+        woken.resume(.ready)
         if isCallDue { poller.look(at: 0, for: self) }
     }
 
     /// Watches no longer; whoever waits, or will, is told ``Outcome/ready``.
     public func end() {
         poller.remove(self)
-        state.withLock { state in
+        let woken = state.withLock { state in
             (state.hasEnded, state.isOver) = (true, true)
-            Self.wake(&state.readers, .ready)
-            Self.wake(&state.senders, .ready)
+            return Woken(readers: state.readers.removeAll(), senders: state.senders.removeAll())
         }
+        woken.resume(.ready)
     }
 
     // MARK: - Waiting
@@ -166,10 +176,11 @@ public final class SocketReadiness: Sendable {
 
     /// Tells the tasks that wait for sending to look again.
     public func wakeSenders() {
-        state.withLock { state in
+        let woken = state.withLock { state in
             state.sendingTurn &+= 1
-            Self.wake(&state.senders, .ready)
+            return Woken(senders: state.senders.removeAll())
         }
+        woken.resume(.ready)
     }
 
     /// Ends the waits of ``waitUntilReadable(until:)`` as if something had come, or the next one at once if nobody waits: it's never lost. For what a task has to look at
@@ -177,46 +188,42 @@ public final class SocketReadiness: Sendable {
     ///
     /// From any thread. It's no system call of its own.
     public func wake() {
-        state.withLock { state in
+        let woken = state.withLock { state in
             state.isWoken = state.readers.isEmpty
-            Self.wake(&state.readers, .ready)
+            return Woken(readers: state.readers.removeAll())
         }
+        woken.resume(.ready)
     }
 
     /// - Parameters:
     ///   - waits: Whether there's something to wait for, asked with the lock.
     ///   - list: Where to put whoever waits.
-    private func wait(until deadline: Deadline, if waits: (inout State) -> Bool, in list: (inout State, Waiter) -> Void) async -> Outcome {
+    private func wait(until deadline: Deadline, if waits: (inout State) -> Bool, in list: (inout State, consuming Waiter) -> Void) async -> Outcome {
         await withTaskCancellationHandler {
-            // Unsafe: as ``Waiter`` says. Safe: it's put in a list, or resumed here.
-            await unsafe withUnsafeContinuation { (continuation: UnsafeContinuation<Outcome, Never>) in
+            // (Not `wait(in:_:)`: the shared thread has to hear of a deadline, after the lock is let go of and before this task sleeps.)
+            await withContinuation(of: Outcome.self) { continuation in
+                var held = Optional(consume continuation)
                 let outcome: Outcome? = state.withLock { state in
                     // (Asked with the lock: a cancellation before this isn't told to the handler's list, and one after it is.)
                     if Task.isCancelled { return .cancelled }
                     guard waits(&state) else { return .ready }
-                    list(&state, unsafe Waiter(continuation, deadline))
+                    list(&state, Waiter(continuation: held.take()!, deadline: deadline))
                     return nil
                 }
-                if let outcome { return unsafe continuation.resume(returning: outcome) }
+                if let continuation = held.take() { return continuation.resume(returning: outcome!) }
                 if !deadline.isNone { poller.look(at: deadline.time, for: self) }
             }
         } onCancel: {
             // (Which of several tasks isn't known: the others are told that they may try, and wait again.)
-            state.withLock { state in
-                Self.wake(&state.readers, .cancelled)
-                Self.wake(&state.senders, .cancelled)
-            }
+            let woken = state.withLock { Woken(readers: $0.readers.removeAll(), senders: $0.senders.removeAll()) }
+            woken.resume(.cancelled)
         }
     }
 
-    private static func wake(_ waiters: inout [Waiter], _ outcome: Outcome) {
-        for waiter in waiters { waiter.resume(outcome) }
-        waiters.removeAll(keepingCapacity: true)
-    }
-
-    private static func arrive(_ state: inout State) {
+    /// - Returns: Whoever waited for it, to be told without the lock.
+    private static func arrive(_ state: inout State) -> WaiterQueue<Waiter> {
         state.isReadable = state.readers.isEmpty
-        wake(&state.readers, .ready)
+        return state.readers.removeAll()
     }
 
     // MARK: - Calls
@@ -258,12 +265,13 @@ public final class SocketReadiness: Sendable {
     // MARK: - Events
 
     fileprivate func readable(hasEnded: Bool) {
-        let calls = state.withLock { state in
+        let woken = state.withLock { state in
             if hasEnded { state.hasEnded = true }
-            Self.arrive(&state)
             defer { state.watchesReading = false }
-            return state.watchesReading
+            return Woken(readers: Self.arrive(&state), calls: state.watchesReading)
         }
+        let calls = woken.calls
+        woken.resume(.ready)
         if calls { onCall(.ready) }
     }
 
@@ -276,25 +284,21 @@ public final class SocketReadiness: Sendable {
     ///
     /// - Returns: When there's something to do next.
     fileprivate func expire(at time: UInt64) -> UInt64 {
-        let (next, calls) = state.withLock { state in
+        let woken = state.withLock { state in
             var next = UInt64.max
-            func expire(_ waiters: inout [Waiter]) {
-                waiters.removeAll { waiter in
-                    guard !waiter.deadline.isNone else { return false }
-                    guard waiter.deadline.time <= time else {
-                        next = min(next, waiter.deadline.time)
-                        return false
-                    }
-                    waiter.resume(.timedOut)
-                    return true
-                }
+            func isLate(_ waiter: borrowing Waiter) -> Bool {
+                if waiter.deadline.isNone { return false }
+                if waiter.deadline.time <= time { return true }
+                next = min(next, waiter.deadline.time)
+                return false
             }
-            expire(&state.readers)
-            expire(&state.senders)
-            let calls = state.callTime <= time
-            if calls { state.callTime = .max }
-            return (min(next, state.callTime), calls)
+            var woken = Woken(readers: state.readers.removeAll(where: isLate), senders: state.senders.removeAll(where: isLate))
+            if state.callTime <= time { (woken.calls, state.callTime) = (true, .max) }
+            woken.next = min(next, state.callTime)
+            return woken
         }
+        let next = woken.next, calls = woken.calls
+        woken.resume(.timedOut)
         if calls { onCall(.time) }
         return next
     }

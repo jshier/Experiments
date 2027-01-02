@@ -37,7 +37,8 @@ import Testing
     /// holds), for 16-, 32-, and 64-byte groups.
     @Test(arguments: [1, 4, 8, 32, 64, 1 << 12])
     func groupFills(count: Int) {
-        var table = MaskedTable<Int16>(uninitializedCount: count)
+        // Unsafe: uninitialized. Safe: filled at once.
+        var table = unsafe MaskedTable<Int16>(uninitializedCount: count)
         table.fill(.min, groupedAs: SIMD32<Int16>.self)
         #expect(Self.entries(table) == [Int16](repeating: .min, count: count))
         table.fill(7, groupedAs: SIMD8<Int16>.self)
@@ -52,7 +53,8 @@ import Testing
     /// (0: `SIMD3(repeating: 5)` is `[5, 5, 5, 0]` in memory) over every fourth entry.
     @Test func groupsWithAPaddingLaneTrap() async {
         await #expect(processExitsWith: .failure) {
-            var table = MaskedTable<Int32>(uninitializedCount: 16)
+            // Unsafe: uninitialized. Safe: it traps before anything is read.
+            var table = unsafe MaskedTable<Int32>(uninitializedCount: 16)
             table.fill(5, groupedAs: SIMD3<Int32>.self)
         }
     }

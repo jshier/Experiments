@@ -56,7 +56,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     var handshakeRecords = HeapBlock(TLSHandshakeRecords())
     /// TLS 1.2's records, if the server chose that version, from this side's ChangeCipherSpec on.
     var records12 = HeapBlock<TLS12Records>()
-    /// The warnings a server of TLS 1.2 sent during the handshake.
+    /// The warnings a server sent during the handshake: TLS 1.2's, and user_canceled.
     var warningCount = 0
     var handshake: TLSClientHandshake
     /// Records of the handshake not written yet, from `pendingOffset`.
@@ -99,7 +99,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         }
     }
 
-    /// The server's certificates, DER, its own first.
+    /// The server's certificates, DER, its own first, as it sent them, also after the handshake and after a refusal: ``TLSClientHandshake/certificateChain``.
     public var certificateChain: [[UInt8]] { handshake.certificateChain }
     /// The OCSP response the server sent with its certificate, DER, or nil: ``TLSClientHandshake/certificateStatus``.
     public var certificateStatus: [UInt8]? { handshake.certificateStatus }
@@ -111,8 +111,8 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     public var cipherSuite: TLSCipherSuite? { handshake.cipherSuite }
     /// TLS 1.2's, if the server chose that version.
     public var tls12CipherSuite: TLS12CipherSuite? { handshake.tls12CipherSuite }
-    /// The traffic secret protecting what `sender` sends at `level`, as ``TLSClientHandshake/secret(_:_:)``: with
-    /// ``clientRandom``, what a key log (`SSLKEYLOGFILE`) holds. Nil once the
+    /// The traffic secret protecting what `sender` sends at `level`, as ``TLSClientHandshake/secret(_:_:)``. (A key log has its own way:
+    /// ``TLSClientConfiguration/keyLog``.) Nil once the
     /// connection has its keys, unless ``TLSClientConfiguration/keepsTrafficSecrets`` is set; then the application level's stay the first ones after a KeyUpdate.
     public func secret(_ level: TLSEncryptionLevel, _ sender: TLSSender) -> TLSSecret? { handshake.secret(level, sender) }
     /// The ClientHello's random: how a key log names the connection.
@@ -152,7 +152,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         guard failure == nil else { return }
         erasingDeadStack(depth: handshakeStackDepth) {
             handshake.rejectCertificate(alert)
-            _ = fail(.failed(alert))
+            _ = fail(.failed(TLSFailure(alert, .certificateRefused)))
         }
     }
 
@@ -210,7 +210,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         // Judged by its first byte, then its length, before the rest is waited for: a plain HTTP server's answer fails
         // at once.
         let start: TLSRecordHeader?
-        do throws(TLSAlert) { start = try TLSRecordHeader(input) } catch { throw .failed(error) }
+        do throws(TLSAlert) { start = try TLSRecordHeader(input) } catch { throw .failed(TLSFailure(error, handshake.version == nil ? .notTLS : nil)) }
         guard let header = start else { return nil }
         let type = header.type, length = header.byteCount
         let isProtected = type == .applicationData
@@ -249,7 +249,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
             guard let result = try handshakeRecords.value.opener.value?.open(header: header, body: body, into: &raw) else { throw .internalError }
             opened = result
         } catch {
-            throw .failed(error)
+            throw .failed(TLSFailure(error))
         }
         // Application data can't come before the server's Finished (it sends none early to a client it hasn't resumed).
         guard opened.type != .applicationData else { throw .failed(.unexpectedMessage) }
@@ -265,8 +265,10 @@ public struct TLSClientConnection: ~Copyable, Sendable {
             // Before the server has chosen a version, a warning may be an older one's, which needn't end anything: that
             // it doesn't know the name asked for.
             if alert == .unrecognizedName, content.byte(at: 0) == 1, handshake.version == nil, handshake.configuration.offersTLS12 {
-                return try countWarning12()
+                return try countWarning()
             }
+            // RFC 8446, 6.1: close_notify follows, and that's the end, as from ``TLSRecordOpener`` later.
+            if alert == .userCanceled { return try countWarning() }
             // A server without any version offered says so with this one, unprotected.
             throw alert == .protocolVersion && handshakeRecords.value.opener.value == nil ? .unsupportedServerVersion : .peerAlert(alert)
         }
@@ -502,7 +504,7 @@ private extension TLSRecordOpener? {
         switch self {
         case let .some(opener):
             let alert = opener.alert ?? .internalError
-            return opener.receivedAlert ? .peerAlert(alert) : .failed(alert)
+            return opener.receivedAlert ? .peerAlert(alert) : .failed(TLSFailure(alert))
         case .none:
             return .failed(.internalError)
         }

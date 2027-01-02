@@ -2,6 +2,7 @@ import Bytes
 import BytesCrypto
 import BytesTesting
 import BytesTestSupport
+import BytesTLS
 import Foundation
 import SwurlCore
 import Testing
@@ -107,6 +108,17 @@ struct AcceptedChainsTests {
         #expect(verdict(chain) == (isGood ? nil : .peerVerificationFailed))
     }
 
+    /// The path is remembered with it: the server's certificate, those between, whatever came beside them, and the root, which the server mostly doesn't send.
+    @Test func keepsThePath() throws {
+        for name in ["valid", "valid-any-order", "valid-extra"] {
+            let chain = try Fixture.chain(name), options = try Fixture.options(name), judge = try SharedTrust().judge(for: options)
+            let paths = try (0..<2).map { _ in try TrustedRoots.verify(chain, status: nil, host: Fixture.host, options, by: judge, unixTime: Fixture.time)?.certificates }
+            let path = try #require(paths[0]), root = try X509Certificate.decodePEM(Data(contentsOf: TestData.file(set: "tls-certificates", name: "\(name).store.pem")).span.bytes)
+            #expect(paths[1] == path && path.count > 2, "\(name)")
+            #expect(path.first == chain.first && root.contains(path.last!) && path.dropFirst().dropLast().allSatisfy(chain.contains), "\(name)")
+        }
+    }
+
     /// A chain that's remembered isn't checked: one no check would let pass does, once it's put there.
     @Test func skipsTheCheck() throws {
         let chain = try Fixture.chain("self-signed"), options = try Fixture.options("self-signed")
@@ -124,7 +136,7 @@ struct AcceptedChainsTests {
         let chain = try Fixture.chain("valid"), client = Client()
         var options = try Fixture.options("valid")
         func verdict(status: [UInt8]? = nil) -> TransferErrorCode? {
-            refusal { () throws(Connection.CertificateRefusal) in try client.verify(chain, status: status, host: Fixture.host, options) }
+            refusal { () throws(Connection.CertificateRefusal) in try client.verify(chain, status: status, host: Fixture.host, options, for: TransferOptions()) }
         }
         #expect(verdict() == nil)
         options.pinnedKey = Array("sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".utf8)

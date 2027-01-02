@@ -57,7 +57,8 @@ public struct OwnThreads: TestTrait, SuiteTrait, TestScoping {
     /// Runs `function` on `threads`, cancelled with an issue recorded if it runs past the time limit. The timer is a child
     /// task on the same threads, woken by Dispatch (``sleep(for:)``): it fires on time whatever the pool is doing.
     private func limited(_ function: @concurrent @Sendable () async throws -> Void, on threads: TestThreads, test: Test) async throws {
-        let timeLimit = timeLimit
+        // (With a sanitizer everything takes several times as long: a limit is for what hangs.)
+        let timeLimit = isSanitizedBuild ? timeLimit * 4 : timeLimit
         // The group awaits both children before it returns: `function` doesn't outlive the call (checked at run time).
         try await withoutActuallyEscaping(function) { function in
             try await limited(escaping: function, on: threads, test: test, timeLimit: timeLimit)

@@ -1,5 +1,6 @@
 import Bytes
 import BytesSockets
+import BytesSocketsAsync
 import BytesTesting
 import Darwin
 import Synchronization
@@ -49,6 +50,38 @@ struct SocketReadinessTests {
             #expect(await outcome == .ready)
             #expect(pair.hear() == text)
         }
+        readiness.end()
+    }
+
+    /// A task that waits is told and cancelled at the same moment, by two threads. Resuming it takes a lock that cancelling it holds while the handler runs: with the lock of the
+    /// waiting list held too, both stood still within twenty turns, and with them the thread that waits for all sockets.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `told and cancelled at once`() async throws {
+        let readiness = try #require(SocketReadiness { _ in }), (turns, turn) = AsyncStream<Void>.makeStream()
+        // (On a thread of its own, which a failure leaves behind: nothing ends one that stands still.)
+        #expect(startDetachedThread {
+            for _ in 0..<5000 {
+                let isWaiting = Atomic(false), ready = Atomic(0)
+                let task = Task(executorPreference: OwnThreads.executor) {
+                    isWaiting.store(true, ordering: .relaxed)
+                    _ = await readiness.waitUntilReadable()
+                }
+                while !isWaiting.load(ordering: .relaxed) {}
+                func meet() {
+                    ready.add(1, ordering: .relaxed)
+                    while ready.load(ordering: .relaxed) < 2 {}
+                }
+                let teller = JoinableThread {
+                    meet()
+                    readiness.tell()
+                }!
+                meet()
+                task.cancel()
+                teller.join()
+            }
+            turn.finish()
+        })
+        for await _ in turns {}
+        #expect(!Task.isCancelled)
         readiness.end()
     }
 

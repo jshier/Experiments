@@ -187,7 +187,7 @@ public extension RSA {
         public func pssSignature(digest: RawSpan, parameters: PSSParameters) throws(BytesError) -> [UInt8] {
             guard parameters.saltByteCount >= 0, parameters.saltByteCount <= 512 else { throw .invalidValue }
             var salt = InlineArray<512, UInt8>(repeating: 0)
-            var generator = SystemRandomNumberGenerator()
+            var generator = SystemGenerator()
             randomFill(&salt, count: (parameters.saltByteCount &+ 7) & ~7, using: &generator)
             return try pssSignature(digest: digest, parameters: parameters, salt: salt.span.bytes.extracting(first: parameters.saltByteCount))
         }
@@ -282,13 +282,21 @@ public extension RSA {
 extension RSA.PublicKey {
     /// EMSA-PKCS1-v1_5's encoding of `digest` in ``modulusByteCount`` bytes (00 01 FF … FF 00 ‖ DigestInfo), or nil
     /// for a digest of the wrong length or a modulus too short for it.
+    @inline(__always)
     func pkcs1Encoding(digest: RawSpan, digestAlgorithm: RSA.DigestAlgorithm) -> InlineArray<512, UInt8>? {
-        let k = modulusByteCount
+        RSA.pkcs1Encoding(byteCount: modulusByteCount, digest: digest, digestAlgorithm: digestAlgorithm)
+    }
+}
+
+extension RSA {
+    /// The same in the first `k` bytes, for a key of any size: k is at most `n`.
+    @inline(__always)
+    static func pkcs1Encoding<let n: Int>(byteCount k: Int, digest: RawSpan, digestAlgorithm: DigestAlgorithm) -> InlineArray<n, UInt8>? {
         let (prefix, prefixCount) = digestAlgorithm.digestInfoPrefix
         let digestCount = digestAlgorithm.digestByteCount
         let encodedCount = prefixCount &+ digestCount
         guard digest.byteCount == digestCount, k >= encodedCount &+ 11 else { return nil }
-        var expected = InlineArray<512, UInt8>(repeating: 0xFF)
+        var expected = InlineArray<n, UInt8>(repeating: 0xFF)
         expected[0] = 0
         expected[1] = 1
         let prefixStart = k &- encodedCount

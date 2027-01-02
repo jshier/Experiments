@@ -172,6 +172,8 @@ struct NUnzip: AsyncParsableCommand {
     // MARK: Run
 
     func run() async throws {
+        // (Before anything is opened: one that's closed would be the archive, or a file that's written, to whoever has something to say.)
+        FileIO.openStandardDescriptors()
         // The work runs in a task of its own at `.userInitiated`, which the extraction's and verification's worker tasks
         // inherit. Ctrl-C cancels it (the file being written is removed, as a failed one is; what's done stays, as
         // Info-ZIP leaves it); a second exits at once.
