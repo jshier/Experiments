@@ -1,0 +1,2 @@
+# Machine-code gates (Tools/codegen-gates NativeAEA): target, pattern, require, forbid, reason.
+NativeAEA	\b(Cpio|TarStream|Tar|Ar|RPMStripped)Walker\.(walk|finishBody|sparseBody|giveHeld)<	shared	.*	each walker is in the program once, called as any StreamWalker (copied for every sink and source: 1.9 MB of unwrap)

@@ -112,13 +112,17 @@ There are three abstractions, and each format plugs into them:
   the group's body on the calling task (extraction runs Disk's writers there, as children of its own), then `stop(nil)`, the group waiting
   for every child, and `releaseUnconsumed()`. One `withTaskCancellationHandler` around it is the operation's only
   cancellation handler (§11).
-- **A walker** (`ArchiveWalker`, `CpioWalker`): `walk(source, into: &sink) async` takes chunks in order and calls the
-  sink for each entry's header, its data, and its metadata blobs, with pointers into the buffers.
-- **`ArchiveSink`** (`ArchiveWalker.swift`): `entry(_:header:buffer:)`, `data(_:count:fileOffset:buffer:segment:)`,
-  and `endEntry()` are `async` (extraction may wait there: room in Disk's write queue, a large-file slot);
-  `metadata(_:_:count:offset:)` stays synchronous. `StreamFormat.walk` picks the walker, and
-  `Extractor.extract` and `Lister.list` pick the sink. Each walker is specialized for each sink, and every sink method
-  returns without suspending unless it must wait.
+- **A walker** (a `StreamWalker`: `ArchiveWalker`, `CpioWalker`, `TarStreamWalker`, `ArWalker`, `RPMStrippedWalker`):
+  `walk(source, into: &sink) async` takes chunks in order and calls the sink for each entry's header, its data, and its
+  metadata blobs, with spans of the buffers.
+- **`ArchiveSink`** (`ArchiveWalker.swift`): `data(_:offset:fileOffset:buffer:segment:)` and `endEntry()` are `async`
+  (extraction may wait there: room in Disk's write queue, a large-file slot); `entry(_:header:buffer:)` and
+  `metadata(_:_:offset:)` never wait, and aren't: a call that's `async` costs a frame of the task's allocator, for
+  every entry. The sinks that never wait at all (listing, reading) have plain functions for all of them.
+- **Each walker is in the program once.** `StreamFormat.walker(files:)` picks it and it's called as `any StreamWalker`, with the
+  source as `any ChunkSource`: a generic method called that way can't be copied for every sink. `Extractor.extract` and
+  `Lister.list` pick the sink. Apple Archive's is the exception, called directly and so specialized for the three sinks that matter
+  (23 KB together), since its headers take few enough cycles for the difference to show. `codegen-gates.tsv` checks the others.
 
 The cpio walker translates each cpio header into the Apple Archive model (`AAEntryHeader`). The extractor never
 learns that an entry came from a xip, so xip support needed no changes to the writers. The xip-specific rules live

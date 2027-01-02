@@ -96,7 +96,9 @@ or the Tools' own check). Two kinds check whole functions with `Tools/calls` ins
 calls outside loops): a require of **`none`** makes the forbid a Perl regex on callees (`_checkIndex`,
 `swift_allocObject|swift_once`: no bounds check, allocation, or lazy global called), and **`nobranch`** a regex on
 conditional branches' mnemonics, anchored (`b\.(lo|hs)`, `cbnz|tbn?z`, `.*` for none at all: constant-time code whose
-branches may only test public values). Both fail on a pattern that matches no function; a function without calls or
+branches may only test public values). A third, **`shared`**, checks that a generic function wasn't copied for the types its
+forbid matches (`.*`: any), by the symbols: cold code that was to be in the program once (NativeAEA's walkers; `Tools/calls` can't see it, as
+async calls go through pointers). All fail on a pattern that matches no function; a function without calls or
 branches passes. A mnemonic doesn't say which register a branch tests, so for a loop whose length branches look like a
 leak's, pair `nobranch` with a loop row the leak would break (BytesCrypto's `constantTimeEquals`: an early exit on a
 differing byte is a `b.ne` like the length checks, but it stops the loop vectorizing). BytesCompression's file gates the
@@ -106,7 +108,14 @@ CryptoComparison's `codegen.txt` on 2026-12-21):
 ```sh
 Tools/codegen-gates BytesCompression                  # every gate
 Tools/codegen-gates BytesCompression --filter 'RAR5'  # rows whose target, pattern, or reason match
+Tools/codegen-gates NativeArchives --dependencies     # its gates and those of every local package it uses: 2 minutes
 ```
+
+**Every release runs them**: Unwrap's `mise run archive` beside the build (a failure isn't exported, and the results go into the release
+folder, without which `notarize` refuses the app), and `Tools/release-cli TOOL build`. Both also check the finished program with
+**`--program FILE`** (a program with its symbols, or its dSYM's DWARF file; `--programs-only` for nothing else): only the `shared` rows, as
+whoever links a generic function can copy it. The other kinds are for a package by itself: in a whole program half of their functions are inlined or not
+there, and patterns meet other modules' names.
 
 **`Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...|--changed|--since REV [--no-clients] [--list]`** — whether packages are right after a
 change: name the changed one and its clients, or have `--changed` find them: every package with an uncommitted change (`--since REV`: or a committed one; Markdown alone is none),
@@ -164,6 +173,19 @@ warned about: a static function's calls count toward the function before it), di
 to 512 KB of names, and stopped with everything it started by TERM, HUP, or INT from its start (a `--target` build
 included). objdump's failure (E2BIG) exits 2, never "no calls"; the
 listing's size adapts to the environment (`CALLS_LIST_MAX`).
+
+**`Tools/binary-size FILE [--dsym DSYM] [--by VIEW] [--copies PATTERN] [--top N]`** — what a program's bytes are, for Swift programs,
+which `size`, `nm`, and bloaty can't explain: most of one is inlined code, specializations, and the parts of async functions. Views:
+`sections` (the file by what its parts are for, adding up to its size), `kinds` (functions, specialized ones, async parts, closures, thunks,
+accessors), `modules` (a generic function's own module, wherever it was specialized), `functions` (source functions with all their
+specializations and async parts together, how many and the largest; the heading says what all but the largest of each add up to),
+`inlined` (what's inlined of each source function, in how many functions; rows overlap, since a function's callees are in it), and on
+request `files`. Without `--by`, all but `files`. `--copies '^static CpioWalker.walk'` lists one function's copies by what they're
+specialized for, the unspecialized one too. Machine code is read from the dSYM (beside FILE, or `--dsym`, or made from the objects while
+they're there), whose UUID has to be FILE's; FILE itself may be stripped. Every instruction's inline stack comes from Homebrew's
+`llvm-symbolizer`, 64 pieces at once: 10 MB of code in 3.5 s on an M3 Ultra. `exports, unreadable` is an export table that `strip`
+emptied in name only: it writes a new start and leaves the names, 721 KB of them in Unwrap 1.7.0 (link programs with
+`-no_exported_symbols`). Exit 1 when `--copies` matches nothing, 2 for an object, a stripped file without its dSYM, or another build's.
 
 **`Tools/sil-trace FILE.swift FUNCTION MATCH` / `--target PKG TARGET FUNCTION MATCH`** — prints the SIL
 instructions matching MATCH after every pass that changed them (`-Xllvm -sil-print-function=…

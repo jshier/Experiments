@@ -12,7 +12,8 @@
 # version   Prints the version and build number, or changes them, as Unwrap's `mise run version` does: --bump raises the
 #           build number, and for patch, minor, or major that part of the version; --set takes a version, and the build
 #           number goes up by one unless --build gives one. They're literals in the package's Version.swift.
-# build     The package's own `mise run build`, then in DIR/TOOL-VERSION: the stripped program, its dSYM, its completions
+# build     The package's own `mise run build`, and every machine-code gate of the packages in it (Tools/codegen-gates --dependencies, two
+#           minutes when nothing is built); then in DIR/TOOL-VERSION: the stripped program, its dSYM, its completions
 #           if it has any, and TOOL-VERSION-unsigned.zip, to look at. Fails if the program says another version than
 #           Version.swift, has a path of this machine in it, needs a library that isn't macOS's, or needs another macOS
 #           than the cask says. (The folder can be copied to another Mac, for the rest to be done there: the newest version
@@ -204,6 +205,9 @@ build() {
     built="$package/.build/release/$tool"
     IFS=$'\t' read -r version number <<< "$(source_version)"
     [[ "$("$built" --version | sed -n 1p)" == "$tool $version ($number)"* ]] || fail "$built says \"$("$built" --version | sed -n 1p)\", and Version.swift $version ($number)"
+    # Every machine-code gate of the packages it's made of, and in the program itself those about what's in it once.
+    "$TOOLS_DIR/codegen-gates" "$package" --dependencies --program "$built" > "$SCRATCH/gates.tsv" || { grep '^FAIL' "$SCRATCH/gates.tsv" >&2; fail "$tool doesn't pass its packages' gates (Tools/codegen-gates $package --dependencies)"; }
+    note "$(grep -c '^ok' "$SCRATCH/gates.tsv") machine-code gates passed"
     dir="$out/$tool-$version"
     # (A signed zip there is another build's: its program would be this one.)
     [[ ! -e "$dir/$tool-$version.zip" ]] || die "$dir/$tool-$version.zip is there: remove it if it wasn't published, or raise the version"

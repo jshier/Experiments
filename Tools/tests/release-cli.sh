@@ -14,7 +14,9 @@ cp "$tools/release-cli" "$work/repo/Tools/"
 cp "$tools/lib/common.sh" "$work/repo/Tools/lib/"
 printf '#!/bin/bash\n' > "$work/bin/mise"
 printf '#!/bin/bash\n[[ "$1" != --repository ]] || echo "%s"\n' "$work/brew" > "$work/bin/brew"
-chmod +x "$work/bin/mise" "$work/bin/brew"
+# The gates: pass, unless there's a file that says not to, and keep what they were asked.
+printf '#!/bin/bash\nprintf "%%s\n" "$*" > "%s/gates-asked"\n[[ ! -f "%s/gate-fails" ]] || { printf "FAIL\tT\tp\ta reason\n"; exit 1; }\nprintf "ok\tT\tp\ta reason\n"\n' "$work" "$work" > "$work/repo/Tools/codegen-gates"
+chmod +x "$work/bin/mise" "$work/bin/brew" "$work/repo/Tools/codegen-gates"
 printf '    golden_gate: "27",\n' > "$work/brew/Library/Homebrew/macos_version.rb"
 cat > "$work/tap/Casks/swing.rb" << 'EOF'
 cask "swing" do
@@ -56,8 +58,15 @@ compile() {
 }
 
 compile 27.0 plain
+: > "$work/gate-fails"
+run build
+check "a failing gate: no build" "$?" 1
+check "a failing gate: it says which" "$(grep -c "a reason" "$work/log")" 1
+check "a failing gate: nothing made" "$(ls "$work/out" 2> /dev/null)" ""
+rm "$work/gate-fails"
 run build
 check "build" "$?" 0
+check "the gates of every package in it, and the program's" "$(grep -cE "/swing --dependencies --program .*/swing/.build/release/swing$" "$work/gates-asked")" 1
 check "what's there" "$(cd "$work/out/swing-1.2.3" && echo *)" "swing swing-1.2.3-unsigned.zip swing.dSYM"
 check "the zip" "$(zipinfo -1 "$work/out/swing-1.2.3/swing-1.2.3-unsigned.zip")" swing
 run cask --dry-run

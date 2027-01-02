@@ -165,6 +165,18 @@ package struct TarHeader: ~Escapable {
     }
 }
 
+/// A tar stream's ``StreamWalker``: a ``TarWalker``, whose buffers and limits are one walk's.
+struct TarStreamWalker: StreamWalker {
+    /// Whether a stream that ends between entries, without a zero block, is cut short, and one that goes on after it is
+    /// wrong: a split file's, whose parts may be missing or out of order.
+    var requiresEnd = false
+
+    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: any ChunkSource, into sink: inout Sink) async throws(AEAError) {
+        var walker = TarWalker(maximumMetadataByteCount: sink.maximumMetadataByteCount, maximumAppleDoubleByteCount: sink.maximumAppleDoubleByteCount)
+        try await walker.walk(source, into: &sink, requiresEnd: requiresEnd)
+    }
+}
+
 /// Walks a tar stream across decoded chunks, routing its entries to an ``ArchiveSink`` as Apple Archive entries: the
 /// same extraction and listing as `.aar` and cpio.
 ///
@@ -241,17 +253,9 @@ struct TarWalker: ~Copyable {
         entryBytes.reserveCapacity(2 * Int(PATH_MAX) + 2)
     }
 
-    /// - Parameter requiresEnd: Whether a stream that ends between entries, without a zero block, is cut short, and one that
-    ///   goes on after it is wrong: a split file's, whose parts may be missing or out of order.
-    nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(
-        _ source: some ChunkSource, into sink: inout Sink, requiresEnd: Bool = false
-    ) async throws(AEAError) {
-        var walker = TarWalker(maximumMetadataByteCount: sink.maximumMetadataByteCount, maximumAppleDoubleByteCount: sink.maximumAppleDoubleByteCount)
-        try await walker.walk(source, into: &sink, requiresEnd: requiresEnd)
-    }
-
+    /// - Parameter requiresEnd: ``TarStreamWalker/requiresEnd``.
     nonisolated(nonsending) mutating func walk<Sink: ArchiveSink & ~Copyable>(
-        _ source: some ChunkSource, into sink: inout Sink, requiresEnd: Bool = false
+        _ source: any ChunkSource, into sink: inout Sink, requiresEnd: Bool
     ) async throws(AEAError) {
         let pool = source.pool
         var position = 0 // In the stream.
@@ -370,7 +374,7 @@ struct TarWalker: ~Copyable {
     ) async throws(AEAError) {
         // A local copy of the array (no bytes copied), so the span doesn't borrow `self`.
         let bytes = entryBytes
-        try await sink.entry(made.entry, header: bytes.span.bytes, buffer: made.buffer)
+        try sink.entry(made.entry, header: bytes.span.bytes, buffer: made.buffer)
         if !made.attributes.isEmpty { try sink.metadata(.extendedAttributes, made.attributes.span.bytes, offset: 0) }
         if !made.accessControlList.isEmpty { try sink.metadata(.accessControlList, made.accessControlList.span.bytes, offset: 0) }
         if made.entry.isSparse { try await sink.sparse(sparse.map) }

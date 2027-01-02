@@ -249,11 +249,14 @@ team_requirement() {
 # the Release bundle, a MAJOR.MINOR.PATCH version and a numeric build (the embedded tool's --version the same), no
 # coverage counters, a signature codesign
 # --strict accepts, and every Mach-O signed with a Developer ID Application certificate, a secure timestamp, the
-# team's requirement satisfied (team_requirement), and the Hardened Runtime, without get-task-allow (nor, on Contents/Helpers' tool, a profile's application identifier). Not `syspolicy_check notary-submission`: on macOS 27.2.1 it rejected every
+# team's requirement satisfied (team_requirement), and the Hardened Runtime, without get-task-allow (nor, on Contents/Helpers' tool, a profile's application identifier).
+# And the machine-code gates (Tools/codegen-gates): `archive` ran every one and left the results beside the app, without which it isn't
+# released; those about the programs themselves (generic functions that are in them once) are checked here, by the dSYMs beside it.
+# Not `syspolicy_check notary-submission`: on macOS 27.2.1 it rejected every
 # export ("Gatekeeper rejected this file"; SecAssessmentCreate returns -50), including 1.0.0 (1), which the notary
 # service accepted with no issues (2026-12-06).
 preflight() {
-  local app=$1 failed=0 plist id version build file info entitlements requirement
+  local app=$1 failed=0 plist id version build file info entitlements requirement release program
   plist="$app/Contents/Info.plist"
   id=$(plutil -extract CFBundleIdentifier raw "$plist" 2> /dev/null)
   version=$(plutil -extract CFBundleShortVersionString raw "$plist" 2> /dev/null)
@@ -267,6 +270,20 @@ preflight() {
   [ "$info" = "unwrap $version ($build)" ] ||
     { echo "preflight: Contents/Helpers/unwrap --version says \"$info\", not \"unwrap $version ($build)\" (mise run version)"; failed=1; }
   check_app "$app" || failed=1
+  release=$(dirname "$app")
+  [ -s "$release/codegen-gates.tsv" ] && ! grep -v '^ok' "$release/codegen-gates.tsv" > /dev/null ||
+    { echo "preflight: no passed machine-code gates beside the app (codegen-gates.tsv, which mise run archive makes)"; failed=1; }
+  for program in "MacOS/Unwrap $release/dSYMs/Unwrap.app.dSYM" "Helpers/unwrap $release/dSYMs/unwrap.dSYM"; do
+    file="${program#* }/Contents/Resources/DWARF/$(basename "${program%% *}")"
+    program="$app/Contents/${program%% *}"
+    if [ -f "$file" ] && [ "$(dwarfdump --uuid "$file" | cut -d" " -f2)" = "$(dwarfdump --uuid "$program" | cut -d" " -f2)" ]; then
+      info=$(../Tools/codegen-gates ../NativeArchives --dependencies --programs-only --program "$file" 2>&1) ||
+        { echo "preflight: a machine-code gate fails in $program:"; echo "$info"; failed=1; }
+    else
+      echo "preflight: no dSYM of $program beside the app"
+      failed=1
+    fi
+  done
   codesign --verify --deep --strict "$app" 2>&1 || { echo "preflight: codesign --verify --deep --strict failed"; failed=1; }
   while IFS= read -r -d '' file; do
     case "$(file -b "$file")" in *Mach-O*) ;; *) continue ;; esac
@@ -875,6 +892,12 @@ export_dir="$out/Unwrap-$version-$build-$stamp-developer-id"
 [ ! -e "$archive" ] && [ ! -e "$export_dir" ] || { echo "archive: $archive or $export_dir exists" >&2; exit 2; }
 # Its own DerivedData per Xcode: switching Xcodes rebuilds everything anyway.
 dd="$PWD/.build/DerivedData-Archive-$xcode_build"
+# Meanwhile every machine-code gate of the packages in the app and its tool (vector loops, no allocations, functions that are in a
+# program once): a build that fails one isn't exported. Their results go beside the export, where preflight wants them.
+gates="$PWD/.build/codegen-gates.tsv"
+../Tools/codegen-gates ../NativeArchives --dependencies > "$gates" 2> "$PWD/.build/codegen-gates.log" &
+gates_job=$!
+trap 'kill "$gates_job" 2> /dev/null' EXIT
 log="$PWD/.build/archive.log"
 xcodebuild -scmProvider system -project Unwrap.xcodeproj -scheme Unwrap -configuration Release \
   -derivedDataPath "$dd" -destination 'generic/platform=macOS' -archivePath "$archive" -allowProvisioningUpdates \
@@ -885,6 +908,15 @@ grep -E '(error|warning):' "$log" | grep -v appintentsmetadataprocessor | sort -
 # The archive's build products are copies "Open With" could pick: unregister them all.
 find "$dd" "$archive" -name '*.app' -type d -prune -print0 2> /dev/null | xargs -0 -n 1 "$LSREGISTER" -u > /dev/null 2>&1
 [ $rc = 0 ] || exit $rc
+wait "$gates_job"
+rc=$?
+trap - EXIT
+echo "gates: exit $rc, $(grep -c '^ok' "$gates") passed (log: $PWD/.build/codegen-gates.log)"
+if [ $rc != 0 ]; then
+  grep '^FAIL' "$gates"
+  echo "archive: nothing exported (fix it, then archive again, without --bump if this raised the version)" >&2
+  exit $rc
+fi
 
 archived="$archive/Products/Applications/Unwrap.app"
 team=$(codesign -dv "$archived" 2>&1 | sed -n 's/^TeamIdentifier=//p')
@@ -911,6 +943,7 @@ echo "export: exit $rc (log: $log)"
 [ $rc = 0 ] || { tail -15 "$log"; exit $rc; }
 # The dSYMs beside the export too: the release folder alone symbolicates its crash reports, without the .xcarchive.
 ditto "$archive/dSYMs" "$export_dir/dSYMs" || { echo "export: couldn't copy the dSYMs" >&2; exit 1; }
+cp "$gates" "$export_dir/codegen-gates.tsv" || exit 1
 
 app="$export_dir/Unwrap.app"
 codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp)=|flags='

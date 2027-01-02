@@ -143,7 +143,7 @@ enum Ar {
 /// Walks an `ar` stream, routing its members to an ``ArchiveSink`` as Apple Archive entries (regular files). Headers
 /// and names are gathered into one reused buffer, which the sink's header spans are of; contents are never copied.
 /// Offsets reported (``ArchiveSink/entryStarts(at:)``) are of each member's header.
-enum ArWalker {
+struct ArWalker: StreamWalker {
     private enum Phase {
         case magic
         case header
@@ -159,7 +159,7 @@ enum ArWalker {
         case pad
     }
 
-    nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
+    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: any ChunkSource, into sink: inout Sink) async throws(AEAError) {
         let pool = source.pool
         var phase = Phase.magic
         // The bytes a gathering phase needs, or those left of a data or skip phase.
@@ -276,7 +276,7 @@ enum ArWalker {
                     entry.data = AAHeaderRange(offset: 0, count: dataCount)
                     entry.blobByteCount = dataCount
                     sink.entryStarts(at: headerStart)
-                    try await sink.entry(entry, header: bytes.span.bytes, buffer: buffer)
+                    try sink.entry(entry, header: bytes.span.bytes, buffer: buffer)
                     phase = .data
                     need = dataCount
                     if dataCount == 0 {

@@ -335,7 +335,7 @@ extension TarWalker {
         sparse.reset()
         let bytes = entryBytes
         sink.entryStarts(at: made.start)
-        try await sink.damagedEntry(made.entry, header: bytes.span.bytes, buffer: made.buffer, problem)
+        try sink.damagedEntry(made.entry, header: bytes.span.bytes, buffer: made.buffer, problem)
         try await sink.endEntry()
     }
 }

@@ -1,0 +1,79 @@
+#!/bin/bash
+# binary-size — what a program's bytes are: its sections, and its machine code by the source that made it, inlined code and the
+# copies of generic functions included. For Swift programs, whose sizes `size`, `nm`, and bloaty can't explain.
+#
+# usage: Tools/binary-size FILE [--dsym DSYM] [--by VIEW] [--top N]
+#        Tools/binary-size FILE --copies PATTERN [--top N]
+#
+#   FILE      a linked arm64 program or library, stripped or not
+#   --dsym    its debug information (default: FILE.dSYM beside it; or made from FILE's objects, if they're still there)
+#   --by      one view of the code only, of these (default: sections, kinds, modules, functions, inlined):
+#               sections   the file by what its parts are for. An export table that `strip` left full of names is counted as
+#                          `exports, unreadable` (Xcode's strip writes a new start and leaves the rest)
+#               kinds      functions, generic ones specialized, async parts, closures, thunks, accessors
+#               modules    by the module the function belongs to (a generic function's own, wherever it was specialized)
+#               functions  source functions by all their copies: specializations, and the parts an async function is cut into at
+#                          each `await`; with how many, and the largest
+#               inlined    source functions by what's inlined of them, what's inlined into them included, and in how many functions.
+#                          (Rows overlap: one's callees are in it.)
+#               files      source files, by the line each instruction is from. What the compiler adds (destroying values,
+#                          merged code) has no line
+#   --copies  the copies of the source functions whose names match this Perl regex, by what they're specialized for
+#   --top     rows a view (default 25; 0: all)
+#
+# Output, tab-separated: bytes, share of the code (of the file for `sections`), count, name; a `#` line heads each view.
+# Every instruction's inline stack comes from Homebrew's llvm-symbolizer, from the dSYM; a 10 MB program takes about 4 s.
+source "$(dirname "$0")/lib/common.sh" || exit 2
+source "$TOOLS_DIR/lib/macho.sh" || exit 2
+
+input='' dsym='' view='' copies='' top=25
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dsym) need_value "$@"; dsym="$2"; shift ;;
+        --by) need_value "$@"; view="$2"; shift ;;
+        --copies) need_value "$@"; copies="$2"; shift ;;
+        --top) need_value "$@"; need_number "$1" "$2"; top="$2"; shift ;;
+        -h | --help) usage ;;
+        -*) die "unknown option $1" ;;
+        *) [[ -z "$input" ]] || usage 2; input="$1" ;;
+    esac
+    shift
+done
+[[ -n "$input" ]] || usage 2
+[[ -f "$input" ]] || die "no file $input"
+case "$view" in '' | sections | kinds | modules | functions | inlined | files) ;; *) die "no view $view (sections, kinds, modules, functions, inlined, files)" ;; esac
+[[ -z "$copies" || -z "$view" ]] || die "--copies is a view of its own: not with --by"
+scratch_dir
+file="$input"
+macho_input
+[[ "$FILE_KIND" == binary ]] || die "$input is an object, not a linked program"
+
+if [[ -z "$copies" && ( -z "$view" || "$view" == sections ) ]]; then
+    perl "$TOOLS_DIR/lib/binary-size.pl" sections "$file" || die "can't read $input"
+    [[ -z "$view" ]] || exit 0
+fi
+
+need_xcode_tools
+need_llvm
+[[ -x "$LLVM_BIN/llvm-symbolizer" ]] || die "no llvm-symbolizer in $LLVM_BIN (brew install llvm)"
+uuid() { "$OTOOL" -l "$1" 2> /dev/null | perl -ne 'print $1 and exit if /^\s+uuid (\S+)/'; }
+if [[ -z "$dsym" && -d "$input.dSYM" ]]; then dsym="$input.dSYM"; fi
+if [[ -z "$dsym" ]]; then
+    "$NM" -ap "$file" 2> /dev/null | grep ' OSO ' > /dev/null || die "$input has no debug information, and there's no $input.dSYM: name its dSYM with --dsym"
+    note "making its dSYM…"
+    xcrun dsymutil "$file" -o "$SCRATCH/made.dSYM" 2> /dev/null || die "dsymutil can't read $input's objects: name its dSYM with --dsym"
+    dsym="$SCRATCH/made.dSYM"
+fi
+dwarf="$dsym"
+if [[ -d "$dsym" ]]; then dwarf="$(find "$dsym/Contents/Resources/DWARF" -type f 2> /dev/null | head -1)"; fi
+[[ -n "$dwarf" && -f "$dwarf" ]] || die "no DWARF in $dsym"
+[[ "$(uuid "$file")" == "$(uuid "$dwarf")" ]] || die "$dsym is another build's (its UUID isn't $input's)"
+
+# The code in 64 pieces, each symbolized and added up on a core of its own.
+address="${MACHO_TEXT#*:}"
+mkdir "$SCRATCH/parts"
+perl -e 'my ($a, $s) = split /:/, shift; my $step = (int($s / 64 / 4) + 1) * 4; for (my $x = $a; $x < $a + $s; $x += $step) { my $e = $x + $step; $e = $a + $s if $e > $a + $s; print "$x $e\n" }' "$address" > "$SCRATCH/pieces"
+xargs -P "$(sysctl -n hw.perflevel0.physicalcpu 2> /dev/null || echo 4)" -L 1 \
+    perl "$TOOLS_DIR/lib/binary-size.pl" piece "$LLVM_BIN/llvm-symbolizer" "$dwarf" "$SCRATCH/parts" < "$SCRATCH/pieces" || die "can't symbolize $input"
+TOP="$top" VIEW="$view" COPIES="$copies" perl "$TOOLS_DIR/lib/binary-size.pl" views "$SCRATCH/parts" "$DEMANGLE" "$SCRATCH/names" ||
+    fail "no function matching /$copies/ in $input"

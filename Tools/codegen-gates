@@ -2,13 +2,20 @@
 # codegen-gates — a package's machine-code gates: each row of PKG/codegen-gates.tsv is a Tools/loops --require/--forbid
 # check on a function's loops, run on a release build, so "vectorized" and "no indirect calls" are checks that fail.
 #
-# usage: Tools/codegen-gates PACKAGE_DIR [--filter REGEX] [--object TARGET=FILE]... [--file GATES]
+# usage: Tools/codegen-gates PACKAGE_DIR [--filter REGEX] [--object TARGET=FILE]... [--file GATES] [--program FILE]... [--programs-only]
+#        Tools/codegen-gates PACKAGE_DIR --dependencies [--filter REGEX] [--program FILE]... [--programs-only]
 #
 #   PACKAGE_DIR  the package: its gates file is PACKAGE_DIR/codegen-gates.tsv
 #   --filter     only rows whose target, pattern, or reason matches this Perl regex
 #   --object     use FILE (a Mach-O object or binary) for TARGET instead of building it (repeatable): a build
 #                already made, or the Tools' own checks
 #   --file       a gates file elsewhere
+#   --program    a finished program made of the package, or the DWARF file in its dSYM: its `shared` rows are checked there too, as
+#                whoever links a generic function can copy it (repeatable). One that doesn't have the function passes
+#   --programs-only  nothing else, so nothing is built
+#   --dependencies  the gates of PACKAGE_DIR and of every package it uses by a path, and those use: all that's in a program. Three
+#                packages at a time; PACKAGE_DIR may have no gates itself. What a release runs (Tools/release-cli, Unwrap's
+#                `mise run archive`)
 #
 # The gates file, tab-separated, one gate a row; `#` comments and blank lines skipped:
 #   target   a SwiftPM target, built once (release, as `Tools/loops --target`) for all of its rows
@@ -26,12 +33,14 @@
 # outer loops included, has a forbidden op (`blr` in a decoder's symbol loop) or a forbidden operand. A pattern that
 # matches nothing fails (a stale gate).
 #
-# Two kinds check whole functions by Tools/calls instead of loops: a require of `none` or `nobranch`, the forbid then a
-# Perl regex (commas allowed) and no forbid-operand:
+# Three kinds check whole functions instead of loops: a require of `none` or `nobranch` (by Tools/calls) or `shared`, the forbid
+# then a Perl regex (commas allowed) and no forbid-operand:
 #   none      no call from any matching function to a callee whose demangled name matches the forbid
 #             (`_checkIndex`, `swift_allocObject|swift_once`): bounds checks, allocations, lazy globals
 #   nobranch  no conditional branch in any matching function whose mnemonic matches the forbid, anchored
 #             (`b\.(lo|hs)`, `cbn?z`): a branch on a secret's borrow or carry, where every branch must test a public value
+#   shared    no copy of a matching generic function made for types that match the forbid (`.*`: for any): cold code that was
+#             to be in the program once
 # A pattern that matches no function fails here too; a function with no calls or no branches at all passes.
 #
 # Output, tab-separated, one line per gate in file order: ok|FAIL, target, pattern, reason. On a failure, the tool's
@@ -42,25 +51,80 @@
 # examples:
 #   Tools/codegen-gates BytesCompression
 #   Tools/codegen-gates BytesCompression --filter 'RAR4|PPMd'
+#   Tools/codegen-gates NativeArchives --dependencies --program unwrap.dSYM/Contents/Resources/DWARF/unwrap
 source "$(dirname "$0")/lib/common.sh" || exit 2
 source "$TOOLS_DIR/lib/stoppable.sh" || exit 2
 
 [[ $# -ge 1 && ( "$1" == "-h" || "$1" == "--help" ) ]] && usage
 [[ $# -ge 1 ]] || usage 2
 package="$1"; shift
-filter="" gates=""
-objects=()
+filter="" gates="" dependencies="" programs_only=""
+objects=() programs=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --filter) need_value "$@"; filter="$2"; shift 2 ;;
         --object) need_value "$@"; [[ "$2" == *=* ]] || die "--object needs TARGET=FILE, not '$2'"
                   [[ -f "${2#*=}" ]] || die "no file ${2#*=}"; objects+=("$2"); shift 2 ;;
         --file) need_value "$@"; gates="$2"; shift 2 ;;
+        --program) need_value "$@"; [[ -f "$2" ]] || die "no file $2"; programs+=("$(cd "$(dirname "$2")" && pwd)/${2##*/}"); shift 2 ;;
+        --programs-only) programs_only=yes; shift ;;
+        --dependencies) dependencies=yes; shift ;;
         -h|--help) usage ;;
         *) die "unknown argument '$1'" ;;
     esac
 done
 [[ -d "$package" ]] || die "no directory $package"
+[[ -z "$programs_only" || ${#programs[@]} -gt 0 ]] || die "--programs-only needs a --program"
+
+# With --dependencies: this, once for each package that has gates, three at a time; their lines in the packages' order.
+if [[ -n "$dependencies" ]]; then
+    [[ ${#objects[@]} -eq 0 && -z "$gates" ]] || die "--dependencies takes no --object and no --file"
+    [[ -f "$package/Package.swift" ]] || die "$package isn't a package (no Package.swift)"
+    scratch_dir
+    gated=()
+    perl -e '
+        use Cwd "realpath";
+        my @left = (realpath(shift)); my %seen;
+        while (defined(my $folder = shift @left)) {
+            next if $seen{$folder}++;
+            open my $manifest, "<", "$folder/Package.swift" or do { warn "error: no package at $folder\n"; exit 2 };
+            my $text = do { local $/; <$manifest> };
+            $text =~ s{^\s*//.*}{}mg;
+            push @left, map { realpath("$folder/$_") // do { warn "error: $folder uses $_, which is missing\n"; exit 2 } } $text =~ /\.package\([^()]*?\bpath:\s*"([^"]+)"/g;
+            print "$folder\n";
+        }' "$package" > "$SCRATCH/packages" || exit 2
+    while IFS= read -r folder; do [[ ! -f "$folder/codegen-gates.tsv" ]] || gated+=("$folder"); done < "$SCRATCH/packages"
+    [[ ${#gated[@]} -gt 0 ]] || die "neither $package nor a package it uses has gates"
+    arguments=()
+    [[ -z "$filter" ]] || arguments+=(--filter "$filter")
+    for program in ${programs[@]+"${programs[@]}"}; do arguments+=(--program "$program"); done
+    [[ -z "$programs_only" ]] || arguments+=(--programs-only)
+    check_package() {
+        local index
+        for ((index = 0; index < ${#gated[@]}; index++)); do
+            (set -C; : > "$SCRATCH/$index.taken") 2> /dev/null || continue
+            # (A package none of whose gates match the filter isn't a failure here.)
+            if [[ -n "$filter" ]] && ! perl -F'\t' -lane 'BEGIN { $re = shift @ARGV } next if /^\s*(#|$)/; $n++ if "$F[0]\t$F[1]\t$F[4]" =~ /$re/; END { exit !$n }' "$filter" "${gated[$index]}/codegen-gates.tsv"; then
+                echo 0 > "$SCRATCH/$index.status"; continue
+            fi
+            rc=0
+            "$CALLING_SCRIPT" "${gated[$index]}" ${arguments[@]+"${arguments[@]}"} > "$SCRATCH/$index.lines" 2> "$SCRATCH/$index.errors" || rc=$?
+            echo "$rc" > "$SCRATCH/$index.status"
+        done
+    }
+    stop_on_signals
+    for ((worker = 0; worker < 3; worker++)); do check_package < /dev/null & done
+    wait
+    worst=0
+    for ((index = 0; index < ${#gated[@]}; index++)); do
+        [[ -s "$SCRATCH/$index.status" ]] || die "${gated[$index]}'s gates weren't checked"
+        rc="$(cat "$SCRATCH/$index.status")"
+        [[ ! -f "$SCRATCH/$index.lines" ]] || cat "$SCRATCH/$index.lines"
+        [[ "$rc" == 0 ]] || { note "${gated[$index]##*/}:"; (cat "$SCRATCH/$index.errors" >&2) || true; }
+        [[ "$rc" -le "$worst" ]] || worst="$rc"
+    done
+    exit "$worst"
+fi
 [[ -n "$gates" ]] || gates="$package/codegen-gates.tsv"
 [[ -f "$gates" ]] || die "no gates file $gates"
 if [[ -n "$filter" ]]; then
@@ -76,7 +140,7 @@ rows="$(perl -F'\t' -lane '
     $F[5] = "-" if @F == 5;
     # (No field stays empty: tabs are white space to the `read` below, which takes two of them for one.)
     for (@F[2 .. 5]) { $_ = "-" if $_ eq "" }
-    if ($F[2] eq "none" || $F[2] eq "nobranch") {
+    if ($F[2] =~ /^(?:none|nobranch|shared)$/) {
         die "row $.: a $F[2] row needs a forbid regex\n" if $F[3] eq "-";
         die "row $.: the forbid is not a Perl regex: $F[3]\n" unless eval { qr/$F[3]/ };
         die "row $.: a $F[2] row has no forbid-operand\n" if $F[5] ne "-";
@@ -100,21 +164,33 @@ object_for() {
 }
 
 scratch_dir
+need_xcode_tools
 built_targets=() built_files=()
 count=0
 while IFS=$'\t' read -r line target pattern require forbid reason operand; do
+    [[ -z "$programs_only" || "$require" == "shared" ]] || continue
     object=""
     for index in ${built_targets[@]+"${!built_targets[@]}"}; do
         [[ "${built_targets[$index]}" == "$target" ]] && object="${built_files[$index]}"
     done
-    if [[ -z "$object" ]]; then
+    if [[ -z "$object" && -z "$programs_only" ]]; then
         object="$(object_for "$target" < /dev/null)" || exit 2
         built_targets+=("$target"); built_files+=("$object")
     fi
-    count=$((count + 1))
-    printf '%s\n' "$object" > "$SCRATCH/$count.object"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$line" "$target" "$pattern" "$require" "$forbid" "$reason" "$operand" > "$SCRATCH/$count.row"
+    if [[ -z "$programs_only" ]]; then
+        count=$((count + 1))
+        printf '%s\n' "$object" > "$SCRATCH/$count.object"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$line" "$target" "$pattern" "$require" "$forbid" "$reason" "$operand" > "$SCRATCH/$count.row"
+    fi
+    [[ "$require" == "shared" ]] || continue
+    for program in ${programs[@]+"${programs[@]}"}; do
+        count=$((count + 1))
+        printf '%s\n' "$program" > "$SCRATCH/$count.object"
+        : > "$SCRATCH/$count.program"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$line" "$target" "$pattern" "$require" "$forbid" "in ${program##*/}: $reason" "$operand" > "$SCRATCH/$count.row"
+    done
 done <<< "$rows"
+[[ $count -gt 0 ]] || exit 0 # (--programs-only, and no row about programs)
 
 # check_row N: row N's gate, its line in N.out, and what a failure says in N.err.
 check_row() {
@@ -150,6 +226,22 @@ check_row() {
                 END { exit $bad }
             ' "$forbid")" || rc=$?
         fi
+    elif [[ "$require" == "shared" ]]; then
+        # By the symbols: the simplified name is what the pattern is for, the full one says what a copy was made for.
+        output="$("$NM" --defined-only "$object" | perl -lane 'print $F[2] if @F == 3 && $F[1] =~ /^t$/i' > "$SCRATCH/$1.names"
+            paste <("$DEMANGLE" --simplified < "$SCRATCH/$1.names") <("$DEMANGLE" < "$SCRATCH/$1.names") | perl -F'\t' -lane '
+                BEGIN { $pattern = shift @ARGV; $types = shift @ARGV }
+                next unless $F[0] =~ /$pattern/; $n++;
+                # (Not the parts an async function is cut into, which would say it again.)
+                next if $F[1] =~ /resume partial function/;
+                my ($for) = $F[1] =~ /generic [^<]*specialization <(.*?)> of / or next;
+                if ($for =~ /$types/) { print "$F[0] for $for"; $bad = 1 }
+                END { print "no function matching the pattern" unless $n; exit($bad || !$n ? 1 : 0) }
+            ' "$pattern" "$forbid")" || rc=$?
+        # (A program needn't have the function. A stripped one wouldn't show it: so it has to have local names, which stripping removes.)
+        if [[ $rc -ne 0 && -f "$SCRATCH/$1.program" && "$output" == "no function matching the pattern" ]]; then
+            if "$NM" --defined-only "$object" | grep ' t ' > /dev/null; then rc=0; else output="$object has no symbols: give the program before it's stripped, or its dSYM's DWARF file"; fi
+        fi
     elif [[ "$require" == "-" ]]; then
         # Forbid only: no loop of any matching function (outer loops too, where a decoder's calls are) has the ops, or
         # an instruction whose operands match the forbid-operand (Tools/loops' 13th --tsv column counts them).
@@ -180,6 +272,7 @@ check_row() {
     else
         case "$require" in
             none|nobranch) echo "== row $line ($target $pattern): the $require check failed (Tools/calls)" ;;
+            shared) echo "== row $line ($target $pattern): copies made for types" ;;
             *) echo "== row $line ($target $pattern): Tools/loops exit $rc" ;;
         esac > "$SCRATCH/$1.err"
         printf '%s\n' "$output" >> "$SCRATCH/$1.err"

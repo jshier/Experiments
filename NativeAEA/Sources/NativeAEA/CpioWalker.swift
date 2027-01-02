@@ -168,7 +168,9 @@ enum CpioPolicy {
 /// hard-linked file that come before its data (newc's) are held, copied, until the name with the data arrives, then
 /// given to the sink after it: so the file is written once and the others linked to it. A `.xip`'s walk returns at an
 /// entry's end once the sink wants nothing more (``ArchiveSink/isWalkComplete``), without the trailer.
-enum CpioWalker {
+struct CpioWalker: StreamWalker {
+    let policy: CpioPolicy
+
     /// The longest header, name, and link target handled (within the carry region, ``AppleArchive/headerCarryCapacity``).
     static let maximumHeaderAndName = 65_535
 
@@ -181,9 +183,7 @@ enum CpioWalker {
         var names: [(bytes: [UInt8], entry: AAEntryHeader)] = []
     }
 
-    nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(
-        _ source: some ChunkSource, into sink: inout Sink, policy: CpioPolicy
-    ) async throws(AEAError) {
+    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: any ChunkSource, into sink: inout Sink) async throws(AEAError) {
         let pool = source.pool
         var position = 0 // In the stream.
         var inHeader = true
@@ -281,7 +281,7 @@ enum CpioWalker {
                     }
                     let count = dataOffset + (isLink ? header.fileSize : 0)
                     if available < count {
-                        guard count <= maximumHeaderAndName else { throw .invalidArchive("a cpio header of \(count) bytes") }
+                        guard count <= Self.maximumHeaderAndName else { throw .invalidArchive("a cpio header of \(count) bytes") }
                         carry = end - position
                         break
                     }
@@ -298,17 +298,17 @@ enum CpioWalker {
                             isOpen = false
                             try await sink.endEntry()
                         }
-                        try await flushHeld(&held, order: heldOrder, into: &sink)
+                        try await Self.flushHeld(&held, order: heldOrder, into: &sink)
                         break
                     }
-                    var entry = try entryHeader(header, type: type, bytes: storedHeader, headerSize: size, linkOffset: dataOffset, policy: policy)
+                    var entry = try Self.entryHeader(header, type: type, bytes: storedHeader, headerSize: size, linkOffset: dataOffset, policy: policy)
                     // Empty and `.` components inside the name (`find dir/. | cpio -o`). An absolute one is left for Disk to refuse.
                     let isCleaned = if let path = entry.path, storedHeader.byte(at: size) != 0x2F {
-                        clean(path, of: &entry, header: storedHeader, into: &cleanedHeader)
+                        Self.clean(path, of: &entry, header: storedHeader, into: &cleanedHeader)
                     } else {
                         false
                     }
-                    let headerBytes = either(cleanedHeader, storedHeader, isCleaned)
+                    let headerBytes = Self.either(cleanedHeader, storedHeader, isCleaned)
                     let bodyStart = headerStart + count
                     if let memberSize {
                         let name = storedHeader.extracting(size..<(size + nameCount))
@@ -373,7 +373,7 @@ enum CpioWalker {
                         planned.insert(cluster)
                     }
                     sink.entryStarts(at: headerStart)
-                    try await sink.entry(entry, header: headerBytes, buffer: isCleaned ? -1 : buffer)
+                    try sink.entry(entry, header: headerBytes, buffer: isCleaned ? -1 : buffer)
                     if let data = entry.data, !data.isEmpty {
                         inHeader = false
                         dataStart = position
@@ -414,7 +414,7 @@ enum CpioWalker {
                 if stopsWhenComplete, sink.isWalkComplete { return }
                 // The names held for this file: linked to it now that it's planned.
                 if let cluster = current, let names = held.removeValue(forKey: cluster) {
-                    try await giveHeld(names, into: &sink)
+                    try await Self.giveHeld(names, into: &sink)
                     if stopsWhenComplete, sink.isWalkComplete { return }
                 }
                 current = nil
@@ -427,7 +427,7 @@ enum CpioWalker {
     /// Gives the sink a file's held names: each a later name of the file (its data planned with the first given).
     private nonisolated(nonsending) static func giveHeld<Sink: ArchiveSink & ~Copyable>(_ held: HeldNames, into sink: inout Sink) async throws(AEAError) {
         for name in held.names {
-            try await sink.entry(name.entry, header: name.bytes.span.bytes, buffer: -1)
+            try sink.entry(name.entry, header: name.bytes.span.bytes, buffer: -1)
             try await sink.endEntry()
         }
     }

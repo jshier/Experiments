@@ -267,13 +267,13 @@ public enum Lister {
     /// Walks the stream `source` decodes (not yet running), calling `body` with each entry (`nil`: only verifying, no
     /// entries made).
     public nonisolated(nonsending) static func list(
-        _ source: some ChunkSource, format: StreamFormat = .appleArchive, _ body: ((AAEntry) -> Void)?
+        _ source: any ChunkSource, format: StreamFormat = .appleArchive, _ body: ((AAEntry) -> Void)?
     ) async throws(AEAError) -> AEAStatistics {
         try await list(source, format: format, package: nil, body)
     }
 
     nonisolated(nonsending) static func list(
-        _ source: some ChunkSource, format: StreamFormat, package: PackageWalk?, reservesControl: Bool = false, _ body: ((AAEntry) -> Void)?
+        _ source: any ChunkSource, format: StreamFormat, package: PackageWalk?, reservesControl: Bool = false, _ body: ((AAEntry) -> Void)?
     ) async throws(AEAError) -> AEAStatistics {
         let started = MonotonicClock.now
         var sink = ListingSink(body: body)
@@ -319,7 +319,7 @@ struct ListingSink: ArchiveSink, ~Copyable {
     /// A listing holds no blobs: any size is read past.
     var maximumMetadataByteCount: Int { .max }
 
-    nonisolated(nonsending) mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) async throws(AEAError) {
+    mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) throws(AEAError) {
         func string(_ range: AAHeaderRange?) -> String? {
             guard let range else { return nil }
             return String(decoding: header.extracting(range.offset..<(range.offset + range.count)), as: UTF8.self)
@@ -343,15 +343,15 @@ struct ListingSink: ArchiveSink, ~Copyable {
         }
     }
 
-    nonisolated(nonsending) mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {}
-    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
-        try await self.entry(entry, header: header, buffer: buffer)
+    mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) throws(AEAError) {}
+    mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) throws(AEAError) {
+        try self.entry(entry, header: header, buffer: buffer)
         statistics.damagedEntries.append(DamagedEntry(entry, header: header, problem))
     }
 
-    nonisolated(nonsending) mutating func sparse(_ map: SparseMap) async throws(AEAError) {}
-    nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {}
+    mutating func sparse(_ map: SparseMap) throws(AEAError) {}
+    mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) throws(AEAError) {}
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError) {}
-    nonisolated(nonsending) mutating func endEntry() async throws(AEAError) {}
+    mutating func endEntry() throws(AEAError) {}
     mutating func attachments(attributes: RawSpan, accessControlList: RawSpan, toPath path: RawSpan) throws(AEAError) {}
 }

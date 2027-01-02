@@ -142,13 +142,13 @@ final class BlockLedger: Sendable {
 }
 
 /// A chunk source passed through, counting the blocks the walker takes and noting each one's check.
-final class ObservedSource<Base: ChunkSource>: OrderedBlockSource, Sendable {
+final class ObservedSource: OrderedBlockSource, Sendable {
     typealias Failure = AEAError
-    let base: Base
+    let base: any ChunkSource
     let counter: ContentReadCounter?
     let ledger: BlockLedger
 
-    init(_ base: Base, counter: ContentReadCounter?, ledger: BlockLedger) {
+    init(_ base: any ChunkSource, counter: ContentReadCounter?, ledger: BlockLedger) {
         self.base = base
         self.counter = counter
         self.ledger = ledger
@@ -221,7 +221,7 @@ struct ContentReadSink: ArchiveSink, ~Copyable {
         return .cancelled
     }
 
-    nonisolated(nonsending) mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) async throws(AEAError) {
+    mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) throws(AEAError) {
         let headerOffset = nextHeaderOffset
         nextHeaderOffset = -1
         let size = entry.data?.count ?? 0
@@ -271,7 +271,7 @@ struct ContentReadSink: ArchiveSink, ~Copyable {
         unchecked = false
     }
 
-    nonisolated(nonsending) mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {
+    mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) throws(AEAError) {
         guard state == .reading else { return }
         if case .blocks = assurance {
             // The walker gives bytes of the block it took last only; another index would be a walker's change.
@@ -289,25 +289,25 @@ struct ContentReadSink: ArchiveSink, ~Copyable {
         }
     }
 
-    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+    mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) throws(AEAError) {
         guard let damaged else { throw problem }
         damaged.add(DamagedEntry(entry, header: header, problem), at: nextHeaderOffset + damagedBase)
-        try await self.entry(entry, header: header, buffer: buffer)
+        try self.entry(entry, header: header, buffer: buffer)
         if state == .reading { self.problem = problem }
     }
 
-    nonisolated(nonsending) mutating func sparse(_ map: SparseMap) async throws(AEAError) {
+    mutating func sparse(_ map: SparseMap) throws(AEAError) {
         guard state == .reading else { return }
         sparseMap = map
         sparseCursor = SparseMap.Cursor()
     }
 
-    nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {
+    mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) throws(AEAError) {
         var taken = 0
         while state == .reading, taken < bytes.byteCount, let map = sparseMap {
             let run = sparseCursor.next(bytes.byteCount - taken, in: map)
             try giveHole(run.hole)
-            try await data(bytes.extracting(taken..<(taken + run.count)), offset: offset + taken, fileOffset: run.offset, buffer: buffer, segment: segment)
+            try data(bytes.extracting(taken..<(taken + run.count)), offset: offset + taken, fileOffset: run.offset, buffer: buffer, segment: segment)
             taken += run.count
         }
     }
@@ -342,7 +342,7 @@ struct ContentReadSink: ArchiveSink, ~Copyable {
 
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError) {}
 
-    nonisolated(nonsending) mutating func endEntry() async throws(AEAError) {
+    mutating func endEntry() throws(AEAError) {
         guard let made = current else { return }
         if let map = sparseMap.take() { try giveHole(sparseCursor.lastHole(in: map)) }
         current = nil
@@ -372,8 +372,8 @@ enum ContentWalk {
     /// Walks `source` (not yet running) with `format`'s walker into the bodies.
     ///
     /// - Returns: `true` if a body or `decide` stopped the walk.
-    nonisolated(nonsending) static func read<Source: ChunkSource>(
-        _ source: Source, format: StreamFormat, assurance: ContentAssurance, counter: ContentReadCounter?,
+    nonisolated(nonsending) static func read(
+        _ source: any ChunkSource, format: StreamFormat, assurance: ContentAssurance, counter: ContentReadCounter?,
         decide: Decide, range: Range<Int>?, verifies: Bool, begin: Begin, piece: Piece, end: End, package: PackageWalk? = nil,
         damaged: DamagedEntries? = nil, damagedBase: Int = 0
     ) async throws(AEAError) -> Bool {
@@ -394,11 +394,10 @@ enum ContentWalk {
                         sink.damagedBase = damagedBase
                         // A `.deb`'s control archive first, before the data's decoding starts: a read that stops in
                         // it decodes none of the data.
-                        func observe(_ control: some ChunkSource) -> any ChunkSource {
-                            ObservedSource(control, counter: counter, ledger: ledger)
-                        }
                         do throws(AEAError) {
-                            try await package?.walkControl(into: &sink, offsetBit: 0, observing: { observe($0) })
+                            try await package?.walkControl(
+                                into: &sink, offsetBit: 0, observing: { ObservedSource($0, counter: counter, ledger: ledger) }
+                            )
                         } catch {
                             if sink.stopped { return true }
                             throw error

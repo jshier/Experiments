@@ -7,6 +7,31 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2027-01-01, evening: each walker in the program once (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3 to 7)
+
+The walkers were generic over their source and their sink, and came in up to 13 versions each, 1.9 MB of `unwrap`. Now the source is `any ChunkSource`, and they're called as `any StreamWalker` (`ARCHITECTURE.md`, §2). `entry(_:header:buffer:)`, which never waited, isn't `async` any more. `unwrap` went from 11,496,608 to 9,426,800 bytes.
+
+50,000 empty files (50,500 entries), `unwrap` on one decoder, the least of 15 runs in turn: nothing but headers, so the most that this could cost.
+
+| | `test`: instructions | cycles | `list`: instructions | cycles |
+|---|---:|---:|---:|---:|
+| tar | −4.5% | −2.9% | −4.4% | −5.7% |
+| cpio | −10.6% | −8.4% | −6.6% | −6.0% |
+| Apple Archive | −6.4% | −2.7% | −5.6% | −4.5% |
+| `ar` | −10.9% | −6.1% | −7.8% | −7.0% |
+| RPM | −8.4% | −4.5% | −8.6% | −7.5% |
+
+| Extracted, in turn with 1.7.0's | Seconds, the least | G cycles | G instructions |
+|---|---:|---:|---:|
+| Xcode 27.3 RC `.aea` (3 rounds) | 6.57 → 6.30 | 351 → 351 | 896 → 894 |
+| Xcode 27.3 RC `.xip` (3) | 9.14 → 9.05 | 491 → 492 | 1,310 → 1,310 |
+| The SDK tree, tar, cpio, `.aar`, ZIP (15) | 0.202 to 0.223 → 0.207 to 0.226 | 3.30 to 3.50 → 3.28 to 3.58 | within 0.4% |
+
+- **The benchmarks** (baselines `walkers-old`, `walkers-new`, on one core): cycles −1.5 to +1.3%, and the same allocations in every row but `SDK-cpgz-serial`, which has one fewer (199). All 81 thresholds hold. (One, `CompressedFile-bz2-32MiB-serial`, went over once beside another package's run, 69 allocations for 66; alone it has 56 to 63, before this change too.)
+- **Apple Archive's walker is still specialized for its sinks**, 23 KB: shared as well, its entries took 5 cycles more of 190.
+- **What was tried and dropped**: every walker specialized for its sink only, 10.05 MB, and about as fast as shared ones with a plain `entry`; parsing an Apple Archive header in place, and keeping four fields of it instead of all: fewer instructions, the same cycles.
+- **The same results**: 298 archives in every format that the walkers read extract, list, and test the same as with 1.7.0, 80 refused ones included. 296 tests here, 292 in NativeArchives. `codegen-gates.tsv` fails when a walker is copied again.
+
 ## 2027-01-01: Xcode's `.aea` extracted faster than by xaea (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 25, others building)
 
 Xcode 27.3 RC, 167,542 items, five rounds in turn, each into an empty folder after `sync` and two seconds (`turns`), medians (the least). CPU time in user code and the kernel, the program's own memory:

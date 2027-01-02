@@ -67,6 +67,24 @@ frame's 8.3 ms, but over a third of it: "Continuous zoom" below).
 - With several archives, `expand`'s published names (`X`, `X 2`) follow which finishes first, as in the app; tool rows
   count East Asian ambiguous characters as one column; off a terminal, notes come in the order archives finish.
 
+## 2027-01-01, evening: a smaller app (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3 to 7)
+
+Archived as a release is, both signed for this Mac alone. Why it was big, and what else could go: `../Writeups/Binary-Size-2027-01-01.md`.
+
+| Bytes | 1.7.0 | Now | |
+|---|---:|---:|---:|
+| The app | 31,154,271 | **24,234,779** | −22% |
+| Its zip | 15,759,625 | **11,689,987** | −26% |
+| `Contents/MacOS/Unwrap` | 16,978,176 | 14,317,632 | −16% |
+| `Contents/Helpers/unwrap` | 11,496,608 | 9,427,264 | −18% |
+| `Assets.car` | 2,547,352 | 354,952 | −86% |
+
+- **Two settings of the app's target.** `ASSETCATALOG_COMPILER_SKIP_APP_STORE_DEPLOYMENT` leaves out the 1,024-pixel bitmaps of the icon, one for the App Store; macOS draws the icon from its layers, the same at 512 and 1,024 pixels and within 2 of 255 below. `LD_EXPORT_SYMBOLS` is off where Xcode strips, which is when archiving (it follows `DEPLOYMENT_POSTPROCESSING`): `strip` empties that table and leaves its 721 KB. Other builds keep it, as the unit tests link against it in Release too.
+- **The archive readers once instead of up to 13 times**: `../NativeAEA/RESULTS.md`, same date.
+- **Expansions take the same time**: 52 archives through both apps, two rounds in turn, and six archives that differed then, six rounds more: medians 0.195 and 0.202 s (`sdk.tar.gz`), 0.258 and 0.236 (`.bz2`), 0.249 and 0.249 (`.xz`), 0.270 and 0.267 (7z).
+- Tests: the unit tests in Debug (144) and Release (140), 40 on real archives. The UI tests weren't run.
+- **Released as 1.7.1 (15)** the same day: 24,272,858 bytes, its zip 11,710,401, the tool 9,445,360 (the Developer ID's signature and the ticket are a little larger). 263 archives list and test as with 1.7.0. The first release whose `archive` ran the machine-code gates, 189 of them.
+
 ## 2027-01-01: 1.7.0 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 The tool alone, in turn with 1.6.0's: Xcode 27.3 RC `.aea` 9.03 → 6.98 s (`--no-quarantine` 8.03 → 5.49, xaea 6.16), one 2 GB `.xz` by `xz -9` 2.17 → 1.23 (7-Zip 1.65), one 2 GB file in a 7z 1.05 → 0.80 (7-Zip 1.26), archives of small files level. `../Writeups/Performance-Summary-2027-01-01.md`.

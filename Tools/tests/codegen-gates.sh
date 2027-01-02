@@ -231,6 +231,63 @@ check "nobranch: a function without branches passes" "$?" 0
 printf 'T\t^_nowhere$\tnobranch\tb\\.lo\tstale\n' > "$work/pkg/codegen-gates.tsv"
 "$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
 check "nobranch: a pattern matching no function fails" "$?" 1
+# `shared`: a generic function with copies for two types, and one that's only called through `any` of a protocol.
+cat > "$work/generic.swift" <<'SWIFT'
+public protocol Step { func next(_ x: Int) -> Int }
+struct Up: Step { func next(_ x: Int) -> Int { x &* 3 ^ 5 } }
+struct Down: Step { func next(_ x: Int) -> Int { x &* x ^ 7 } }
+@inline(never) func copied<S: Step>(_ step: S, _ n: Int) -> Int { var x = n; for i in 0 ..< n { x = step.next(x ^ i) }; return x }
+protocol Walker { func walk<S: Step>(_ step: S, _ n: Int) -> Int }
+struct Forward: Walker { @inline(never) func walk<S: Step>(_ step: S, _ n: Int) -> Int { var x = n; for i in 0 ..< n { x = step.next(x &+ i) }; return x } }
+struct Backward: Walker { func walk<S: Step>(_ step: S, _ n: Int) -> Int { step.next(n) } }
+@inline(never) func walker(_ forward: Bool) -> any Walker { if forward { Forward() } else { Backward() } }
+public func run(_ n: Int) -> Int { copied(Up(), n) ^ copied(Down(), n) ^ walker(n > 3).walk(Up(), n) ^ walker(n > 4).walk(Down(), n) }
+SWIFT
+xcrun swiftc -O -parse-as-library -module-name Generic -c "$work/generic.swift" -o "$work/generic.o" || exit 1
+printf 'T\t^(specialized )?copied<\tshared\t.*\tone copy\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/generic.o" > /dev/null 2> "$work/err"
+check "shared: copies for types fail" "$?" 1
+check "shared: the types on stderr" "$(grep -cE 'for Generic\.(Up|Down)$' "$work/err")" 2
+printf 'T\t^(specialized )?copied<\tshared\tSideways\tnone for this type\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/generic.o" > /dev/null 2>&1
+check "shared: copies for other types pass" "$?" 0
+printf 'T\tForward\.walk<\tshared\t.*\tone copy\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/generic.o" > /dev/null 2>&1
+check "shared: a function called through any passes" "$?" 0
+printf 'T\tSideways\.walk<\tshared\t.*\tstale\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/generic.o" > /dev/null 2>&1
+check "shared: a pattern matching no function fails" "$?" 1
+# --program: a `shared` row in a finished program too, by its symbols or its dSYM's.
+{ cat "$work/generic.swift"; echo 'print(run(CommandLine.arguments.count))'; } > "$work/main.swift"
+(cd "$work" && xcrun swiftc -O -g -module-name Generic main.swift -o program && dsymutil program -o program.dSYM 2> /dev/null && strip -o stripped program 2> /dev/null) || exit 1
+printf 'T\tForward\.walk<\tshared\t.*\tone copy\nT\t^nothing$\tnone\tx\tnot about programs\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --programs-only --program "$work/program" > "$work/out" 2>&1
+check "--programs-only: passes, only the shared row, nothing built" "$? $(grep -c . "$work/out") $(grep -c 'in program: one copy' "$work/out")" "0 1 1"
+printf 'T\t^(specialized )?copied<\tshared\t.*\tone copy\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --programs-only --program "$work/program.dSYM/Contents/Resources/DWARF/program" > /dev/null 2>&1
+check "--program: copies fail, by the dSYM" "$?" 1
+printf 'T\tSideways\.walk<\tshared\t.*\tnot in it\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --programs-only --program "$work/program" > /dev/null 2>&1
+check "--program: one without the function passes" "$?" 0
+"$gates" "$work/pkg" --programs-only --program "$work/stripped" > /dev/null 2>&1
+check "--program: a stripped one can't be judged" "$?" 1
+"$gates" "$work/pkg" --programs-only > /dev/null 2>&1
+check "--programs-only without a program" "$?" 2
+# --dependencies: a package without gates, one it uses that has them, and one that that one uses.
+mkdir -p "$work/app" "$work/middle" "$work/leaf"
+printf 'let package = Package(name: "app", dependencies: [.package(path: "../middle")])\n' > "$work/app/Package.swift"
+printf 'let package = Package(name: "middle", dependencies: [\n    // .package(path: "../gone"),\n    .package(name: "leaf", path: "../leaf"),\n])\n' > "$work/middle/Package.swift"
+printf 'let package = Package(name: "leaf", dependencies: [.package(url: "https://example.com/x", from: "1.0.0")])\n' > "$work/leaf/Package.swift"
+printf 'M\tForward\.walk<\tshared\t.*\tof the middle\n' > "$work/middle/codegen-gates.tsv"
+printf 'L\t^(specialized )?copied<\tshared\tSideways\tof the leaf\n' > "$work/leaf/codegen-gates.tsv"
+"$gates" "$work/app" --dependencies --programs-only --program "$work/program" > "$work/out" 2>&1
+check "--dependencies: all of them, in order" "$? $(cut -f1,2 "$work/out" | tr '\t\n' '  ')" "0 ok M ok L "
+printf 'L\t^(specialized )?copied<\tshared\t.*\tof the leaf\n' > "$work/leaf/codegen-gates.tsv"
+"$gates" "$work/app" --dependencies --programs-only --program "$work/program" > "$work/out" 2> /dev/null
+check "--dependencies: one failure fails" "$? $(cut -f1,2 "$work/out" | tr '\t\n' '  ')" "1 ok M FAIL L "
+rm "$work/leaf/Package.swift" "$work/leaf/codegen-gates.tsv" && rmdir "$work/leaf"
+"$gates" "$work/app" --dependencies --programs-only --program "$work/program" > /dev/null 2>&1
+check "--dependencies: a missing package isn't passed over" "$?" 2
 printf 'T\t^_flat$\tnobranch\t-\tno regex\n' > "$work/pkg/codegen-gates.tsv"
 "$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
 check "nobranch without a regex: malformed" "$?" 2

@@ -268,7 +268,9 @@ struct RPMPackageInfo: Sendable {
 /// Walks a stripped RPM payload, routing its entries to an ``ArchiveSink`` as Apple Archive entries made from the main
 /// header's file table. A hard-linked file's data comes with the last of its names in the payload: the earlier ones are
 /// held as indices and given after it, as ``CpioWalker`` gives newc's.
-enum RPMStrippedWalker {
+struct RPMStrippedWalker: StreamWalker {
+    let header: RPMHeader
+
     private static let entrySize = 16
     private static let trailerSize = 121
     private static let ghostFlag: UInt64 = 1 << 6
@@ -412,9 +414,7 @@ enum RPMStrippedWalker {
         case done
     }
 
-    nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(
-        _ source: some ChunkSource, into sink: inout Sink, header: RPMHeader
-    ) async throws(AEAError) {
+    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: any ChunkSource, into sink: inout Sink) async throws(AEAError) {
         let files = try Files(header)
         var sets = LinkSets(files)
         var given = [Bool](repeating: false, count: files.count)
@@ -423,7 +423,7 @@ enum RPMStrippedWalker {
         var need = 6
         // The payload's header bytes as they're gathered, and the entry's header for the sink.
         var raw: [UInt8] = []
-        raw.reserveCapacity(trailerSize)
+        raw.reserveCapacity(Self.trailerSize)
         var bytes: [UInt8] = []
         bytes.reserveCapacity(Int(PATH_MAX))
         var position = 0
@@ -473,10 +473,10 @@ enum RPMStrippedWalker {
                     let magic = raw.span.bytes
                     if magic.hasPrefix(Byte6(ascii: "07070X")) {
                         phase = .entry
-                        need = entrySize - 6
+                        need = Self.entrySize - 6
                     } else if magic.hasPrefix(Byte6(ascii: "070701")) {
                         phase = .trailer
-                        need = trailerSize - 6
+                        need = Self.trailerSize - 6
                     } else {
                         throw .invalidArchive("no entry magic in the RPM payload")
                     }
@@ -494,7 +494,7 @@ enum RPMStrippedWalker {
                         return try reader.read(Int.self, asciiHexDigits: 8)
                     }
                     guard number >= 0, number < files.count, !given[number],
-                          header.value(files.flags, number) & ghostFlag == 0 else {
+                          header.value(files.flags, number) & Self.ghostFlag == 0 else {
                         throw .invalidArchive("an RPM payload entry for file \(number) of \(files.count), a ghost, or one given before")
                     }
                     given[number] = true
@@ -519,7 +519,7 @@ enum RPMStrippedWalker {
                     }
                     let entry = try files.entry(number, into: &bytes, size: fileSize, cluster: cluster)
                     sink.entryStarts(at: headerStart)
-                    try await sink.entry(entry, header: bytes.span.bytes, buffer: buffer)
+                    try sink.entry(entry, header: bytes.span.bytes, buffer: buffer)
                     padding = (4 - fileSize & 3) & 3
                     if type == S_IFREG {
                         dataCount = fileSize
@@ -543,7 +543,7 @@ enum RPMStrippedWalker {
                     let cluster = UInt64(completing) &+ 1
                     while held >= 0 {
                         let entry = try files.entry(held, into: &bytes, size: 0, cluster: cluster)
-                        try await sink.entry(entry, header: bytes.span.bytes, buffer: -1)
+                        try sink.entry(entry, header: bytes.span.bytes, buffer: -1)
                         try await sink.endEntry()
                         held = Int(sets.nextHeld[held])
                     }

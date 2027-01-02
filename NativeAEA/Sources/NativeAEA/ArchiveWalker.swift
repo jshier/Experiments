@@ -10,8 +10,9 @@ protocol ArchiveSink: ~Copyable {
     /// The most an entry's extended attributes and ACL may take together: the walker refuses a header declaring more
     /// (``AppleArchive/parseHeader(_:maximumMetadataByteCount:)``), before any of it is passed on.
     var maximumMetadataByteCount: Int { get }
-    /// An entry's header: `header` is its bytes, in buffer `buffer`.
-    nonisolated(nonsending) mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) async throws(AEAError)
+    /// An entry's header: `header` is its bytes, in buffer `buffer`. (Never waits. An `async` call would cost a frame of the task's
+    /// allocator for every entry; so a sink whose other methods never wait has plain functions for them too.)
+    mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) throws(AEAError)
     /// A piece of the current entry's file contents, at `fileOffset` in the file: `bytes`, `offset` bytes from buffer
     /// `buffer`'s segment base.
     nonisolated(nonsending) mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) async throws(AEAError)
@@ -23,7 +24,7 @@ protocol ArchiveSink: ~Copyable {
     nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError)
     /// An entry whose data can't be read, though what follows it can (a sparse file whose map is wrong): called instead of
     /// ``entry(_:header:buffer:)``, once its data has gone by, then ``endEntry()``. By default it ends the walk, thrown.
-    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError)
+    mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) throws(AEAError)
     /// A piece of one of the current entry's metadata blobs, `offset` bytes into it.
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError)
     /// The current entry's blobs are complete.
@@ -50,7 +51,7 @@ extension ArchiveSink where Self: ~Copyable {
     var maximumAppleDoubleByteCount: Int { maximumMetadataByteCount }
     @inline(__always) mutating func entryStarts(at offset: Int) {}
     var isWalkComplete: Bool { false }
-    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+    mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) throws(AEAError) {
         throw problem
     }
 }
@@ -63,13 +64,23 @@ enum AAMetadataBlob: Sendable {
     case accessControlList
 }
 
+/// Reads one format's entries out of a decoded stream, in order, into a sink.
+///
+/// Called as `any StreamWalker` (``StreamFormat/walker(files:)``), so that each walker is in the program once, however many sinks
+/// there are: a generic method called that way can't be copied for each. A walker handles headers; what's done for every byte
+/// is the sink's and the decoders'. (Specialized for every source and sink, the five of them were 1.9 MB of `unwrap`, and
+/// most of it never ran: RESULTS.md, 2027-01-01.)
+protocol StreamWalker {
+    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: any ChunkSource, into sink: inout Sink) async throws(AEAError)
+}
+
 /// Walks the Apple Archive stream across segments: headers, then each entry's blobs, routed to a sink.
 ///
 /// Headers that cross a segment's end are made contiguous by copying their first bytes into the next buffer's
 /// carry region; file contents are never copied (the sink gets spans of the buffers). Once the sink says it wants
 /// nothing more (``ArchiveSink/isWalkComplete``, asked after each entry ends), the walk returns at that boundary.
-enum ArchiveWalker {
-    nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
+struct ArchiveWalker: StreamWalker {
+    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: any ChunkSource, into sink: inout Sink) async throws(AEAError) {
         let pool = source.pool
         var position = 0 // In the stream.
         var inHeader = true
@@ -113,7 +124,7 @@ enum ArchiveWalker {
                     let header = pool.bytes(buffer, at: position - start, count: count)
                     entry = try AppleArchive.parseHeader(header, maximumMetadataByteCount: maximumMetadataByteCount)
                     sink.entryStarts(at: position)
-                    try await sink.entry(entry, header: header, buffer: buffer)
+                    try sink.entry(entry, header: header, buffer: buffer)
                     position += count
                     if entry.blobByteCount == 0 {
                         try await sink.endEntry()

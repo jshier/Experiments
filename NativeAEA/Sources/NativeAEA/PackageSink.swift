@@ -34,18 +34,13 @@ struct PackageWalk: Sendable {
         prepared: (BlockBufferPool, inout Base) -> Void = { _, _ in }
     ) async throws(AEAError) {
         guard let control else { return }
-        try await Self.walkControl(observing(control), into: &base, offsetBit: offsetBit, prepared: prepared)
-    }
-
-    private nonisolated(nonsending) static func walkControl<Source: ChunkSource, Base: ArchiveSink & ~Copyable>(
-        _ source: Source, into base: inout Base, offsetBit: Int, prepared: (BlockBufferPool, inout Base) -> Void
-    ) async throws(AEAError) {
-        var sink = PackageSink(base: consume base, prefix: controlPrefix, offsetBit: offsetBit)
+        let source = observing(control)
+        var sink = PackageSink(base: consume base, prefix: Self.controlPrefix, offsetBit: offsetBit)
         let failure: AEAError? = await source.withDecoding { _ in
             do throws(AEAError) {
                 try await source.prepare()
                 prepared(source.pool, &sink.base)
-                try await StreamFormat.tar.walk(source, into: &sink)
+                try await StreamFormat.tar.walker().walk(source, into: &sink)
                 return nil
             } catch {
                 return error
@@ -61,12 +56,12 @@ struct PackageWalk: Sendable {
     /// - Parameter reservesControl: An extraction of a `.deb`: a data entry whose first component is `DEBIAN` is refused,
     ///   as `dpkg-deb -R` fails on one.
     nonisolated(nonsending) func walkData<Base: ArchiveSink & ~Copyable>(
-        _ source: some ChunkSource, format: StreamFormat, into base: inout Base, offsetBit: Int, reservesControl: Bool = false
+        _ source: any ChunkSource, format: StreamFormat, into base: inout Base, offsetBit: Int, reservesControl: Bool = false
     ) async throws(AEAError) {
         var sink = PackageSink(base: consume base, prefix: [], offsetBit: offsetBit)
         sink.reserved = reservesControl && control != nil ? (foldsCase ? .anyCase : .exact) : .none
         do throws(AEAError) {
-            try await format.walk(source, into: &sink, files: files)
+            try await format.walker(files: files).walk(source, into: &sink)
         } catch {
             base = sink.release()
             throw error
@@ -105,10 +100,10 @@ struct PackageSink<Base: ArchiveSink & ~Copyable>: ArchiveSink, ~Copyable {
         base.entryStarts(at: offset | offsetBit)
     }
 
-    nonisolated(nonsending) mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) async throws(AEAError) {
+    mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) throws(AEAError) {
         guard !prefix.isEmpty else {
             if reserved != .none { try refuseReserved(entry, header: header) }
-            try await base.entry(entry, header: header, buffer: buffer)
+            try base.entry(entry, header: header, buffer: buffer)
             return
         }
         var renamed = entry
@@ -125,7 +120,7 @@ struct PackageSink<Base: ArchiveSink & ~Copyable>: ArchiveSink, ~Copyable {
         // A symbolic link's target is relative to its place: as it is. A hard link names another entry: renamed with it.
         if let target = entry.linkTarget { renamed.linkTarget = append(target, under: []) }
         if let target = entry.hardLinkTarget { renamed.hardLinkTarget = append(target, under: prefix) }
-        try await base.entry(renamed, header: names.span.bytes, buffer: buffer)
+        try base.entry(renamed, header: names.span.bytes, buffer: buffer)
     }
 
     /// Throws for a data entry that would be, or be in, the control files' folder.

@@ -321,21 +321,31 @@ extension StreamFormat {
         }
     }
 
-    /// Walks `source`'s entries into `sink` with this format's walker.
-    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(
-        _ source: some ChunkSource, into sink: inout Sink, files: RPMHeader? = nil
-    ) async throws(AEAError) {
+    /// Walks `source`'s entries into `sink` with this format's walker. (A package's parts: ``PackageWalk``.)
+    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: any ChunkSource, into sink: inout Sink) async throws(AEAError) {
+        // Called directly, and so specialized for each sink: its headers take so few cycles (190) that the calls through `any`
+        // would show, and its copies are small (3 to 13 KB).
+        if case .appleArchive = self { return try await ArchiveWalker().walk(source, into: &sink) }
+        try await walker().walk(source, into: &sink)
+    }
+
+    /// This format's walker, to call as `any StreamWalker`. (Not inlined: a caller that could see which one it is would have a
+    /// copy of it for its sink.)
+    ///
+    /// - Parameter files: An RPM's file table.
+    @inline(never)
+    func walker(files: RPMHeader? = nil) throws(AEAError) -> any StreamWalker {
         switch self {
-        case .appleArchive: try await ArchiveWalker.walk(source, into: &sink)
-        case .xipCpio: try await CpioWalker.walk(source, into: &sink, policy: .xip)
-        case .cpio: try await CpioWalker.walk(source, into: &sink, policy: .archive)
-        case let .segmentedCpio(size): try await CpioWalker.walk(source, into: &sink, policy: .segmented(memberSize: size))
-        case .tar: try await TarWalker.walk(source, into: &sink)
-        case .ar: try await ArWalker.walk(source, into: &sink)
+        case .appleArchive: return ArchiveWalker()
+        case .xipCpio: return CpioWalker(policy: .xip)
+        case .cpio: return CpioWalker(policy: .archive)
+        case let .segmentedCpio(size): return CpioWalker(policy: .segmented(memberSize: size))
+        case .tar: return TarStreamWalker()
+        case .ar: return ArWalker()
         case .rpm:
             guard let files else { throw .invalidArchive("an RPM payload without its header") }
-            try await RPMStrippedWalker.walk(source, into: &sink, header: files)
-        case .splitTar: try await TarWalker.walk(source, into: &sink, requiresEnd: true)
+            return RPMStrippedWalker(header: files)
+        case .splitTar: return TarStreamWalker(requiresEnd: true)
         }
     }
 }
@@ -376,7 +386,7 @@ public enum Extractor {
     ///     ``AEAExtractionOptions/filter`` refused (without one, an extraction that needs it throws
     ///     ``AEAError/invalidArchive(_:)``).
     public nonisolated(nonsending) static func extract(
-        _ source: some ChunkSource, format: StreamFormat = .appleArchive, into target: Destination, options: AEAExtractionOptions,
+        _ source: any ChunkSource, format: StreamFormat = .appleArchive, into target: Destination, options: AEAExtractionOptions,
         expectedBytes: Int = 0, reader: any RewalkableArchive? = nil
     ) async throws(AEAError) -> AEAStatistics {
         try await extract(source, format: format, into: target, options: options, expectedBytes: expectedBytes, reader: reader, package: nil)
@@ -385,7 +395,7 @@ public enum Extractor {
     /// ``extract(_:format:into:options:expectedBytes:reader:)``, of a package's data stream: with `package`, what it
     /// adds (a `.deb`'s control files, walked into the same extraction first; an RPM's file table).
     nonisolated(nonsending) static func extract(
-        _ source: some ChunkSource, format: StreamFormat, into target: Destination, options: AEAExtractionOptions,
+        _ source: any ChunkSource, format: StreamFormat, into target: Destination, options: AEAExtractionOptions,
         expectedBytes: Int, reader: any RewalkableArchive?, package: PackageWalk?
     ) async throws(AEAError) -> AEAStatistics {
         let started = MonotonicClock.now
@@ -444,7 +454,8 @@ public enum Extractor {
                 if let package {
                     try await package.walkData(source, format: format, into: &sink, offsetBit: 0)
                 } else {
-                    try await format.walk(source, into: &sink)
+                    // (Rare: by the shared walker, not one of its own.)
+                    try await format.walker().walk(source, into: &sink)
                 }
                 return nil
             } catch {
@@ -462,7 +473,7 @@ public enum Extractor {
 
     /// The extraction inside the decoding: once the source knows its pool, Disk's extraction with the walk as its plan.
     private nonisolated(nonsending) static func walkAndExtract(
-        _ source: some ChunkSource, format: StreamFormat, into destination: Destination, options: AEAExtractionOptions,
+        _ source: any ChunkSource, format: StreamFormat, into destination: Destination, options: AEAExtractionOptions,
         reader: any RewalkableArchive?, package: PackageWalk?
     ) async throws(AEAError) -> AEAStatistics {
         try await source.prepare()
@@ -948,7 +959,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         )
     }
 
-    nonisolated(nonsending) mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) async throws(AEAError) {
+    mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) throws(AEAError) {
         statistics.entries += 1
         guard let range = entry.path, let type = entry.type else { throw .invalidArchive("an entry without a type or path") }
         let name = header.extracting(range.offset..<(range.offset + range.count))
@@ -1064,13 +1075,13 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     }
 
     /// Nothing is planned for it: the walk's failure, thrown if the first stops the extraction, else kept.
-    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+    mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) throws(AEAError) {
         // Taken as an entry of a kind that's passed over: a filter is asked about it, and it gets its number.
         var passed = entry
         passed.type = .metadata
         passed.data = nil
         let counted = statistics
-        try await self.entry(passed, header: header, buffer: buffer)
+        try self.entry(passed, header: header, buffer: buffer)
         guard !skipContents else { return }
         skipContents = true
         if stopsOnFirstFailure { throw problem }
@@ -1600,7 +1611,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         nextHeaderOffset = offset
     }
 
-    nonisolated(nonsending) mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) async throws(AEAError) {
+    mutating func entry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int) throws(AEAError) {
         let offset = nextHeaderOffset
         nextHeaderOffset = -1
         current = -1
@@ -1627,7 +1638,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     }
 
     /// None is made here: the first walk said it.
-    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+    mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) throws(AEAError) {
         nextHeaderOffset = -1
         current = -1
     }

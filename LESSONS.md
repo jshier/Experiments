@@ -7,6 +7,7 @@ before working in it.
 
 Where to look:
 
+- What makes a Swift program big, copies of generic and async functions, cleanup without a source line, `-Osize` for modules, what `strip` leaves, icons stored twice: "Why Swift programs are big (2027-01-01)".
 - Tasks on the thread that waits for the sockets, fairness between them and the sockets, work that grows with the square of the requests: "Tasks that run where their bytes arrive (2027-01-01)".
 - A script target in Xcode that runs SwiftPM: folders as inputs, compiling meanwhile, signing, Debug builds that stay quick: "SwiftPM's program in an Xcode app, by a script target (2027-01-01)".
 - Using both sets of multipliers at once, empty `asm`s that keep two computations in turns, columns whole before their carries, loads across two fresh stores, multiples of a modulus, a model of the core: "Scalar and vector units at once (2027-01-01)".
@@ -5700,3 +5701,29 @@ The app's `unwrap` is built by SwiftPM now, since Xcode's own link of a package 
 - **Linking the whole program takes a minute on one core** (65 s for `unwrap`'s 61 MB of code, whatever changed). Worth it for a program that's measured or given to somebody, not for every Debug build: those have a debug build of it, 3 to 5 s.
 - **Xcode 27's JSON project**: `"kind": "script"` takes `shell`, `script`, `input-paths`, `output-paths`, `input-file-list-paths`. Keys it doesn't know are ignored, so a misspelled one only shows in the build ("does not specify any outputs"); values it doesn't know are errors
   with their place, by `xcodebuild -list`.
+
+## Why Swift programs are big (2027-01-01)
+
+Numbers, every variant, and what to do: `Writeups/Binary-Size-2027-01-01.md`. The tool: `Tools/binary-size`.
+
+- **Look at copies, not at functions.** `nm` shows 20,000 functions of a few KB and nothing to blame. Added up by the function in the source, 42% of `unwrap`'s 10 MB of code was further copies: specializations, times the parts
+  an async function is cut into at every `await`. A walker of headers, generic over its source and its sink, came in 13 versions of 10 parts: 665 KB. Not specializing nine such functions took 2 MB off and no cycle was
+  lost. Generic code that handles headers, entries, or settings wants one version; only code that handles bytes needs its types known.
+- **An opened existential keeps the unspecialized version alive** beside all the specialized ones, and may be the only one that runs: one
+  source handed out as `any` and every copy for a concrete one was dead weight. Ask which version runs before keeping any for speed.
+- **To have a generic function once, call it as a requirement of an `any` protocol**: a generic method behind a witness can't be
+  specialized, by the language and not by an attribute. What makes the value (`walker(files:)`) must be `@inline(never)`, or the optimizer sees its
+  type. `codegen-gates`' `shared` checks it, in the packages and in what's released; `Tools/calls` can't, as async calls go through pointers.
+- **An `async` call costs a frame of the task's allocator, two behind a witness** (330 instructions an entry for two calls). A requirement
+  that never waits is a plain function; a sink that never waits has plain functions for the `async` requirements too, which Swift allows.
+  That made the shared walkers 3 to 8% faster than the specialized ones had been.
+- **Half of an async program's code has no source line**: releasing and destroying, repeated at each exit, throw, and suspension. A `deinit` or a release that's `@inlinable` is inlined at all of them.
+- **Typed throws call a hook at every `throw`** (`swift_willThrowTyped`, 373 KB here); 6.4 also asks for the version of macOS first, whatever the deployment target (6.5's snapshots don't). A `Result` has neither.
+- **`-Osize` belongs on modules, not programs**: on everything it cost bzip2 45%; on the containers and Disk, 1% of the codecs' cycles and nothing measurable in extractions, for a fifth of the program.
+- **LLVM's outliner** (`-Xlinker -mllvm -Xlinker -enable-machine-outliner=always`) takes 20% off the file and 1% off the download: what it finds twice, gzip finds too. Say which size is meant.
+- **Xcode's `strip` empties the export table and leaves its bytes** (721 KB in Unwrap): a program that nobody links against has `LD_EXPORT_SYMBOLS = NO`, on its own target only, or packages' macros don't link; and only where it's stripped
+  (`$(NAME_$(DEPLOYMENT_POSTPROCESSING))`), since a test bundle links against the app's exports.
+- **An Icon Composer icon brings a 1,024-pixel bitmap for the App Store**, twice, unless `ASSETCATALOG_COMPILER_SKIP_APP_STORE_DEPLOYMENT = YES`: 2.2 MB. Comparing icons by program needs the app registered with
+  LaunchServices: until then every size is the placeholder, and placeholders compare as equal.
+- **Link-time optimization does nothing for an app whose packages Xcode links one by one first** (`ld -r`): everything public is kept by then. `-internalize-at-link` breaks those links.
+- **A C function put in the place of a runtime's in LTO is only inlined if it has the symbol's own name**: with an `asm` label it's another name in the merged module, and stays a call.
